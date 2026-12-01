@@ -188,6 +188,14 @@ class SettledCashLedger:
         )
         return max(0.0, balance - reserved)
 
+    def open_reservations(self) -> dict[str, float]:
+        """Return mapping of order_id -> remaining reserved USD amount."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT order_id, remaining_amount FROM open_reservations"
+            ).fetchall()
+        return {str(row[0]): float(row[1]) for row in rows}
+
     def settle_due(self, as_of: date) -> float:
         """Promote any unsettled proceeds due on or before ``as_of`` into settled cash."""
         with self._connect() as conn:

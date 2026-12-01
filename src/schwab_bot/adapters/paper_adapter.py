@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time as py_time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
@@ -35,7 +36,13 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 
 def _is_valid_quote(quote: QuoteSnapshot) -> bool:
-    return quote.bid > 0.0 and quote.ask > 0.0 and quote.ask >= quote.bid
+    return (
+        math.isfinite(quote.bid)
+        and math.isfinite(quote.ask)
+        and quote.bid > 0.0
+        and quote.ask > 0.0
+        and quote.ask >= quote.bid
+    )
 
 
 class PaperOrder(BaseModel):
@@ -282,7 +289,7 @@ class SimulatedPaperAdapter:
         self.last_quotes[symbol] = quote
         self._trading_dates.add(et_date)
 
-        if symbol in self.positions and quote.bid > 0.0:
+        if symbol in self.positions and _is_valid_quote(quote):
             self.positions[symbol].last_price = quote.bid
 
         if not _is_valid_quote(quote):

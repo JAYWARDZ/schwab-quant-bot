@@ -170,3 +170,31 @@ def test_reset_daily_equity_restores_trading_next_day_and_set_mode_syncs_config(
     )
     assert guard.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X
     assert guard.config.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X
+
+
+def test_risk_guard_rejects_non_finite_numeric_inputs(tmp_path: Path):
+    cfg = BotConfig()
+    guard = RiskGuard(cfg, SettledCashLedger(tmp_path / "nan.db", 26000.0), start_of_day_equity=26000.0)
+
+    with pytest.raises(ValueError):
+        RiskGuard(cfg, SettledCashLedger(tmp_path / "nan_init.db", 2000.0), start_of_day_equity=float("nan"))
+
+    with pytest.raises(ModeSwitchDeniedError):
+        guard.set_mode(
+            AccountMode.OPTION_B_HIGH_TURNOVER_1X,
+            verified_equity=float("nan"),
+            is_margin_approved=True,
+        )
+
+    assert guard.evaluate_entry(_intent(price=float("nan")), 26000.0, 0.0, 0.0).allowed is False
+    assert guard.evaluate_entry(_intent(), float("nan"), 0.0, 0.0).allowed is False
+    assert guard.evaluate_entry(_intent(), 26000.0, float("nan"), 0.0).allowed is False
+    assert guard.evaluate_entry(_intent(), 26000.0, 0.0, float("inf")).allowed is False
+    assert guard.evaluate_entry(_intent(target_move_per_share=float("nan")), 26000.0, 0.0, 0.0).allowed is False
+
+    nan_bid_intent = _intent().model_copy(
+        update={
+            "quote": _intent().quote.model_copy(update={"bid": float("nan")}),
+        }
+    )
+    assert guard.evaluate_entry(nan_bid_intent, 26000.0, 0.0, 0.0).allowed is False

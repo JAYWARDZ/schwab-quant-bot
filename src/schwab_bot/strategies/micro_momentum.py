@@ -12,6 +12,7 @@ from schwab_bot.strategies.base import (
     BaseExplainableStrategy,
     SignalDecision,
     StrategyMeta,
+    _is_valid_quote,
     build_signal_frame,
     compute_rvol,
     prepare_bar_frame,
@@ -105,7 +106,11 @@ class MicroMomentumStrategy(BaseExplainableStrategy):
         imbalance_flip = imbalance <= -min_imbalance
         exit_long = is_eod | imbalance_flip
 
-        target_move = np.maximum(0.04, close * target_pct)
+        target_move = np.where(
+            close < 1.0,
+            np.maximum(0.001, close * target_pct),
+            np.maximum(0.04, close * target_pct),
+        )
         reasons = np.where(
             is_eod,
             "EOD flat window (>= 15:55 ET)",
@@ -139,6 +144,8 @@ class MicroMomentumStrategy(BaseExplainableStrategy):
 
     def _evaluate_quote_entry(self, quote: QuoteSnapshot) -> SignalDecision | None:
         """React to live L1 quote imbalance surges between bars when volume burst is active."""
+        if not _is_valid_quote(quote):
+            return None
         if self._recent_vol_burst < float(self.params["min_vol_burst"]):
             return None
         quote_ts_ns = int(quote.ts_utc.timestamp() * 1_000_000_000)
@@ -146,13 +153,14 @@ class MicroMomentumStrategy(BaseExplainableStrategy):
             return None
         imbalance = compute_l1_imbalance(float(quote.bid_size), float(quote.ask_size))
         min_imb = float(self.params["min_imbalance"])
-        if imbalance < min_imb or quote.ask <= 0.0:
+        if imbalance < min_imb:
             return None
-        target_move = max(0.04, quote.ask * float(self.params["target_pct"]))
+        min_target = 0.001 if quote.ask < 1.0 else 0.04
+        target_move = max(min_target, quote.ask * float(self.params["target_pct"]))
         stop_pct = float(self.params["stop_pct"])
         return SignalDecision(
             action="ENTER_LONG",
-            limit_price=round(quote.ask, 2),
+            limit_price=self._marketable_entry_price(quote.ask),
             target_move_per_share=target_move,
             stop_price=round(quote.ask * (1.0 - stop_pct), 4),
             reason_summary=(

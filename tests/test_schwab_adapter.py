@@ -765,8 +765,9 @@ def test_kill_switch_continues_canceling_and_flattening_when_cancel_fails(tmp_pa
 
 def test_schwab_bridge_balances_cash_unsettled_priority_and_margin_isolation():
     class Resp:
-        def __init__(self, payload):
+        def __init__(self, payload, headers=None):
             self._payload = payload
+            self.headers = headers or {}
 
         def raise_for_status(self):
             return None
@@ -1265,8 +1266,9 @@ def test_execute_exit_repricing_captures_cancel_race_partial_fill(tmp_path: Path
 
 def test_schwab_bridge_guards_explicit_json_null_fields():
     class Resp:
-        def __init__(self, payload):
+        def __init__(self, payload, headers=None):
             self._payload = payload
+            self.headers = headers or {}
 
         def raise_for_status(self):
             return None
@@ -1422,4 +1424,268 @@ def test_scale_in_insufficient_cash_and_place_error_preserve_symbol_lock(tmp_pat
         )
     assert rej_aaa["status"] == "REJECTED"
     assert guard.acquire_symbol_lock("AAA", "orb_breakout") is True
+
+
+def test_submit_rounds_before_risk_gate_scale_in_stops_and_partial_reserves(tmp_path: Path):
+    from schwab_bot.config import AccountMode
+
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+
+    # (a) $7.996 rounds up to $8.00 (>= max_price 8.00) -> MUST be rejected BEFORE place_order
+    ledger_a = SettledCashLedger(tmp_path / "round.db", 2000.0)
+    guard_a = RiskGuard(cfg, ledger_a, 2000.0)
+    fake_a = FakeSchwabClient(fill_on_attempt=1)
+    adapter_a = SchwabLiveAdapter(
+        cfg, ledger_a, guard_a, client=fake_a, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    q_edge = QuoteSnapshot(
+        symbol="EDGE", venue="NASDAQ", bid=7.990, ask=7.996, bid_size=300, ask_size=300, ts_utc=t0
+    )
+    res_round = adapter_a.submit_limit_order(
+        OrderIntent(
+            order_id="b-7996",
+            symbol="EDGE",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=20,
+            limit_price=7.996,
+            target_move_per_share=0.20,
+            quote=q_edge,
+            now_utc=t0,
+        )
+    )
+    assert res_round["status"] == "REJECTED"
+    assert fake_a.placed == []
+
+    # (b) Scale-in BUY when canceling prior stop succeeds MUST size new stop to cumulative position (40 + 25 = 65)
+    ledger_b = SettledCashLedger(tmp_path / "scale_stop.db", 2000.0)
+    guard_b = RiskGuard(cfg, ledger_b, 2000.0)
+    fake_b = FakeSchwabClient(fill_on_attempt=1)
+    fake_b.positions = []
+    adapter_b = SchwabLiveAdapter(
+        cfg, ledger_b, guard_b, client=fake_b, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    q_xyz = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=500, ask_size=500, ts_utc=t0
+    )
+    adapter_b.submit_limit_order(
+        OrderIntent(
+            order_id="buy-1", symbol="XYZ", strategy="vwap_pullback", side="BUY",
+            shares=40, limit_price=6.80, target_move_per_share=0.20, quote=q_xyz, now_utc=t0,
+        )
+    )
+    stop1 = adapter_b.on_entry_partial_or_full_fill("buy-1", "XYZ", "NASDAQ", filled_qty=40, avg_price=6.80)
+    assert stop1 is not None and fake_b.placed[-1]["quantity"] == 40
+
+    adapter_b.submit_limit_order(
+        OrderIntent(
+            order_id="buy-2", symbol="XYZ", strategy="vwap_pullback", side="BUY",
+            shares=25, limit_price=6.90, target_move_per_share=0.20,
+            quote=q_xyz.model_copy(update={"bid": 6.89, "ask": 6.90}), now_utc=t0,
+        )
+    )
+    stop2 = adapter_b.on_entry_partial_or_full_fill("buy-2", "XYZ", "NASDAQ", filled_qty=25, avg_price=6.90)
+    assert stop2 is not None
+    assert stop1 in fake_b.canceled
+    assert fake_b.placed[-1]["orderType"] == "STOP_LIMIT"
+    assert fake_b.placed[-1]["quantity"] == 65  # Cumulative 40 + 25, NOT incremental 25
+
+    # (c) Option B partial BUY fill reserves only remaining unfilled shares (2000 - 1500 = 500)
+    ledger_c = SettledCashLedger(tmp_path / "optb_part.db", 26000.0)
+    guard_c = RiskGuard(cfg, ledger_c, 26000.0)
+    guard_c.set_mode(AccountMode.OPTION_B_HIGH_TURNOVER_1X, verified_equity=26000.0, is_margin_approved=True)
+    fake_c = FakeSchwabClient(fill_on_attempt=99)
+    fake_c.positions = []
+    fake_c.balances = {"settled_cash": 26000.0, "equity": 26000.0}
+    adapter_c = SchwabLiveAdapter(
+        cfg, ledger_c, guard_c, client=fake_c, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    adapter_c.reconcile_account(t0.date())
+
+    adapter_c.submit_limit_order(
+        OrderIntent(
+            order_id="optb-b1", symbol="XYZ", strategy="vwap_pullback", side="BUY",
+            shares=2000, limit_price=6.80, target_move_per_share=0.20, quote=q_xyz, now_utc=t0,
+        )
+    )
+    adapter_c.on_entry_partial_or_full_fill(
+        "optb-b1", "XYZ", "NASDAQ", filled_qty=1500, avg_price=6.80, is_final=False
+    )
+    fake_c.positions = [{"symbol": "XYZ", "venue": "NASDAQ", "qty": 1500, "market_value": 1500 * 6.80}]
+    snap_c = adapter_c.get_account_snapshot()
+    assert snap_c["open_buy_reserves"] == pytest.approx(500 * 6.80)
+
+    # New BUY for 1800 sh ($12,240): $10,200 open + $3,400 rem reserve + $12,240 = $25,840 <= $26,000 -> MUST allow!
+    b2_res = adapter_c.submit_limit_order(
+        OrderIntent(
+            order_id="optb-b2", symbol="LMN", strategy="orb_breakout", side="BUY",
+            shares=1800, limit_price=6.80, target_move_per_share=0.20,
+            quote=q_xyz.model_copy(update={"symbol": "LMN"}), now_utc=t0,
+        )
+    )
+    assert b2_res["status"] == "WORKING"
+
+
+def test_execute_exit_repricing_continues_on_expired_cancel_race_and_reports_partial_qty(tmp_path: Path):
+    cfg = BotConfig(stage=TradingStage.LIVE, max_exit_slippage_pct=0.005)
+    now = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    quote = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.80, ask=6.82, bid_size=500, ask_size=500, ts_utc=now
+    )
+
+    # (d1) cancel_order raises when order already EXPIRED (0 filled) -> MUST continue to attempt 2 & fill!
+    class ExpiredRaceClient(FakeSchwabClient):
+        def __init__(self) -> None:
+            super().__init__(fill_on_attempt=2)
+            self._polls = 0
+
+        def cancel_order(self, order_id: str) -> None:
+            raise RuntimeError("Order already expired")
+
+        def get_order(self, order_id: str) -> dict:
+            self._polls += 1
+            if self._polls == 1:
+                return {"order_id": order_id, "status": "WORKING", "filled_qty": 0, "remaining_qty": 40, "quantity": 40, "avg_fill_price": None}
+            if self._polls == 2:
+                return {"order_id": order_id, "status": "EXPIRED", "filled_qty": 0, "remaining_qty": 40, "quantity": 40, "avg_fill_price": None}
+            return {"order_id": order_id, "status": "FILLED", "filled_qty": 40, "remaining_qty": 0, "quantity": 40, "avg_fill_price": 6.73}
+
+    ledger1 = SettledCashLedger(tmp_path / "exp_race.db", 2000.0)
+    adapter1 = SchwabLiveAdapter(
+        cfg, ledger1, RiskGuard(cfg, ledger1, 2000.0), client=ExpiredRaceClient(),
+        env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True,
+    )
+    adapter1._positions["XYZ"] = 40
+    res1 = adapter1.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote, max_retries=3)
+    assert res1["status"] == "FILLED"
+    assert res1["attempts"] == 2
+    assert res1["sold_qty"] == 40
+    assert res1["remaining_qty"] == 0
+
+    # (d2) Partial fill 15/40 on attempt 1, then attempt 2 fills 0 -> exhausted dict reports sold_qty=15, remaining_qty=25
+    class PartialExhaustClient(FakeSchwabClient):
+        def __init__(self) -> None:
+            super().__init__(fill_on_attempt=99)
+            self._calls: dict[str, int] = {}
+
+        def get_order(self, order_id: str) -> dict:
+            n = self._calls.get(order_id, 0) + 1
+            self._calls[order_id] = n
+            if order_id == "ord-1" and n == 2:
+                return {"order_id": order_id, "status": "CANCELED", "filled_qty": 15, "remaining_qty": 25, "quantity": 40, "avg_fill_price": 6.77}
+            return {"order_id": order_id, "status": "WORKING", "filled_qty": 0, "remaining_qty": 25, "quantity": 40, "avg_fill_price": None}
+
+    ledger2 = SettledCashLedger(tmp_path / "part_exh.db", 2000.0)
+    adapter2 = SchwabLiveAdapter(
+        cfg, ledger2, RiskGuard(cfg, ledger2, 2000.0), client=PartialExhaustClient(),
+        env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True,
+    )
+    adapter2._positions["XYZ"] = 40
+    res2 = adapter2.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote, max_retries=2)
+    assert res2["status"] == "UNFILLED"
+    assert res2["qty"] == 40
+    assert res2["sold_qty"] == 15
+    assert res2["remaining_qty"] == 25
+
+
+def test_schwab_protocol_includes_get_quote_and_margin_and_bridge_handles_quote_time_in_long(tmp_path: Path):
+    from schwab_bot.adapters.schwab_adapter import SchwabClientProtocol
+
+    assert hasattr(SchwabClientProtocol, "get_quote")
+    assert hasattr(SchwabClientProtocol, "is_margin_approved")
+
+    class Resp:
+        def __init__(self, payload, headers=None):
+            self._payload = payload
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class RawQuoteClient:
+        class Account:
+            class Fields:
+                POSITIONS = "positions"
+
+        def get_quote(self, symbol: str):
+            if symbol == "ZERO":
+                return Resp(
+                    {
+                        "ZERO": {
+                            "quote": {"bidPrice": 6.80, "askPrice": 6.82, "quoteTimeInLong": 0, "quoteTime": 0},
+                            "reference": {"exchange": "Q"},
+                        }
+                    }
+                )
+            if symbol == "LONGTS":
+                return Resp(
+                    {
+                        "LONGTS": {
+                            "quote": {"bidPrice": 6.80, "askPrice": 6.82, "quoteTimeInLong": 1762786800000},
+                            "reference": {"exchange": "Q"},
+                        }
+                    }
+                )
+            return Resp(
+                {
+                    symbol: {
+                        "quote": {"bidPrice": 6.80, "askPrice": 6.82, "quoteTimeInLong": 0, "quoteTime": 1762786805000},
+                        "reference": {"exchange": "Q"},
+                    }
+                }
+            )
+
+        def get_account(self, account_hash, fields=None):
+            return Resp({"securitiesAccount": {"type": "MARGIN", "currentBalances": {"cashBalance": 26000.0, "liquidationValue": 26000.0}, "positions": [{"symbol": "ZERO", "longQuantity": 10.0, "shortQuantity": 0.0, "instrument": {"symbol": "ZERO", "exchange": "NASDAQ"}}]}})
+
+        def get_orders_for_account(self, account_hash, **kwargs):
+            return Resp([])
+
+        def place_order(self, account_hash, order_spec):
+            return Resp({"orderId": "999", "status": "FILLED"})
+
+        def get_order(self, order_id, account_hash):
+            return Resp(
+                {
+                    "orderId": order_id,
+                    "status": "FILLED",
+                    "filledQuantity": 10.0,
+                    "remainingQuantity": 0.0,
+                    "quantity": 10.0,
+                    "orderActivityCollection": [
+                        {"executionLegs": [{"quantity": 10.0, "price": 6.76}]}
+                    ],
+                }
+            )
+
+        def cancel_order(self, order_id, account_hash):
+            return Resp({})
+
+    bridge = SchwabPyClientBridge(raw_client=RawQuoteClient(), account_hash="H1")
+    assert isinstance(bridge, SchwabClientProtocol)
+
+    q_long = bridge.get_quote("LONGTS")
+    assert q_long.ts_utc == datetime(2025, 11, 10, 15, 0, tzinfo=timezone.utc)
+
+    q_fallback = bridge.get_quote("FALL")
+    assert q_fallback.ts_utc == datetime(2025, 11, 10, 15, 0, 5, tzinfo=timezone.utc)
+
+    q_zero = bridge.get_quote("ZERO")
+    assert q_zero.ts_utc.year >= 2026  # NEVER 1970-01-01!
+
+    # End-to-end: flatten using quoteTimeInLong=0 MUST settle T+1 from today, not 1970-01-02
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "t1_ts.db", 2000.0)
+    adapter = SchwabLiveAdapter(
+        cfg, ledger, RiskGuard(cfg, ledger, 2000.0), client=bridge,
+        env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True,
+    )
+    res = adapter.cancel_all_and_flatten(bridge.get_quote)
+    assert res["flattened_symbols"] == ["ZERO"]
+    # Proceeds must NOT be settled in 1970 (or before today)
+    assert ledger.available_settled_cash(date(2020, 1, 1)) == pytest.approx(2000.0)
 

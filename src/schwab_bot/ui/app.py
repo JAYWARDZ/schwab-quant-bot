@@ -125,7 +125,10 @@ def _render_explorer_tab(data_dir: Path, config: BotConfig, starting_equity: flo
         try:
             loader = HistoricalDataLoader(data_dir / "cache")
             bars_df = loader.generate_synthetic_fixture(symbol, venue, weeks=weeks)
-            store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+            store = ExplanationStore(
+                data_dir / "demo_explanations.db",
+                data_dir / "demo_explanations.jsonl",
+            )
             scorecard, explanations = NautilusVerifier(config).verify(
                 strategy_name=strat_name,
                 params=dict(meta.default_params),
@@ -199,7 +202,10 @@ def _render_tuner_tab(data_dir: Path, config: BotConfig, starting_equity: float 
                 starting_equity=float(starting_equity),
                 spread_multipliers=mults,
             )
-            store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+            store = ExplanationStore(
+                data_dir / "demo_explanations.db",
+                data_dir / "demo_explanations.jsonl",
+            )
             verified_card, _ = NautilusVerifier(config).verify(
                 strategy_name=strat_name,
                 params=slider_params or (cands[0].params if cands else {}),
@@ -222,19 +228,26 @@ def _render_tuner_tab(data_dir: Path, config: BotConfig, starting_equity: float 
         st.dataframe(build_sweep_comparison_rows(cands), width="stretch")
 
 
-def _render_ops_tab(data_dir: Path, config: BotConfig) -> None:
+def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Paper & Live Operations Monitor")
     paper_state = _read_json(data_dir / "paper_state.json")
     snap = (paper_state or {}).get("snapshot", {})
     scorecard_data = (paper_state or {}).get("scorecard", {})
+    raw_state_mode = (paper_state or {}).get("mode")
+    try:
+        effective_mode = AccountMode(raw_state_mode) if raw_state_mode else config.mode
+    except ValueError:
+        effective_mode = config.mode
+    effective_config = config.model_copy(update={"mode": effective_mode})
+    default_eq = float(starting_equity)
 
     ops = build_paper_ops_snapshot(
-        equity=float(snap.get("equity", 2000.0)),
-        settled_cash=float(snap.get("settled_cash", 2000.0)),
+        equity=float(snap.get("equity", default_eq)),
+        settled_cash=float(snap.get("settled_cash", default_eq)),
         unsettled_cash=float(snap.get("unsettled_cash", 0.0)),
         open_long_mv=float(snap.get("open_long_market_value", 0.0)),
-        mode=config.mode,
-        config=config,
+        mode=effective_mode,
+        config=effective_config,
         weekly_net_pnl=float(scorecard_data.get("total_net_pnl", 0.0)),
     )
 
@@ -242,9 +255,11 @@ def _render_ops_tab(data_dir: Path, config: BotConfig) -> None:
     m1.metric("Account Equity", f"${ops['equity']:,.2f}")
     m2.metric("Settled Cash", f"${ops['settled_cash']:,.2f}")
     m3.metric(
-        "Active Slots (Option A)" if config.mode == AccountMode.OPTION_A_CASH_T1 else "1.0x Utilization (Option B)",
+        "Active Slots (Option A)"
+        if effective_mode == AccountMode.OPTION_A_CASH_T1
+        else "1.0x Utilization (Option B)",
         f"{ops['active_slots']}/{ops['target_slots']}"
-        if config.mode == AccountMode.OPTION_A_CASH_T1
+        if effective_mode == AccountMode.OPTION_A_CASH_T1
         else f"{ops['utilization_pct']:.1f}%",
     )
     m4.metric("Weekly Net P&L", f"${ops['weekly_net_pnl']:+.2f}")
@@ -254,8 +269,12 @@ def _render_ops_tab(data_dir: Path, config: BotConfig) -> None:
         st.caption("Tick-to-Order Latency Telemetry (us internal / ms wire)")
         st.dataframe(latency_rows, width="stretch")
 
-    store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
-    recent = store.query(limit=50)
+    exp_db = data_dir / "explanations.db"
+    recent = (
+        ExplanationStore(exp_db, data_dir / "explanations.jsonl").query(limit=50)
+        if exp_db.exists()
+        else []
+    )
     if recent:
         st.caption("Live Plain-English Decision Feed")
         for ev in recent[:20]:
@@ -388,7 +407,7 @@ def run_dashboard() -> None:
     with tabs[2]:
         _render_tuner_tab(data_dir, config, starting_equity=starting_equity)
     with tabs[3]:
-        _render_ops_tab(data_dir, config)
+        _render_ops_tab(data_dir, config, starting_equity=starting_equity)
     with tabs[4]:
         _render_graduation_tab(data_dir, config, starting_equity=starting_equity)
 

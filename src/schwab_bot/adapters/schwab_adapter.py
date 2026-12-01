@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time as py_time
 from collections.abc import Callable, Mapping
@@ -118,6 +119,14 @@ class SchwabClientProtocol(Protocol):
         """Return broker settled_cash and equity balances."""
         ...
 
+    def get_quote(self, symbol: str) -> QuoteSnapshot | dict[str, Any]:
+        """Fetch live L1 NBBO quote for ``symbol``."""
+        ...
+
+    def is_margin_approved(self) -> bool:
+        """Return True when the linked broker account is verified as MARGIN."""
+        ...
+
 
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
@@ -126,8 +135,8 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 
 def _round_equity_price(price: float) -> float:
-    if price <= 0.0:
-        raise ValueError(f"price must be positive (got {price})")
+    if not math.isfinite(price) or price <= 0.0:
+        raise ValueError(f"price must be finite and positive (got {price})")
     if price >= 1.0:
         return round(price, 2)
     return round(max(1e-4, price), 4)
@@ -526,9 +535,11 @@ class SchwabPyClientBridge:
         if not isinstance(quote_block, Mapping):
             raise ValueError(f"Malformed quote payload for {sym}")
 
-        bid = float(quote_block.get("bidPrice") or quote_block.get("bid") or 0.0)
-        ask = float(quote_block.get("askPrice") or quote_block.get("ask") or 0.0)
-        if bid <= 0.0 or ask <= 0.0 or ask < bid:
+        raw_bid = quote_block.get("bidPrice") if quote_block.get("bidPrice") is not None else quote_block.get("bid")
+        raw_ask = quote_block.get("askPrice") if quote_block.get("askPrice") is not None else quote_block.get("ask")
+        bid = float(raw_bid or 0.0)
+        ask = float(raw_ask or 0.0)
+        if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > 0.0 and ask >= bid):
             raise ValueError(
                 f"Invalid or missing live L1 quote for {sym}: bid={bid}, ask={ask}"
             )
@@ -542,11 +553,15 @@ class SchwabPyClientBridge:
             raw_venue = quote_block.get("exchange") or entry.get("exchange")
         venue = _normalize_schwab_venue(raw_venue)
 
-        raw_ts = quote_block.get("quoteTime")
+        raw_ts = quote_block.get("quoteTimeInLong")
+        if raw_ts is None or not math.isfinite(float(raw_ts)) or float(raw_ts) <= 0.0:
+            raw_ts = quote_block.get("quoteTime")
+        ts_val: float | None = None
         if raw_ts is not None:
-            ts_val = float(raw_ts)
-            if ts_val > 1e12:
-                ts_val /= 1000.0
+            parsed = float(raw_ts)
+            if math.isfinite(parsed) and parsed > 0.0:
+                ts_val = parsed / 1000.0 if parsed > 1e12 else parsed
+        if ts_val is not None:
             ts_utc = datetime.fromtimestamp(ts_val, tz=timezone.utc)
         else:
             ts_utc = datetime.now(timezone.utc)
@@ -837,11 +852,25 @@ class SchwabLiveAdapter:
             quote = QuoteSnapshot.model_validate(raw)
         else:
             raise ValueError(f"Unsupported quote payload for {sym}: {type(raw).__name__}")
-        if quote.bid <= 0.0 or quote.ask <= 0.0 or quote.ask < quote.bid:
+        if (
+            not math.isfinite(quote.bid)
+            or not math.isfinite(quote.ask)
+            or quote.bid <= 0.0
+            or quote.ask <= 0.0
+            or quote.ask < quote.bid
+        ):
             raise ValueError(
                 f"Invalid live L1 quote for {sym}: bid={quote.bid}, ask={quote.ask}"
             )
         return quote
+
+    def _open_buy_reserves(self) -> float:
+        return sum(
+            max(0, int(order["quantity"]) - self._order_filled_qty.get(oid, 0))
+            * float(order["limit_price"])
+            for oid, order in self._working_orders.items()
+            if order.get("side") == "BUY"
+        )
 
     def reconcile_account(self, as_of: date) -> dict[str, float]:
         """Sync settled cash, open orders, positions, and equity from Schwab."""
@@ -891,11 +920,7 @@ class SchwabLiveAdapter:
         settled_cash = float(balances.get("settled_cash", 0.0))
         equity = float(balances.get("equity", settled_cash))
         open_long_mv = self._sync_positions_from_broker(positions)
-        open_buy_reserves = sum(
-            float(order["quantity"]) * float(order["limit_price"])
-            for order in self._working_orders.values()
-            if order.get("side") == "BUY"
-        )
+        open_buy_reserves = self._open_buy_reserves()
         self._last_balances = {"settled_cash": settled_cash, "equity": equity}
         self._last_equity = equity
         return {
@@ -921,7 +946,7 @@ class SchwabLiveAdapter:
         now_utc = _ensure_utc(intent.now_utc)
         et_date = now_utc.astimezone(_ET_TZ).date()
 
-        if intent.shares <= 0 or intent.limit_price <= 0.0:
+        if intent.shares <= 0 or not math.isfinite(intent.limit_price) or intent.limit_price <= 0.0:
             return {
                 "order_id": intent.order_id,
                 "symbol": symbol,
@@ -940,13 +965,10 @@ class SchwabLiveAdapter:
             current_equity = (
                 self._last_equity if self._last_equity is not None else self.risk_guard.start_of_day_equity
             )
-            open_buy_reserves = sum(
-                float(o["quantity"]) * float(o["limit_price"])
-                for o in self._working_orders.values()
-                if o.get("side") == "BUY"
-            )
+            open_buy_reserves = self._open_buy_reserves()
+            gated_intent = intent.model_copy(update={"limit_price": limit_price})
             risk_decision = self.risk_guard.evaluate_entry(
-                intent=intent,
+                intent=gated_intent,
                 current_equity=current_equity,
                 open_long_market_value=self._last_open_long_mv,
                 open_buy_reserves=open_buy_reserves,
@@ -1174,13 +1196,10 @@ class SchwabLiveAdapter:
             if order_rec is not None:
                 order_rec["status"] = "FILLED"
 
-        stop_res = self._cancel_active_disaster_stop(sym)
-        if stop_res is not None and stop_res["reconciled"]:
-            stop_qty = self._positions.get(sym, 0)
-            if stop_qty <= 0:
-                return None
-        else:
-            stop_qty = int(filled_qty)
+        self._cancel_active_disaster_stop(sym)
+        stop_qty = self._positions.get(sym, 0)
+        if stop_qty <= 0:
+            return None
 
         if classify_venue(venue) != VenueClass.NATIONAL_EXCHANGE:
             return None
@@ -1261,6 +1280,8 @@ class SchwabLiveAdapter:
                     "symbol": sym,
                     "venue": venue,
                     "qty": int(qty),
+                    "sold_qty": int(qty),
+                    "remaining_qty": 0,
                     "limit_price": float(stop_res["fill_price"]),
                     "attempts": 0,
                     "status": "FILLED",
@@ -1288,6 +1309,8 @@ class SchwabLiveAdapter:
                 "symbol": sym,
                 "venue": venue,
                 "qty": int(qty),
+                "sold_qty": int(qty),
+                "remaining_qty": 0,
                 "limit_price": fill_px,
                 "attempts": attempt_idx + 1,
                 "status": "FILLED",
@@ -1297,7 +1320,7 @@ class SchwabLiveAdapter:
 
         for attempt in range(max_retries):
             quote = quote_fn()
-            if quote.bid <= 0.0:
+            if not math.isfinite(quote.bid) or quote.bid <= 0.0:
                 raise ValueError(f"Cannot exit {sym} with non-positive bid quote {quote.bid}")
 
             slip_factor = max(1e-4, 1.0 - self.config.max_exit_slippage_pct * (attempt + 1))
@@ -1367,7 +1390,9 @@ class SchwabLiveAdapter:
                             return _finalize_filled_exit(
                                 oid, remaining_qty, recheck_px, attempt, trade_dt
                             )
-                        if recheck_status in _TERMINAL_ORDER_STATUSES and recheck_filled > 0:
+                        if recheck_status in {"CANCELED", "EXPIRED"} or (
+                            recheck_status in _TERMINAL_ORDER_STATUSES and recheck_filled > 0
+                        ):
                             self._working_orders.pop(oid, None)
                             self.orders[oid]["status"] = recheck_status
                             filled_so_far = recheck_filled
@@ -1411,6 +1436,8 @@ class SchwabLiveAdapter:
             "symbol": sym,
             "venue": venue,
             "qty": int(qty),
+            "sold_qty": int(qty) - remaining_qty,
+            "remaining_qty": remaining_qty,
             "limit_price": last_limit_price,
             "attempts": len(placed_orders),
             "status": last_status,

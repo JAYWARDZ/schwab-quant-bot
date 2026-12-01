@@ -959,3 +959,443 @@ def test_base_strategy_resets_risk_guard_daily_equity_on_new_et_trading_date(tmp
     _run_backtest(strat, "XYZ", "NASDAQ", 2000.0, rows)
     assert guard.start_of_day_equity > 2000.0
 
+
+def test_invalid_zero_bid_and_inverted_quote_ticks_ignored_for_exits_and_last_quote(tmp_path: Path):
+    cfg = BotConfig()
+    ledger = SettledCashLedger(tmp_path / "bad_q.db", initial_settled_cash=2000.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=2000.0)
+    store = ExplanationStore(tmp_path / "bad_q_exp.db", tmp_path / "bad_q_exp.jsonl")
+
+    strategy = STRATEGY_REGISTRY["orb_breakout"](
+        ExplainableStrategyConfig(
+            instrument_id="XYZ.NASDAQ",
+            bar_type="XYZ.NASDAQ-1-MINUTE-LAST-EXTERNAL",
+            venue="NASDAQ",
+            params={"orb_minutes": 5.0, "min_rvol": 1.2, "trailing_stop_pct": 0.02, "target_pct": 0.20},
+            eod_flat_et="15:55",
+        ),
+        bot_config=cfg,
+        risk_guard=guard,
+        explanation_store=store,
+    )
+    inst_id = InstrumentId.from_str("XYZ.NASDAQ")
+    bar_type = BarType.from_str("XYZ.NASDAQ-1-MINUTE-LAST-EXTERNAL")
+    eng = BacktestEngine(config=BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)))
+    eng.add_venue(
+        venue=Venue("NASDAQ"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        base_currency=USD,
+        starting_balances=[Money(2000.0, USD)],
+        allow_cash_borrowing=False,
+        bar_execution=False,
+    )
+    eng.add_instrument(
+        Equity(
+            instrument_id=inst_id,
+            raw_symbol=Symbol("XYZ"),
+            currency=USD,
+            price_precision=2,
+            price_increment=Price.from_str("0.01"),
+            lot_size=Quantity.from_int(1),
+            ts_event=0,
+            ts_init=0,
+        )
+    )
+
+    t_open = datetime(2026, 11, 10, 14, 30, tzinfo=timezone.utc)  # 09:30 ET
+    rows = []
+    for m in range(5):
+        rows.append(
+            {
+                "ts_utc": t_open + timedelta(minutes=m),
+                "open": 6.80, "high": 6.85, "low": 6.79, "close": 6.82,
+                "volume": 1000, "bid": 6.81, "ask": 6.83, "bid_size": 500, "ask_size": 500,
+            }
+        )
+    # 09:35 ET breakout entry @ 6.90 (trailing stop ~ 6.762)
+    rows.append(
+        {
+            "ts_utc": t_open + timedelta(minutes=5),
+            "open": 6.83, "high": 6.91, "low": 6.83, "close": 6.89,
+            "volume": 5000, "bid": 6.88, "ask": 6.90, "bid_size": 800, "ask_size": 400,
+        }
+    )
+    data = _build_backtest_data(inst_id, bar_type, rows)
+    # Inject transient bad ticks after entry:
+    # 1) Zero-bid tick at 10:00 ET (must NOT trigger EXIT_STOP @ $0.01 or overwrite _last_quote)
+    t_zero = int(datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    data.append(
+        QuoteTick(
+            instrument_id=inst_id,
+            bid_price=Price.from_str("0.00"),
+            ask_price=Price.from_str("6.90"),
+            bid_size=Quantity.from_int(100),
+            ask_size=Quantity.from_int(100),
+            ts_event=t_zero,
+            ts_init=t_zero,
+        )
+    )
+    # 2) Inverted tick at 10:01 ET with bid=7.50 > ask=6.80 (must NOT ratchet trailing stop to 7.35!)
+    t_inv = int(datetime(2026, 11, 10, 15, 1, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    data.append(
+        QuoteTick(
+            instrument_id=inst_id,
+            bid_price=Price.from_str("7.50"),
+            ask_price=Price.from_str("6.80"),
+            bid_size=Quantity.from_int(100),
+            ask_size=Quantity.from_int(100),
+            ts_event=t_inv,
+            ts_init=t_inv,
+        )
+    )
+    # 3) Zero-bid tick at 15:55:01 ET (must NOT emit $0.01 EOD sell!)
+    t_eod_bad = int(datetime(2026, 11, 10, 20, 55, 1, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    data.append(
+        QuoteTick(
+            instrument_id=inst_id,
+            bid_price=Price.from_str("0.00"),
+            ask_price=Price.from_str("6.90"),
+            bid_size=Quantity.from_int(100),
+            ask_size=Quantity.from_int(100),
+            ts_event=t_eod_bad,
+            ts_init=t_eod_bad,
+        )
+    )
+    # 4) Valid tick at 15:55:05 ET closes position cleanly near 6.85
+    t_eod_ok = int(datetime(2026, 11, 10, 20, 55, 5, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    data.append(
+        QuoteTick(
+            instrument_id=inst_id,
+            bid_price=Price.from_str("6.85"),
+            ask_price=Price.from_str("6.87"),
+            bid_size=Quantity.from_int(500),
+            ask_size=Quantity.from_int(500),
+            ts_event=t_eod_ok,
+            ts_init=t_eod_ok,
+        )
+    )
+
+    eng.add_data(data)
+    eng.add_strategy(strategy)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"Timestamp\.utcnow is deprecated", category=Warning)
+        eng.run()
+
+    assert strategy.cache.positions_open_count(instrument_id=inst_id) == 0
+    events = store.query(symbol="XYZ")
+    exits = [e for e in events if e.event_type in (DecisionEventType.EXIT_STOP, DecisionEventType.EXIT_EOD)]
+    assert len(exits) == 1
+    assert exits[0].event_type == DecisionEventType.EXIT_EOD
+    assert exits[0].limit_price == pytest.approx(6.85)
+    assert strategy._last_quote is not None and strategy._last_quote.bid == pytest.approx(6.85)
+
+    # Direct defensive check on _handle_active_position_tick and _enforce_eod_flat with invalid QuoteSnapshot
+    bad_zero = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=0.0, ask=6.90, bid_size=100, ask_size=100,
+        ts_utc=datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc),
+    )
+    assert strategy._handle_active_position_tick(bad_zero, bad_zero.ts_utc, 1) is False
+    strategy._enforce_eod_flat(
+        bad_zero, bad_zero.ts_utc, bad_zero.ts_utc.astimezone(ET_TZ), {}, 1
+    )
+
+
+def test_subdollar_4dp_and_subpenny_ask_tick_precision_in_strategy(tmp_path: Path):
+    # 1) Sub-dollar (< $1.00) 4dp equity on MicroMomentumStrategy (both quote & bar paths)
+    cfg = BotConfig()
+    ledger_sub = SettledCashLedger(tmp_path / "sub.db", initial_settled_cash=2000.0)
+    guard_sub = RiskGuard(cfg, ledger_sub, start_of_day_equity=2000.0)
+    store_sub = ExplanationStore(tmp_path / "sub_exp.db", tmp_path / "sub_exp.jsonl")
+
+    strat_sub = STRATEGY_REGISTRY["micro_momentum"](
+        ExplainableStrategyConfig(
+            instrument_id="SUB.NASDAQ",
+            bar_type="SUB.NASDAQ-1-MINUTE-LAST-EXTERNAL",
+            venue="NASDAQ",
+            params={"min_imbalance": 0.20, "min_vol_burst": 1.2, "vol_window": 3.0, "target_pct": 0.015, "stop_pct": 0.05},
+        ),
+        bot_config=cfg,
+        risk_guard=guard_sub,
+        explanation_store=store_sub,
+    )
+    strat_sub._recent_vol_burst = 2.0
+    strat_sub._recent_bar_ts_ns = int(datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    q_sub = QuoteSnapshot(
+        symbol="SUB", venue="NASDAQ", bid=0.4530, ask=0.4532, bid_size=1200, ask_size=300,
+        ts_utc=datetime(2026, 11, 10, 15, 0, 10, tzinfo=timezone.utc),
+    )
+    quote_dec = strat_sub._evaluate_quote_entry(q_sub)
+    assert quote_dec is not None and quote_dec.limit_price == pytest.approx(0.4532)
+    q_subpenny = QuoteSnapshot(
+        symbol="SUB", venue="NASDAQ", bid=6.800, ask=6.804, bid_size=1200, ask_size=300,
+        ts_utc=datetime(2026, 11, 10, 15, 0, 10, tzinfo=timezone.utc),
+    )
+    subp_dec = strat_sub._evaluate_quote_entry(q_subpenny)
+    assert subp_dec is not None and subp_dec.limit_price == pytest.approx(6.81)
+
+    # Full BacktestEngine run on 4dp sub-dollar prices (< $1.00)
+    inst_sub = InstrumentId.from_str("SUB.NASDAQ")
+    bt_sub = BarType.from_str("SUB.NASDAQ-1-MINUTE-LAST-EXTERNAL")
+    eng1 = BacktestEngine(config=BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)))
+    eng1.add_venue(
+        venue=Venue("NASDAQ"), oms_type=OmsType.NETTING, account_type=AccountType.CASH,
+        base_currency=USD, starting_balances=[Money(2000.0, USD)], allow_cash_borrowing=False, bar_execution=False,
+    )
+    eng1.add_instrument(
+        Equity(
+            instrument_id=inst_sub, raw_symbol=Symbol("SUB"), currency=USD,
+            price_precision=4, price_increment=Price.from_str("0.0001"),
+            lot_size=Quantity.from_int(1), ts_event=0, ts_init=0,
+        )
+    )
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    sub_rows = []
+    for i in range(6):
+        ts = t0 + timedelta(minutes=i)
+        if i == 4:
+            o, h, l, c, v, b, a, bs, asz = 0.4528, 0.4535, 0.4525, 0.4532, 9000, 0.4530, 0.4532, 1500, 300
+        elif i == 5:
+            o, h, l, c, v, b, a, bs, asz = 0.4532, 0.5050, 0.4530, 0.5000, 2000, 0.4990, 0.5010, 500, 500
+        else:
+            o, h, l, c, v, b, a, bs, asz = 0.4520, 0.4525, 0.4518, 0.4522, 1000, 0.4520, 0.4524, 500, 500
+        q_ns = int(ts.timestamp() * 1_000_000_000) - 1_000_000
+        b_ns = int(ts.timestamp() * 1_000_000_000)
+        sub_rows.append(
+            QuoteTick(
+                instrument_id=inst_sub, bid_price=Price.from_str(f"{b:.4f}"), ask_price=Price.from_str(f"{a:.4f}"),
+                bid_size=Quantity.from_int(bs), ask_size=Quantity.from_int(asz), ts_event=q_ns, ts_init=q_ns,
+            )
+        )
+        sub_rows.append(
+            Bar(
+                bar_type=bt_sub, open=Price.from_str(f"{o:.4f}"), high=Price.from_str(f"{h:.4f}"),
+                low=Price.from_str(f"{l:.4f}"), close=Price.from_str(f"{c:.4f}"),
+                volume=Quantity.from_int(v), ts_event=b_ns, ts_init=b_ns,
+            )
+        )
+    eng1.add_data(sub_rows)
+    eng1.add_strategy(strat_sub)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"Timestamp\.utcnow is deprecated", category=Warning)
+        eng1.run()
+
+    assert strat_sub.cache.positions_closed_count(instrument_id=inst_sub) >= 1
+    sub_events = store_sub.query(symbol="SUB")
+    entry_ev = next(e for e in sub_events if e.event_type == DecisionEventType.ENTRY_FILLED)
+    assert entry_ev.limit_price == pytest.approx(0.4532)
+    assert strat_sub._marketable_exit_price(0.4530) == pytest.approx(0.4507)
+
+    # 2) Sub-penny >= $1.00 ask (6.804) rounds UP to 6.81 and fills immediately at 6.804
+    ledger_sp = SettledCashLedger(tmp_path / "sp.db", initial_settled_cash=2000.0)
+    guard_sp = RiskGuard(cfg, ledger_sp, start_of_day_equity=2000.0)
+    store_sp = ExplanationStore(tmp_path / "sp_exp.db", tmp_path / "sp_exp.jsonl")
+    strat_sp = STRATEGY_REGISTRY["micro_momentum"](
+        ExplainableStrategyConfig(
+            instrument_id="PEN.NASDAQ", bar_type="PEN.NASDAQ-1-MINUTE-LAST-EXTERNAL", venue="NASDAQ",
+            params={"min_imbalance": 0.20, "min_vol_burst": 1.2, "vol_window": 3.0, "target_pct": 0.01, "stop_pct": 0.05},
+        ),
+        bot_config=cfg, risk_guard=guard_sp, explanation_store=store_sp,
+    )
+    inst_sp = InstrumentId.from_str("PEN.NASDAQ")
+    bt_sp = BarType.from_str("PEN.NASDAQ-1-MINUTE-LAST-EXTERNAL")
+    eng2 = BacktestEngine(config=BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)))
+    eng2.add_venue(
+        venue=Venue("NASDAQ"), oms_type=OmsType.NETTING, account_type=AccountType.CASH,
+        base_currency=USD, starting_balances=[Money(2000.0, USD)], allow_cash_borrowing=False, bar_execution=False,
+    )
+    eng2.add_instrument(
+        Equity(
+            instrument_id=inst_sp, raw_symbol=Symbol("PEN"), currency=USD,
+            price_precision=4, price_increment=Price.from_str("0.0001"),
+            lot_size=Quantity.from_int(1), ts_event=0, ts_init=0,
+        )
+    )
+    sp_rows = []
+    for i in range(5):
+        ts = t0 + timedelta(minutes=i)
+        b, a = (6.8000, 6.8040) if i == 4 else (6.7900, 6.8000)
+        bs, asz, v = (1500, 300, 9000) if i == 4 else (500, 500, 1000)
+        q_ns = int(ts.timestamp() * 1_000_000_000) - 1_000_000
+        b_ns = int(ts.timestamp() * 1_000_000_000)
+        sp_rows.append(
+            QuoteTick(
+                instrument_id=inst_sp, bid_price=Price.from_str(f"{b:.4f}"), ask_price=Price.from_str(f"{a:.4f}"),
+                bid_size=Quantity.from_int(bs), ask_size=Quantity.from_int(asz), ts_event=q_ns, ts_init=q_ns,
+            )
+        )
+        sp_rows.append(
+            Bar(
+                bar_type=bt_sp, open=Price.from_str("6.8000"), high=Price.from_str("6.8050"),
+                low=Price.from_str("6.7900"), close=Price.from_str("6.8030"),
+                volume=Quantity.from_int(v), ts_event=b_ns, ts_init=b_ns,
+            )
+        )
+    eng2.add_data(sp_rows)
+    eng2.add_strategy(strat_sp)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"Timestamp\.utcnow is deprecated", category=Warning)
+        eng2.run()
+
+    assert strat_sp.cache.positions_open_count(instrument_id=inst_sp) == 1
+    sp_orders = list(strat_sp.cache.orders())
+    assert len(sp_orders) == 1 and float(sp_orders[0].price) == pytest.approx(6.81)
+
+
+def test_unfilled_non_eod_stop_exit_reprices_downward_bounded_by_max_reprices(tmp_path: Path):
+    cfg = BotConfig()
+    # 1) Fast bid drop leaves initial EXIT_STOP resting -> reprices downward and fills well before 15:55 ET
+    ledger1 = SettledCashLedger(tmp_path / "rep1.db", initial_settled_cash=2000.0)
+    guard1 = RiskGuard(cfg, ledger1, start_of_day_equity=2000.0)
+    store1 = ExplanationStore(tmp_path / "rep1_exp.db", tmp_path / "rep1_exp.jsonl")
+    strat1 = STRATEGY_REGISTRY["micro_momentum"](
+        ExplainableStrategyConfig(
+            instrument_id="XYZ.NASDAQ",
+            bar_type="XYZ.NASDAQ-1-MINUTE-LAST-EXTERNAL",
+            venue="NASDAQ",
+            params={"min_imbalance": 0.20, "min_vol_burst": 1.2, "vol_window": 3.0, "target_pct": 0.10, "stop_pct": 0.01},
+            max_exit_slippage_pct=0.005,
+            max_exit_reprices=2,
+        ),
+        bot_config=cfg,
+        risk_guard=guard1,
+        explanation_store=store1,
+    )
+    inst_id = InstrumentId.from_str("XYZ.NASDAQ")
+    bt = BarType.from_str("XYZ.NASDAQ-1-MINUTE-LAST-EXTERNAL")
+    eng1 = BacktestEngine(config=BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)))
+    eng1.add_venue(
+        venue=Venue("NASDAQ"), oms_type=OmsType.NETTING, account_type=AccountType.CASH,
+        base_currency=USD, starting_balances=[Money(2000.0, USD)],
+        allow_cash_borrowing=False, bar_execution=False,
+        latency_model=LatencyModel(base_latency_nanos=50_000_000),  # 50ms order wire latency
+    )
+    eng1.add_instrument(
+        Equity(
+            instrument_id=inst_id, raw_symbol=Symbol("XYZ"), currency=USD,
+            price_precision=2, price_increment=Price.from_str("0.01"),
+            lot_size=Quantity.from_int(1), ts_event=0, ts_init=0,
+        )
+    )
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)  # 10:00 ET (far from 15:55 ET)
+    base_rows = [
+        {
+            "ts_utc": t0 + timedelta(minutes=i),
+            "open": 6.81, "high": 6.84, "low": 6.80, "close": 6.83 if i == 4 else 6.81,
+            "volume": 9000 if i == 4 else 1000,
+            "bid": 6.82 if i == 4 else 6.80, "ask": 6.83 if i == 4 else 6.82,
+            "bid_size": 1500 if i == 4 else 500, "ask_size": 300 if i == 4 else 500,
+        }
+        for i in range(5)
+    ]
+    data1 = _build_backtest_data(inst_id, bt, base_rows)
+    # 10:04:01: ensure latency-delayed BUY fills before 10:05:00 stop simulation
+    # 10:05:00.000: bid hits 6.75 (<= stop 6.76) -> submits SELL #1 @ 6.71 (arrives at +.100s)
+    # 10:05:00.050: bid drops to 6.60 BEFORE SELL #1 arrives -> SELL #1 rests unfilled at 6.71!
+    # 10:05:01.000: bid 6.58 < 6.71 -> strategy cancels SELL #1 & reprices SELL #2 @ 6.54 -> fills at 6.58!
+    t_fill1 = int((t0 + timedelta(minutes=4, seconds=1)).timestamp() * 1_000_000_000)
+    data1.append(
+        QuoteTick(
+            instrument_id=inst_id, bid_price=Price.from_str("6.82"), ask_price=Price.from_str("6.83"),
+            bid_size=Quantity.from_int(500), ask_size=Quantity.from_int(500), ts_event=t_fill1, ts_init=t_fill1,
+        )
+    )
+    for offset_ms, bid_str, ask_str in [
+        (0, "6.75", "6.77"),
+        (50, "6.60", "6.62"),
+        (1000, "6.58", "6.60"),
+        (2000, "6.58", "6.60"),
+        (2500, "6.58", "6.60"),
+        (3000, "6.58", "6.60"),
+    ]:
+        ts_ns = int((t0 + timedelta(minutes=5, milliseconds=offset_ms)).timestamp() * 1_000_000_000)
+        data1.append(
+            QuoteTick(
+                instrument_id=inst_id, bid_price=Price.from_str(bid_str), ask_price=Price.from_str(ask_str),
+                bid_size=Quantity.from_int(500), ask_size=Quantity.from_int(500), ts_event=ts_ns, ts_init=ts_ns,
+            )
+        )
+    eng1.add_data(data1)
+    eng1.add_strategy(strat1)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"Timestamp\.utcnow is deprecated", category=Warning)
+        eng1.run()
+
+    assert strat1.cache.positions_open_count(instrument_id=inst_id) == 0
+    sell_orders1 = [o for o in strat1.cache.orders() if o.is_sell]
+    assert len(sell_orders1) == 2
+    assert float(sell_orders1[0].price) == pytest.approx(6.71)
+    assert float(sell_orders1[1].price) == pytest.approx(6.54)
+    events1 = store1.query(symbol="XYZ")
+    assert any(e.event_type == DecisionEventType.EXIT_STOP for e in events1)
+
+    # 2) Bounded by max_exit_reprices=2 when bid keeps crashing past every limit before 50ms latency
+    ledger2 = SettledCashLedger(tmp_path / "rep2.db", initial_settled_cash=2000.0)
+    guard2 = RiskGuard(cfg, ledger2, start_of_day_equity=2000.0)
+    strat2 = STRATEGY_REGISTRY["micro_momentum"](
+        ExplainableStrategyConfig(
+            instrument_id="XYZ.NASDAQ",
+            bar_type="XYZ.NASDAQ-1-MINUTE-LAST-EXTERNAL",
+            venue="NASDAQ",
+            params={"min_imbalance": 0.20, "min_vol_burst": 1.2, "vol_window": 3.0, "target_pct": 0.10, "stop_pct": 0.01},
+            max_exit_slippage_pct=0.005,
+            max_exit_reprices=2,
+        ),
+        bot_config=cfg,
+        risk_guard=guard2,
+    )
+    eng2 = BacktestEngine(config=BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)))
+    eng2.add_venue(
+        venue=Venue("NASDAQ"), oms_type=OmsType.NETTING, account_type=AccountType.CASH,
+        base_currency=USD, starting_balances=[Money(2000.0, USD)],
+        allow_cash_borrowing=False, bar_execution=False,
+        latency_model=LatencyModel(base_latency_nanos=50_000_000),
+    )
+    eng2.add_instrument(
+        Equity(
+            instrument_id=inst_id, raw_symbol=Symbol("XYZ"), currency=USD,
+            price_precision=2, price_increment=Price.from_str("0.01"),
+            lot_size=Quantity.from_int(1), ts_event=0, ts_init=0,
+        )
+    )
+    data2 = _build_backtest_data(inst_id, bt, base_rows)
+    data2.append(
+        QuoteTick(
+            instrument_id=inst_id, bid_price=Price.from_str("6.82"), ask_price=Price.from_str("6.83"),
+            bid_size=Quantity.from_int(500), ask_size=Quantity.from_int(500), ts_event=t_fill1, ts_init=t_fill1,
+        )
+    )
+    # Initial exit at t=0ms (6.75 -> limit 6.71, arrives 100ms); drops at 50ms (6.50);
+    # Reprice #1 at 1000ms (6.45 -> cancel arrives 1100ms, limit 6.41 arrives 1200ms); drops at 1150ms (6.20);
+    # Reprice #2 at 2000ms (6.15 -> cancel arrives 2100ms, limit 6.11 arrives 2200ms); drops at 2150ms (5.90);
+    # Tick at 3000ms (5.85) & 4000ms (5.80) MUST NOT exceed max_exit_reprices=2 (max 3 total sells)!
+    for offset_ms, bid_str, ask_str in [
+        (0, "6.75", "6.77"),
+        (50, "6.50", "6.52"),
+        (200, "6.50", "6.52"),
+        (300, "6.45", "6.47"),
+        (450, "6.45", "6.47"),
+        (500, "6.20", "6.22"),
+        (700, "6.20", "6.22"),
+        (800, "6.15", "6.17"),
+        (950, "6.15", "6.17"),
+        (1000, "5.90", "5.92"),
+        (1200, "5.85", "5.87"),
+        (1300, "5.80", "5.82"),
+    ]:
+        ts_ns = int((t0 + timedelta(minutes=5, milliseconds=offset_ms)).timestamp() * 1_000_000_000)
+        data2.append(
+            QuoteTick(
+                instrument_id=inst_id, bid_price=Price.from_str(bid_str), ask_price=Price.from_str(ask_str),
+                bid_size=Quantity.from_int(500), ask_size=Quantity.from_int(500), ts_event=ts_ns, ts_init=ts_ns,
+            )
+        )
+    eng2.add_data(data2)
+    eng2.add_strategy(strat2)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"Timestamp\.utcnow is deprecated", category=Warning)
+        eng2.run()
+
+    sell_orders2 = [o for o in strat2.cache.orders() if o.is_sell]
+    assert len(sell_orders2) == 3  # 1 initial + 2 reprices max
+

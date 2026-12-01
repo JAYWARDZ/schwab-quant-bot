@@ -422,3 +422,159 @@ def test_polygon_quote_enrichment_is_bounded_sanitized_and_narrow_on_errors(
     monkeypatch.setattr("schwab_bot.data.feeds.RESTClient", BuggyQuoteClient)
     with pytest.raises(TypeError):
         loader.load_bars("BUGFAIL", date(2026, 9, 1), date(2026, 9, 1), source="polygon")
+
+
+def test_polygon_multiday_quotes_not_starved_asof_tolerance_and_databento_sanitization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loader = HistoricalDataLoader(tmp_path / "cache")
+
+    # 1) _enrich_bars_with_quotes: 5-min tolerance & drop inverted/NaN instead of forging 0-spread
+    t_day1_open = pd.Timestamp("2026-09-01T13:30:00Z")
+    t_day1_late = pd.Timestamp("2026-09-01T15:30:00Z")  # 2h later -> outside 5min tolerance
+    t_day2_open = pd.Timestamp("2026-09-02T13:30:00Z")
+    bars_in = pd.DataFrame(
+        {
+            "ts_utc": [t_day1_open, t_day1_late, t_day2_open],
+            "open": [6.80, 7.10, 7.20],
+            "high": [6.82, 7.12, 7.22],
+            "low": [6.78, 7.08, 7.18],
+            "close": [6.80, 7.10, 7.20],
+            "volume": [1000, 1000, 1000],
+            "bid": [6.79, 7.09, 7.19],
+            "ask": [6.81, 7.11, 7.21],
+            "bid_size": [100, 100, 100],
+            "ask_size": [100, 100, 100],
+            "venue": ["NASDAQ", "NASDAQ", "NASDAQ"],
+        }
+    )
+    quotes_in = pd.DataFrame(
+        {
+            "ts_utc": [
+                t_day1_open - pd.Timedelta(seconds=10),
+                t_day1_late - pd.Timedelta(seconds=5),  # Inverted -> MUST be dropped, NOT clamped to 0-spread!
+                t_day2_open - pd.Timedelta(seconds=5),  # NaN -> MUST be dropped
+            ],
+            "bid": [6.77, 7.15, float("nan")],
+            "ask": [6.83, 7.05, 7.25],
+            "bid_size": [300, 200, 100],
+            "ask_size": [400, 200, 100],
+        }
+    )
+    enriched = _enrich_bars_with_quotes(bars_in, quotes_in)
+    # Bar 0 gets fresh Day-1 quote (6.77 / 6.83)
+    assert enriched.loc[0, "bid"] == pytest.approx(6.77)
+    assert enriched.loc[0, "ask"] == pytest.approx(6.83)
+    # Bar 1 must NOT get stale Bar 0 quote (2h old) and must NOT forge 7.15/7.15 from inverted quote; uses Bar 1 fallback
+    assert enriched.loc[1, "bid"] == pytest.approx(7.09)
+    assert enriched.loc[1, "ask"] == pytest.approx(7.11)
+    # Bar 2 must NOT get stale Day-1 quote across days; uses Bar 2 fallback
+    assert enriched.loc[2, "bid"] == pytest.approx(7.19)
+    assert enriched.loc[2, "ask"] == pytest.approx(7.21)
+
+    # 2) Multi-day Polygon fetch chunks windows so Day 1 volume doesn't starve Day 2 quotes
+    monkeypatch.setenv("POLYGON_API_KEY", "test-poly-key")
+    monkeypatch.setattr("schwab_bot.data.feeds._MAX_POLYGON_QUOTES", 2)
+
+    class MultiDayPolygonClient:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def list_aggs(self, ticker, multiplier, timespan, from_, to, **kwargs):
+            return [
+                SimpleNamespace(
+                    timestamp=int(t_day1_open.timestamp() * 1000),
+                    open=6.80, high=6.82, low=6.78, close=6.80, volume=5000, otc=False,
+                ),
+                SimpleNamespace(
+                    timestamp=int(t_day2_open.timestamp() * 1000),
+                    open=7.20, high=7.22, low=7.18, close=7.20, volume=5000, otc=False,
+                ),
+            ]
+
+        def list_quotes(self, ticker, timestamp_gte=None, timestamp_lte=None, timestamp_lt=None, **kwargs):
+            gte_ts = pd.Timestamp(timestamp_gte)
+            if gte_ts.tzinfo is None:
+                gte_ts = gte_ts.tz_localize("UTC")
+            day1_quotes = [
+                SimpleNamespace(sip_timestamp=int((t_day1_open - pd.Timedelta(seconds=3)).value), bid_price=6.76, ask_price=6.84, bid_size=300, ask_size=300),
+                SimpleNamespace(sip_timestamp=int((t_day1_open - pd.Timedelta(seconds=2)).value), bid_price=6.77, ask_price=6.83, bid_size=300, ask_size=300),
+                SimpleNamespace(sip_timestamp=int((t_day1_open - pd.Timedelta(seconds=1)).value), bid_price=6.78, ask_price=6.82, bid_size=300, ask_size=300),
+            ]
+            day2_quotes = [
+                SimpleNamespace(sip_timestamp=int((t_day2_open - pd.Timedelta(seconds=2)).value), bid_price=7.16, ask_price=7.24, bid_size=500, ask_size=500),
+            ]
+            # If called with full range starting on Day 1, Day 1 floods limit=2 and starves Day 2
+            if gte_ts.date() <= date(2026, 9, 1):
+                return day1_quotes + day2_quotes
+            return day2_quotes
+
+    monkeypatch.setattr("schwab_bot.data.feeds.RESTClient", MultiDayPolygonClient)
+    multi_df = loader.load_bars("MULTI", date(2026, 9, 1), date(2026, 9, 2), source="polygon")
+    assert len(multi_df) == 2
+    assert multi_df.loc[1, "bid"] == pytest.approx(7.16)
+    assert multi_df.loc[1, "ask"] == pytest.approx(7.24)
+
+    # 3) Databento L1 & OHLCV loaders sanitize NaN, one-sided, non-positive, and inverted quotes/bars
+    class FakeStore:
+        def __init__(self, df: pd.DataFrame) -> None:
+            self._df = df
+
+        def to_df(self) -> pd.DataFrame:
+            return self._df
+
+    class DirtyDatabentoTimeseries:
+        def get_range(self, dataset, start, end, symbols, schema, **kwargs):
+            if schema == "mbp-1":
+                idx = pd.to_datetime(
+                    [
+                        "2026-09-01T13:30:00Z",  # NaN bid (one-sided)
+                        "2026-09-01T13:30:10Z",  # zero ask
+                        "2026-09-01T13:30:20Z",  # inverted (bid > ask)
+                        "2026-09-01T13:30:30Z",  # valid quote with NaN sizes/price
+                    ],
+                    utc=True,
+                )
+                return FakeStore(
+                    pd.DataFrame(
+                        {
+                            "bid_px_00": [float("nan"), 6.80, 6.90, 6.82],
+                            "ask_px_00": [6.85, 0.0, 6.80, 6.84],
+                            "bid_sz_00": [100.0, 100.0, 100.0, float("nan")],
+                            "ask_sz_00": [100.0, 100.0, 100.0, 200.0],
+                            "price": [6.85, 6.80, 6.85, float("nan")],
+                            "size": [10.0, 10.0, 10.0, float("nan")],
+                        },
+                        index=idx,
+                    )
+                )
+            idx_bars = pd.to_datetime(["2026-09-01T13:30:00Z", "2026-09-01T13:31:00Z"], utc=True)
+            return FakeStore(
+                pd.DataFrame(
+                    {
+                        "open": [float("nan"), 6.81],
+                        "high": [6.85, 6.85],
+                        "low": [6.79, 6.80],
+                        "close": [0.0, 6.83],
+                        "volume": [float("nan"), 1200.0],
+                    },
+                    index=idx_bars,
+                )
+            )
+
+    class DirtyDatabentoHistorical:
+        def __init__(self, key: str) -> None:
+            self.timeseries = DirtyDatabentoTimeseries()
+
+    monkeypatch.setenv("DATABENTO_API_KEY", "test-db-key")
+    monkeypatch.setattr("schwab_bot.data.feeds.DatabentoHistorical", DirtyDatabentoHistorical)
+    clean_l1 = loader.load_l1_ticks("DIRTY", date(2026, 9, 1), date(2026, 9, 1), source="databento")
+    assert len(clean_l1) == 1
+    assert clean_l1.loc[0, "bid"] == pytest.approx(6.82)
+    assert clean_l1.loc[0, "ask"] == pytest.approx(6.84)
+    assert clean_l1.loc[0, "last_price"] == pytest.approx(6.83)
+
+    clean_bars = loader.load_bars("DIRTY", date(2026, 9, 1), date(2026, 9, 1), source="databento")
+    assert len(clean_bars) == 1
+    assert clean_bars.loc[0, "bid"] == pytest.approx(6.82)
+    assert clean_bars.loc[0, "ask"] == pytest.approx(6.84)

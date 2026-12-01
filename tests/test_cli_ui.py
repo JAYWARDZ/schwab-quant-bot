@@ -1494,3 +1494,245 @@ def test_live_reconcile_updates_guard_daily_equity_and_syncs_config_mode(
             AccountMode.OPTION_B_HIGH_TURNOVER_1X,
         )
     ]
+
+
+def test_paper_kill_switch_rehydrates_reservations_completed_trades_inverted_quote_and_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from schwab_bot.engine.ledger import SettledCashLedger
+
+    now_utc = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    # Persist an open BUY reservation in paper_ledger.db (2000.0 - 177.50 = 1822.50 available)
+    ledger = SettledCashLedger(tmp_path / "paper_ledger.db", initial_settled_cash=2000.0)
+    ledger.reserve_buy("work-1", notional=177.50, commission=0.0, as_of=now_utc.date())
+    assert ledger.available_settled_cash(now_utc.date()) == pytest.approx(1822.50)
+
+    prior_trade = {
+        "order_id": "prev-sell-1",
+        "symbol": "OLD",
+        "strategy": "vwap_pullback",
+        "shares": 20,
+        "entry_price": 6.50,
+        "exit_price": 7.25,
+        "entry_ts": (now_utc - timedelta(hours=2)).isoformat(),
+        "exit_ts": (now_utc - timedelta(hours=1)).isoformat(),
+        "gross_pnl": 15.20,
+        "spread_cost": 0.20,
+        "commission_cost": 0.0,
+        "net_pnl": 15.00,
+    }
+    (tmp_path / "paper_state.json").write_text(
+        json.dumps(
+            {
+                "strategy": "vwap_pullback",
+                "symbol": "XYZ",
+                "mode": AccountMode.OPTION_A_CASH_T1.value,
+                "halted": False,
+                "starting_equity": 2000.0,
+                "snapshot": {"equity": 2015.0, "settled_cash": 1822.50},
+                "open_buy_reservations": {"work-1": 177.50},
+                "completed_trades": [prior_trade],
+                "open_positions": {
+                    "XYZ": {
+                        "symbol": "XYZ",
+                        "venue": "NASDAQ",
+                        "strategy": "vwap_pullback",
+                        "shares": 30,
+                        "avg_entry_price": 6.80,
+                        "entry_commission": 0.0,
+                        "entry_ts": now_utc.isoformat(),
+                        "entry_bid": 6.79,
+                        "entry_ask": 6.80,
+                        "last_price": 6.90,
+                    }
+                },
+                "working_orders": {
+                    "work-1": {
+                        "order_id": "work-1",
+                        "symbol": "LMN",
+                        "venue": "NASDAQ",
+                        "strategy": "orb_breakout",
+                        "side": "BUY",
+                        "shares": 25,
+                        "filled_shares": 0,
+                        "limit_price": 7.10,
+                        "target_move_per_share": 0.20,
+                        "status": "WORKING",
+                        "reason": "ok",
+                        "submitted_at": now_utc.isoformat(),
+                    }
+                },
+                # Inverted last_quotes["XYZ"] (bid > ask) must be ignored in favor of valid last_price=6.90
+                "last_quotes": {
+                    "XYZ": {
+                        "symbol": "XYZ",
+                        "venue": "NASDAQ",
+                        "bid": 7.50,
+                        "ask": 6.80,
+                        "bid_size": 200,
+                        "ask_size": 200,
+                        "ts_utc": now_utc.isoformat(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert main(["kill", "--target", "paper", "--data-dir", str(tmp_path)]) == 0
+
+    # 1) Reservation in paper_ledger.db MUST be released back to $2,000.00
+    reopened_ledger = SettledCashLedger(tmp_path / "paper_ledger.db", initial_settled_cash=2000.0)
+    assert reopened_ledger.available_settled_cash(now_utc.date()) == pytest.approx(2000.0)
+
+    # 2) Flattened via valid last_price (6.90), NOT inverted bid (7.50), and prior completed trade preserved!
+    updated_state = json.loads((tmp_path / "paper_state.json").read_text(encoding="utf-8"))
+    assert sum(w["trades"] for w in updated_state["scorecard"]["weeks"]) == 2
+    assert len(updated_state["completed_trades"]) == 2
+    assert updated_state["completed_trades"][1]["exit_price"] == pytest.approx(6.90)
+
+    # 3) If both last_quotes (inverted) and last_price (0.0) are invalid, paper kill fails rather than using inverted quote
+    bad_dir = tmp_path / "bad_paper_q"
+    bad_dir.mkdir()
+    (bad_dir / "paper_state.json").write_text(
+        json.dumps(
+            {
+                "strategy": "vwap_pullback",
+                "symbol": "XYZ",
+                "mode": AccountMode.OPTION_A_CASH_T1.value,
+                "halted": False,
+                "open_positions": {
+                    "XYZ": {
+                        "symbol": "XYZ", "venue": "NASDAQ", "strategy": "vwap_pullback",
+                        "shares": 10, "avg_entry_price": 6.80, "entry_commission": 0.0,
+                        "entry_ts": now_utc.isoformat(), "entry_bid": 6.79, "entry_ask": 6.80, "last_price": 0.0,
+                    }
+                },
+                "working_orders": {},
+                "last_quotes": {
+                    "XYZ": {
+                        "symbol": "XYZ", "venue": "NASDAQ", "bid": 7.50, "ask": 6.80,
+                        "bid_size": 100, "ask_size": 100, "ts_utc": now_utc.isoformat(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main(["kill", "--target", "paper", "--data-dir", str(bad_dir)]) != 0
+
+    # 4) `bot kill --mode OPTION_B_HIGH_TURNOVER_1X` parses and forwards AccountMode to execute_kill_switch
+    captured_modes: list[AccountMode] = []
+
+    def _spy_exec(**kwargs):
+        captured_modes.append(kwargs["mode"])
+        return "live", {"canceled_orders": [], "cancel_errors": [], "flattened_symbols": [], "failed_symbols": []}
+
+    monkeypatch.setattr("schwab_bot.cli.execute_kill_switch", _spy_exec)
+    assert (
+        main(
+            [
+                "kill",
+                "--target",
+                "live",
+                "--mode",
+                AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+                "--equity",
+                "26000",
+                "--data-dir",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    assert captured_modes == [AccountMode.OPTION_B_HIGH_TURNOVER_1X]
+
+
+def test_streamlit_app_renders_all_five_tabs_isolates_demo_db_and_respects_ops_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from streamlit.testing.v1 import AppTest
+    from schwab_bot.ui.app import TAB_TITLES
+
+    monkeypatch.setenv("SCHWAB_BOT_DATA_DIR", str(tmp_path))
+    app_path = Path(__file__).resolve().parents[1] / "src" / "schwab_bot" / "ui" / "app.py"
+
+    # 1) Empty data_dir with sidebar set to Option B / $26,000 -> Tab 4 reflects $26,000 & Option B
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.run(timeout=30)
+    assert list(at.exception) == []
+    assert [t.label for t in at.tabs] == list(TAB_TITLES)
+
+    at.selectbox(key="sidebar_mode").set_value(AccountMode.OPTION_B_HIGH_TURNOVER_1X.value).run(timeout=30)
+    at.number_input(key="sidebar_equity").set_value(26000.0).run(timeout=30)
+    assert list(at.exception) == []
+    metric_pairs = {(m.label, m.value) for m in at.metric}
+    assert ("Account Equity", "$26,000.00") in metric_pairs
+    assert any(label == "1.0x Utilization (Option B)" for label, _ in metric_pairs)
+
+    # 2) Tab 1 scan + Tab 2 explorer + Tab 3 tuner write to demo_explanations.db, NEVER live explanations.db
+    at.button(key="btn_run_scan").click().run(timeout=30)
+    assert list(at.exception) == []
+    assert len(WatchlistStore(tmp_path / "watchlist.db").active_symbols()) >= 1
+
+    at.slider(key="exp_weeks").set_value(1).run(timeout=30)
+    at.button(key="btn_exp_replay").click().run(timeout=30)
+    assert list(at.exception) == []
+    assert (tmp_path / "demo_explanations.db").exists()
+    assert not (tmp_path / "explanations.db").exists()
+
+    at.slider(key="tune_weeks").set_value(4).run(timeout=30)
+    at.checkbox(key="tune_stress").set_value(False).run(timeout=30)
+    at.button(key="btn_tune_run").click().run(timeout=60)
+    assert list(at.exception) == []
+    assert not (tmp_path / "explanations.db").exists()
+
+    # 3) Persisted Option B paper_state.json + live explanations.db overrides sidebar Option A in Tab 4
+    (tmp_path / "paper_state.json").write_text(
+        json.dumps(
+            {
+                "strategy": "vwap_pullback",
+                "symbol": "XYZ",
+                "mode": AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+                "halted": False,
+                "snapshot": {
+                    "equity": 26500.0,
+                    "settled_cash": 26500.0,
+                    "unsettled_cash": 0.0,
+                    "open_long_market_value": 5300.0,
+                },
+                "scorecard": {"total_net_pnl": 500.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    live_store = ExplanationStore(tmp_path / "explanations.db", tmp_path / "explanations.jsonl")
+    live_store.record(
+        TradeExplanation(
+            ts_utc=datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc),
+            symbol="LIVEOP",
+            venue="NASDAQ",
+            strategy="vwap_pullback",
+            params_hash="live",
+            event_type=DecisionEventType.ENTRY_FILLED,
+            shares=50,
+            limit_price=6.80,
+            reason_summary="Live paper decision feed entry",
+            cost_check=_sample_cost_check(True),
+            mode=AccountMode.OPTION_B_HIGH_TURNOVER_1X,
+            settled_cash=26500.0,
+            slot_label="1/10",
+            weekly_net_pnl=500.0,
+        )
+    )
+
+    at2 = AppTest.from_file(str(app_path), default_timeout=30)
+    at2.run(timeout=30)  # Sidebar defaults to OPTION_A_CASH_T1
+    assert list(at2.exception) == []
+    metric_pairs2 = {(m.label, m.value) for m in at2.metric}
+    assert ("Account Equity", "$26,500.00") in metric_pairs2
+    assert any(label == "1.0x Utilization (Option B)" for label, _ in metric_pairs2)
+    text_vals = [t.value for t in at2.text]
+    assert any("LIVEOP" in txt for txt in text_vals)
+    # Synthetic demo symbol "XYZ" from demo_explanations.db must NOT appear in Tab 4 live feed
+    assert not any(" XYZ " in txt for txt in text_vals)

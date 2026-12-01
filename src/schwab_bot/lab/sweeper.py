@@ -106,13 +106,13 @@ def _prepare_market_frame(bars_df: pd.DataFrame) -> pd.DataFrame:
         work[col] = work[col].astype("float64")
     work["volume"] = work["volume"].astype("float64")
     if "bid" not in work.columns:
-        work["bid"] = np.maximum(0.01, work["close"] - 0.01)
+        work["bid"] = np.maximum(1e-4, work["close"] - 0.01)
     else:
-        work["bid"] = np.maximum(0.01, work["bid"].astype("float64"))
+        work["bid"] = work["bid"].astype("float64")
     if "ask" not in work.columns:
         work["ask"] = np.maximum(work["bid"], work["close"] + 0.01)
     else:
-        work["ask"] = np.maximum(work["bid"], work["ask"].astype("float64"))
+        work["ask"] = work["ask"].astype("float64")
     if "bid_size" not in work.columns:
         work["bid_size"] = 100
     else:
@@ -167,7 +167,7 @@ class VectorBTSweeper:
         splits = build_walk_forward_splits(work_df, train_weeks=3, test_weeks=1)
         oos_frames = [test_df for _, test_df in splits]
 
-        candidates: list[SweepCandidate] = []
+        grouped_candidates: list[list[SweepCandidate]] = []
         for params in param_combos:
             full_signals = strategy_cls.evaluate_signals_df(work_df, params)
             oos_signals = [
@@ -175,6 +175,7 @@ class VectorBTSweeper:
                 for test_df in oos_frames
             ]
 
+            group: list[SweepCandidate] = []
             for mult in spread_multipliers:
                 mult_f = float(mult)
                 full_trades = self._simulate_window(
@@ -211,7 +212,7 @@ class VectorBTSweeper:
                 else:
                     oos_scorecard = None
 
-                candidates.append(
+                group.append(
                     SweepCandidate(
                         strategy=strategy_name,
                         params=dict(params),
@@ -220,9 +221,11 @@ class VectorBTSweeper:
                         out_of_sample_scorecard=oos_scorecard,
                     )
                 )
+            group.sort(key=self._rank_key)
+            grouped_candidates.append(group)
 
-        candidates.sort(key=self._rank_key)
-        return candidates
+        grouped_candidates.sort(key=self._group_rank_key)
+        return [cand for group in grouped_candidates for cand in group]
 
     def _simulate_window(
         self,
@@ -249,14 +252,15 @@ class VectorBTSweeper:
         half_spread = np.maximum(0.0, (ask - bid) * 0.5)
         spread_pct = np.where(ask > 0.0, (ask - bid) / ask, 1.0)
 
+        target_move = sig_df["target_move_per_share"].to_numpy(dtype="float64")
         est_shares = np.where(ask > 0.0, np.floor(slot_budget / ask), 0.0)
         base_rt_cost = np.maximum(0.0, ask - bid) * est_shares + 2.0 * per_side_comm
-        expected_gross = (
-            np.maximum(0.0, sig_df["target_move_per_share"].to_numpy(dtype="float64"))
-            * est_shares
-        )
+        expected_gross = np.maximum(0.0, target_move) * est_shares
         cost_ok = (
-            (bid > 0.0)
+            np.isfinite(bid)
+            & np.isfinite(ask)
+            & np.isfinite(target_move)
+            & (bid > 0.0)
             & (ask >= bid)
             & (ask < self.config.max_price)
             & (spread_pct <= self.config.max_spread_pct)
@@ -343,6 +347,72 @@ class VectorBTSweeper:
             cand.spread_multiplier,
         )
 
+    @staticmethod
+    def _group_rank_key(
+        group: list[SweepCandidate],
+    ) -> tuple[bool, float, float, float, float, float, float, float, float]:
+        if len(group) == 1:
+            cand = group[0]
+            primary = (
+                cand.out_of_sample_scorecard
+                if cand.out_of_sample_scorecard is not None
+                else cand.scorecard
+            )
+            return (
+                not (primary.total_net_pnl > 0.0),
+                -primary.weekly_win_rate,
+                -primary.total_net_pnl,
+                -cand.scorecard.weekly_win_rate,
+                -cand.scorecard.total_net_pnl,
+                -primary.weekly_win_rate,
+                -primary.total_net_pnl,
+                -cand.scorecard.weekly_win_rate,
+                -cand.scorecard.total_net_pnl,
+            )
+
+        base = min(group, key=lambda c: c.spread_multiplier)
+        stress = max(group, key=lambda c: c.spread_multiplier)
+        base_primary = (
+            base.out_of_sample_scorecard
+            if base.out_of_sample_scorecard is not None
+            else base.scorecard
+        )
+        stress_primary = (
+            stress.out_of_sample_scorecard
+            if stress.out_of_sample_scorecard is not None
+            else stress.scorecard
+        )
+        survives_stress = (
+            stress_primary.total_net_pnl > 0.0
+            and stress.scorecard.total_net_pnl > 0.0
+        )
+        return (
+            not survives_stress,
+            -stress_primary.weekly_win_rate,
+            -stress_primary.total_net_pnl,
+            -base_primary.weekly_win_rate,
+            -base_primary.total_net_pnl,
+            -stress.scorecard.weekly_win_rate,
+            -stress.scorecard.total_net_pnl,
+            -base.scorecard.weekly_win_rate,
+            -base.scorecard.total_net_pnl,
+        )
+
+
+def _uses_subpenny_precision(frame: pd.DataFrame) -> bool:
+    for col in ("open", "high", "low", "close", "bid", "ask"):
+        if col not in frame.columns:
+            continue
+        vals = frame[col].to_numpy(dtype="float64")
+        finite_pos = vals[np.isfinite(vals) & (vals > 0.0)]
+        if finite_pos.size == 0:
+            continue
+        if bool((finite_pos < 1.0).any()):
+            return True
+        if bool((np.abs(finite_pos - np.round(finite_pos, 2)) > 1e-6).any()):
+            return True
+    return False
+
 
 class NautilusVerifier:
     """Event-driven NautilusTrader BacktestEngine parity verifier using real Strategy classes."""
@@ -376,12 +446,13 @@ class NautilusVerifier:
 
         inst_id = InstrumentId.from_str(f"{clean_symbol}.{clean_venue}")
         bar_type = BarType.from_str(f"{clean_symbol}.{clean_venue}-1-MINUTE-LAST-EXTERNAL")
+        use_4dp = _uses_subpenny_precision(work_df)
         equity_inst = Equity(
             instrument_id=inst_id,
             raw_symbol=Symbol(clean_symbol),
             currency=USD,
-            price_precision=2,
-            price_increment=Price.from_str("0.01"),
+            price_precision=4 if use_4dp else 2,
+            price_increment=Price.from_str("0.0001" if use_4dp else "0.01"),
             lot_size=Quantity.from_int(1),
             ts_event=0,
             ts_init=0,
@@ -429,10 +500,14 @@ class NautilusVerifier:
             engine.add_instrument(equity_inst)
 
             ts_idx = pd.DatetimeIndex(work_df["ts_utc"])
+            raw_bid = work_df["bid"].to_numpy(dtype="float64")
+            raw_ask = work_df["ask"].to_numpy(dtype="float64")
+            safe_bid = np.where(np.isfinite(raw_bid) & (raw_bid >= 0.0), raw_bid, 0.0)
+            safe_ask = np.where(np.isfinite(raw_ask) & (raw_ask >= 0.0), raw_ask, 0.0)
             quote_df = pd.DataFrame(
                 {
-                    "bid_price": work_df["bid"].to_numpy(dtype="float64"),
-                    "ask_price": work_df["ask"].to_numpy(dtype="float64"),
+                    "bid_price": safe_bid,
+                    "ask_price": safe_ask,
                     "bid_size": work_df["bid_size"].to_numpy(dtype="int64"),
                     "ask_size": work_df["ask_size"].to_numpy(dtype="int64"),
                 },

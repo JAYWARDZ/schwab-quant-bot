@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 import os
 import re
 import zlib
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -139,28 +140,40 @@ def _normalize_l1_df(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _enrich_bars_with_quotes(bars_df: pd.DataFrame, quotes_df: pd.DataFrame) -> pd.DataFrame:
-    """Align L1 NBBO quotes onto OHLCV bars via backward merge_asof with safe fallbacks."""
+    """Align L1 NBBO quotes onto OHLCV bars via bounded backward merge_asof with safe fallbacks."""
     if bars_df.empty or quotes_df.empty:
         return bars_df
     q_df = quotes_df[["ts_utc", "bid", "ask", "bid_size", "ask_size"]].copy()
     q_df["ts_utc"] = _to_utc_ns(q_df["ts_utc"])
-    q_df["bid"] = q_df["bid"].astype("float64")
-    q_df["ask"] = q_df["ask"].astype("float64")
-    q_df = q_df[(q_df["bid"] > 0.0) & (q_df["ask"] > 0.0)].sort_values("ts_utc")
+    q_df["bid"] = pd.to_numeric(q_df["bid"], errors="coerce").astype("float64")
+    q_df["ask"] = pd.to_numeric(q_df["ask"], errors="coerce").astype("float64")
+    valid_q = (
+        q_df["ts_utc"].notna()
+        & np.isfinite(q_df["bid"])
+        & np.isfinite(q_df["ask"])
+        & (q_df["bid"] > 0.0)
+        & (q_df["ask"] > 0.0)
+        & (q_df["ask"] >= q_df["bid"])
+    )
+    q_df = q_df[valid_q].sort_values("ts_utc")
     if q_df.empty:
         return bars_df
+    b_df = bars_df.drop(columns=["bid", "ask", "bid_size", "ask_size"]).copy()
+    b_df["ts_utc"] = _to_utc_ns(b_df["ts_utc"])
+    b_df = b_df.sort_values("ts_utc")
     merged = pd.merge_asof(
-        bars_df.drop(columns=["bid", "ask", "bid_size", "ask_size"]).sort_values("ts_utc"),
+        b_df,
         q_df,
         on="ts_utc",
         direction="backward",
+        tolerance=pd.Timedelta("5min"),
     )
     fallback_bid = np.maximum(1e-4, np.maximum(merged["close"] - 0.01, merged["close"] * 0.99))
     merged["bid"] = np.maximum(1e-4, merged["bid"].fillna(fallback_bid).astype("float64"))
     fallback_ask = np.maximum(merged["bid"], merged["close"] + 0.01)
     merged["ask"] = np.maximum(merged["bid"], merged["ask"].fillna(fallback_ask).astype("float64"))
-    merged["bid_size"] = merged["bid_size"].fillna(100).astype("int64")
-    merged["ask_size"] = merged["ask_size"].fillna(100).astype("int64")
+    merged["bid_size"] = pd.to_numeric(merged["bid_size"], errors="coerce").fillna(100).clip(lower=0).astype("int64")
+    merged["ask_size"] = pd.to_numeric(merged["ask_size"], errors="coerce").fillna(100).clip(lower=0).astype("int64")
     return _normalize_bars_df(merged)
 
 
@@ -517,17 +530,66 @@ class HistoricalDataLoader:
             )
         bars_df = _normalize_bars_df(pd.DataFrame(bar_rows))
 
-        # Enrich bars with bounded NBBO quotes via merge_asof when available.
+        # Enrich bars with bounded per-hour NBBO quote windows via merge_asof when available.
+        bar_hours = (
+            pd.to_datetime(bars_df["ts_utc"], utc=True)
+            .dt.floor("1h")
+            .drop_duplicates()
+            .sort_values()
+        )
+        q_rows: list[dict[str, Any]] = []
         try:
-            quotes_iter = client.list_quotes(
-                ticker=symbol,
-                timestamp_gte=start.isoformat(),
-                timestamp_lte=end.isoformat(),
-                sort="timestamp",
-                order="asc",
-                limit=_MAX_POLYGON_QUOTES,
-            )
-            quotes = list(itertools.islice(quotes_iter, _MAX_POLYGON_QUOTES))
+            for hour_ts in bar_hours:
+                hour_dt = hour_ts.to_pydatetime()
+                win_start = (hour_dt - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                win_end = (hour_dt + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                quotes_iter = client.list_quotes(
+                    ticker=symbol,
+                    timestamp_gte=win_start,
+                    timestamp_lt=win_end,
+                    sort="timestamp",
+                    order="asc",
+                    limit=_MAX_POLYGON_QUOTES,
+                )
+                chunk = list(itertools.islice(quotes_iter, _MAX_POLYGON_QUOTES))
+                for q in chunk:
+                    if (
+                        getattr(q, "sip_timestamp", None) is None
+                        or getattr(q, "bid_price", None) is None
+                        or getattr(q, "ask_price", None) is None
+                    ):
+                        continue
+                    bid_val = float(q.bid_price)
+                    ask_val = float(q.ask_price)
+                    if not (
+                        math.isfinite(bid_val)
+                        and math.isfinite(ask_val)
+                        and bid_val > 0.0
+                        and ask_val > 0.0
+                        and ask_val >= bid_val
+                    ):
+                        continue
+                    raw_bsz = getattr(q, "bid_size", None)
+                    raw_asz = getattr(q, "ask_size", None)
+                    bsz = (
+                        int(raw_bsz)
+                        if raw_bsz is not None and math.isfinite(float(raw_bsz)) and int(raw_bsz) > 0
+                        else 100
+                    )
+                    asz = (
+                        int(raw_asz)
+                        if raw_asz is not None and math.isfinite(float(raw_asz)) and int(raw_asz) > 0
+                        else 100
+                    )
+                    q_rows.append(
+                        {
+                            "ts_utc": pd.to_datetime(int(q.sip_timestamp), unit="ns", utc=True),
+                            "bid": bid_val,
+                            "ask": ask_val,
+                            "bid_size": bsz,
+                            "ask_size": asz,
+                        }
+                    )
         except (BadResponse, OSError, TimeoutError) as exc:
             logger.warning(
                 "Polygon quote enrichment unavailable for %s (%s..%s): %s",
@@ -536,24 +598,9 @@ class HistoricalDataLoader:
                 end.isoformat(),
                 exc,
             )
-            quotes = []
 
-        if quotes:
-            q_rows = [
-                {
-                    "ts_utc": pd.to_datetime(int(q.sip_timestamp), unit="ns", utc=True),
-                    "bid": float(q.bid_price),
-                    "ask": float(q.ask_price),
-                    "bid_size": int(q.bid_size or 100),
-                    "ask_size": int(q.ask_size or 100),
-                }
-                for q in quotes
-                if getattr(q, "sip_timestamp", None) is not None
-                and getattr(q, "bid_price", None)
-                and getattr(q, "ask_price", None)
-            ]
-            if q_rows:
-                bars_df = _enrich_bars_with_quotes(bars_df, pd.DataFrame(q_rows))
+        if q_rows:
+            bars_df = _enrich_bars_with_quotes(bars_df, pd.DataFrame(q_rows))
 
         return bars_df
 
@@ -583,19 +630,59 @@ class HistoricalDataLoader:
         bsz_col = "bid_sz_00" if "bid_sz_00" in raw.columns else "bid_size"
         asz_col = "ask_sz_00" if "ask_sz_00" in raw.columns else "ask_size"
 
+        ts_utc = pd.to_datetime(raw[ts_col], utc=True, errors="coerce")
+        bid = pd.to_numeric(raw[bid_col], errors="coerce").astype("float64")
+        ask = pd.to_numeric(raw[ask_col], errors="coerce").astype("float64")
+        valid_mask = (
+            ts_utc.notna()
+            & np.isfinite(bid)
+            & np.isfinite(ask)
+            & (bid > 0.0)
+            & (ask > 0.0)
+            & (ask >= bid)
+        )
+        if not valid_mask.any():
+            return _normalize_l1_df(pd.DataFrame(columns=L1_COLUMNS))
+
+        bid_valid = bid[valid_mask]
+        ask_valid = ask[valid_mask]
+        mid_valid = (bid_valid + ask_valid) * 0.5
+        if "price" in raw.columns:
+            last_px = pd.to_numeric(raw.loc[valid_mask, "price"], errors="coerce").astype("float64")
+            last_px = last_px.where(np.isfinite(last_px) & (last_px > 0.0), mid_valid)
+        else:
+            last_px = mid_valid
+
+        bid_sz = (
+            pd.to_numeric(raw.loc[valid_mask, bsz_col], errors="coerce")
+            .fillna(0)
+            .clip(lower=0)
+            .astype("int64")
+        )
+        ask_sz = (
+            pd.to_numeric(raw.loc[valid_mask, asz_col], errors="coerce")
+            .fillna(0)
+            .clip(lower=0)
+            .astype("int64")
+        )
+        last_sz = (
+            pd.to_numeric(raw.loc[valid_mask, "size"], errors="coerce")
+            .fillna(0)
+            .clip(lower=0)
+            .astype("int64")
+            if "size" in raw.columns
+            else 0
+        )
+
         out = pd.DataFrame(
             {
-                "ts_utc": pd.to_datetime(raw[ts_col], utc=True),
-                "bid": raw[bid_col].astype("float64"),
-                "ask": raw[ask_col].astype("float64"),
-                "bid_size": raw[bsz_col].astype("int64"),
-                "ask_size": raw[asz_col].astype("int64"),
-                "last_price": (
-                    raw["price"].astype("float64")
-                    if "price" in raw.columns
-                    else (raw[bid_col] + raw[ask_col]) * 0.5
-                ),
-                "last_size": raw["size"].astype("int64") if "size" in raw.columns else 0,
+                "ts_utc": ts_utc[valid_mask],
+                "bid": bid_valid,
+                "ask": ask_valid,
+                "bid_size": bid_sz,
+                "ask_size": ask_sz,
+                "last_price": last_px,
+                "last_size": last_sz,
                 "venue": "NASDAQ",
             }
         )
@@ -627,18 +714,40 @@ class HistoricalDataLoader:
 
         raw = raw.reset_index()
         ts_col = "ts_event" if "ts_event" in raw.columns else raw.columns[0]
-        close_series = raw["close"].astype("float64")
-        fallback_bid = np.maximum(1e-4, np.maximum(close_series - 0.01, close_series * 0.99))
+        ts_utc = pd.to_datetime(raw[ts_col], utc=True, errors="coerce")
+        open_s = pd.to_numeric(raw["open"], errors="coerce").astype("float64")
+        high_s = pd.to_numeric(raw["high"], errors="coerce").astype("float64")
+        low_s = pd.to_numeric(raw["low"], errors="coerce").astype("float64")
+        close_s = pd.to_numeric(raw["close"], errors="coerce").astype("float64")
+        vol_s = pd.to_numeric(raw["volume"], errors="coerce").fillna(0).clip(lower=0).astype("int64")
+
+        valid_bars = (
+            ts_utc.notna()
+            & np.isfinite(open_s)
+            & np.isfinite(high_s)
+            & np.isfinite(low_s)
+            & np.isfinite(close_s)
+            & (open_s > 0.0)
+            & (high_s > 0.0)
+            & (low_s > 0.0)
+            & (close_s > 0.0)
+            & (high_s >= low_s)
+        )
+        if not valid_bars.any():
+            return _normalize_bars_df(pd.DataFrame(columns=BAR_COLUMNS))
+
+        close_clean = close_s[valid_bars]
+        fallback_bid = np.maximum(1e-4, np.maximum(close_clean - 0.01, close_clean * 0.99))
         bars_df = pd.DataFrame(
             {
-                "ts_utc": pd.to_datetime(raw[ts_col], utc=True),
-                "open": raw["open"].astype("float64"),
-                "high": raw["high"].astype("float64"),
-                "low": raw["low"].astype("float64"),
-                "close": close_series,
-                "volume": raw["volume"].astype("int64"),
+                "ts_utc": ts_utc[valid_bars],
+                "open": open_s[valid_bars],
+                "high": high_s[valid_bars],
+                "low": low_s[valid_bars],
+                "close": close_clean,
+                "volume": vol_s[valid_bars],
                 "bid": fallback_bid,
-                "ask": np.maximum(fallback_bid, close_series + 0.01),
+                "ask": np.maximum(fallback_bid, close_clean + 0.01),
                 "bid_size": 100,
                 "ask_size": 100,
                 "venue": "NASDAQ",

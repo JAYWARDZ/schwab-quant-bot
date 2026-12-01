@@ -63,6 +63,46 @@ def parse_et_time(hh_mm: str) -> time:
     return time(int(hour_str), int(minute_str))
 
 
+def _is_valid_quote(quote: QuoteSnapshot | None) -> bool:
+    if quote is None:
+        return False
+    return (
+        math.isfinite(quote.bid)
+        and math.isfinite(quote.ask)
+        and quote.bid > 0.0
+        and quote.ask > 0.0
+        and quote.ask >= quote.bid
+    )
+
+
+def marketable_buy_limit(ask: float, min_increment: float | None = None) -> float:
+    """Round an ask price up to the valid US equity tick (>= $1.00: $0.01, < $1.00: $0.0001)."""
+    if not math.isfinite(ask) or ask <= 0.0:
+        raise ValueError(f"ask price must be finite and positive (got {ask})")
+    tick = 0.01 if ask >= 1.0 else 0.0001
+    if min_increment is not None and math.isfinite(min_increment) and min_increment > tick:
+        tick = float(min_increment)
+    decimals = 2 if abs(tick - 0.01) < 1e-9 else 4
+    return round(math.ceil((ask - 1e-12) / tick) * tick, decimals)
+
+
+def marketable_sell_limit(
+    bid: float,
+    slippage_pct: float,
+    min_increment: float | None = None,
+) -> float:
+    """Compute a marketable sell limit floored to the valid US equity tick."""
+    if not math.isfinite(bid) or bid <= 0.0:
+        raise ValueError(f"bid price must be finite and positive (got {bid})")
+    raw = bid * (1.0 - max(0.0, float(slippage_pct)))
+    tick = 0.01 if raw >= 1.0 else 0.0001
+    if min_increment is not None and math.isfinite(min_increment) and min_increment > tick:
+        tick = float(min_increment)
+    decimals = 2 if abs(tick - 0.01) < 1e-9 else 4
+    floored = round(math.floor((raw + 1e-12) / tick) * tick, decimals)
+    return max(tick, floored)
+
+
 def compute_open_buy_reserves(
     orders_open: Iterable[Any],
     orders_inflight: Iterable[Any],
@@ -217,6 +257,7 @@ class ExplainableStrategyConfig(StrategyConfig, frozen=True):
     params: dict[str, float] = msgspec.field(default_factory=dict)
     eod_flat_et: str = "15:55"
     max_exit_slippage_pct: float = 0.005
+    max_exit_reprices: int = 5
 
 
 class BaseExplainableStrategy(Strategy):
@@ -245,6 +286,7 @@ class BaseExplainableStrategy(Strategy):
         self.symbol = self.instrument_id.symbol.value
         self.venue_str = config.venue.strip().upper() or self.instrument_id.venue.value
         self._eod_flat_time = parse_et_time(config.eod_flat_et)
+        self.max_exit_reprices = max(0, int(config.max_exit_reprices))
 
         meta = self.meta()
         self.params: dict[str, float] = {**meta.default_params, **dict(config.params)}
@@ -259,6 +301,7 @@ class BaseExplainableStrategy(Strategy):
         self._instrument: Instrument | None = None
         self._bar_history: deque[dict[str, Any]] = deque(maxlen=self.max_history_bars)
         self._last_quote: QuoteSnapshot | None = None
+        self._latest_raw_quote: QuoteSnapshot | None = None
         self._last_quote_recv_ns: int = 0
         self._last_indicators: dict[str, float] = {}
 
@@ -276,6 +319,9 @@ class BaseExplainableStrategy(Strategy):
         self._pending_exit_indicators: dict[str, float] = {}
         self._pending_exit_quote: QuoteSnapshot | None = None
         self._exit_commission_charged: bool = False
+        self._active_exit_limit_price: float | None = None
+        self._exit_reprice_attempts: int = 0
+        self._pending_exit_reprice: tuple[SignalDecision, QuoteSnapshot, int] | None = None
         self._eod_reprice_context: tuple[QuoteSnapshot, datetime, dict[str, float], int] | None = None
 
         self._active_entry_price: float | None = None
@@ -309,6 +355,7 @@ class BaseExplainableStrategy(Strategy):
     def on_stop(self) -> None:
         """Release any dangling symbol lock held by this strategy on stop."""
         self._eod_reprice_context = None
+        self._pending_exit_reprice = None
         if self.risk_guard is not None and self._open_position_qty() == 0:
             self.risk_guard.release_symbol_lock(self.symbol, self.meta().name)
 
@@ -325,6 +372,9 @@ class BaseExplainableStrategy(Strategy):
             ask_size=int(tick.ask_size),
             ts_utc=ts_utc,
         )
+        self._latest_raw_quote = quote
+        if not _is_valid_quote(quote):
+            return
         self._last_quote = quote
         self._last_quote_recv_ns = recv_ns
         self._maybe_roll_session_date(ts_utc, quote)
@@ -393,16 +443,30 @@ class BaseExplainableStrategy(Strategy):
                 if exit_decision is not None:
                     signal_ns = py_time.monotonic_ns()
                     self._submit_exit(exit_decision, open_qty, quote, quote_recv_ns, signal_ns)
+            else:
+                self._maybe_reprice_active_exit(quote, quote_recv_ns)
             return
 
         if not self._is_flat_and_idle() or not self._is_rth_entry_window(bar_ts_utc):
             return
 
         if bool(row["enter_long"]):
+            entry_quote = quote
+            if (
+                self._latest_raw_quote is not None
+                and not _is_valid_quote(self._latest_raw_quote)
+                and abs((bar_ts_utc - self._latest_raw_quote.ts_utc).total_seconds()) * 1000.0
+                <= self.bot_config.max_quote_age_ms
+            ):
+                entry_quote = self._latest_raw_quote
             stop_pct = float(row["stop_pct"])
             target_move = float(row["target_move_per_share"])
-            limit_px = round(quote.ask, 2)
-            stop_px = round(limit_px * (1.0 - stop_pct), 4) if stop_pct > 0.0 else None
+            limit_px = (
+                self._marketable_entry_price(entry_quote.ask)
+                if _is_valid_quote(entry_quote)
+                else float(entry_quote.ask)
+            )
+            stop_px = round(limit_px * (1.0 - stop_pct), 4) if stop_pct > 0.0 and math.isfinite(limit_px) else None
             decision = SignalDecision(
                 action="ENTER_LONG",
                 limit_price=limit_px,
@@ -412,7 +476,7 @@ class BaseExplainableStrategy(Strategy):
                 indicators=indicators,
             )
             signal_ns = py_time.monotonic_ns()
-            self._try_submit_entry(decision, quote, bar_ts_utc, quote_recv_ns, signal_ns)
+            self._try_submit_entry(decision, entry_quote, bar_ts_utc, quote_recv_ns, signal_ns)
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
         """Record broker/engine acceptance timestamp for latency telemetry."""
@@ -552,7 +616,7 @@ class BaseExplainableStrategy(Strategy):
         cost_snap = self._snapshot_for_quote(
             quote=quote,
             shares=fill_qty,
-            target_move=max(0.01, abs(fill_px - entry_avg)),
+            target_move=max(1e-4, abs(fill_px - entry_avg)),
             now_utc=fill_utc,
         )
         self._record_explanation(
@@ -578,6 +642,7 @@ class BaseExplainableStrategy(Strategy):
             self._pending_exit_reason = ""
             self._pending_exit_indicators = {}
             self._pending_exit_quote = None
+            self._active_exit_limit_price = None
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
         """Release buy cash reservation and symbol lock, and submit pending EOD reprice if queued."""
@@ -605,6 +670,8 @@ class BaseExplainableStrategy(Strategy):
         ts_utc: datetime,
         recv_ns: int,
     ) -> bool:
+        if not _is_valid_quote(quote):
+            return False
         open_qty = self._open_position_qty()
         et_dt = ts_utc.astimezone(_ET_TZ)
         if et_dt.time() >= self._eod_flat_time:
@@ -616,6 +683,7 @@ class BaseExplainableStrategy(Strategy):
 
         self._update_trailing_stop(quote.bid)
         if self._pending_exit_order_id is not None or self._has_open_orders():
+            self._maybe_reprice_active_exit(quote, recv_ns)
             return True
 
         decision: SignalDecision | None = None
@@ -641,6 +709,64 @@ class BaseExplainableStrategy(Strategy):
         if decision is not None:
             signal_ns = py_time.monotonic_ns()
             self._submit_exit(decision, open_qty, quote, recv_ns, signal_ns)
+        return True
+
+    def _maybe_reprice_active_exit(self, quote: QuoteSnapshot, recv_ns: int) -> bool:
+        if not _is_valid_quote(quote):
+            return False
+        if self._active_exit_limit_price is None:
+            return False
+        if self._pending_exit_event_type not in (
+            DecisionEventType.EXIT_STOP,
+            DecisionEventType.EXIT_PROFIT,
+        ):
+            return False
+        if self._exit_reprice_attempts >= self.max_exit_reprices:
+            return False
+        if self._pending_exit_reprice is not None or self._eod_reprice_context is not None:
+            return False
+        if self._open_position_qty() <= 0:
+            return False
+        if quote.bid >= self._active_exit_limit_price - 1e-9:
+            return False
+
+        inflight_sells = [
+            order
+            for order in self.cache.orders_inflight(instrument_id=self.instrument_id)
+            if order.is_sell
+        ]
+        if inflight_sells:
+            return False
+
+        open_sells = [
+            order
+            for order in self.cache.orders_open(instrument_id=self.instrument_id)
+            if order.is_sell and not order.is_pending_cancel
+        ]
+        if not open_sells:
+            return False
+
+        new_limit = self._marketable_exit_price(quote.bid)
+        target_limit_val = float(self._make_price(new_limit))
+        if target_limit_val >= self._active_exit_limit_price - 1e-9:
+            return False
+
+        base_reason = (
+            self._pending_exit_reason.split(" [Reprice #")[0]
+            if self._pending_exit_reason
+            else self._pending_exit_event_type.value
+        )
+        attempt_num = self._exit_reprice_attempts + 1
+        reprice_decision = SignalDecision(
+            action=self._pending_exit_event_type.value,
+            limit_price=new_limit,
+            reason_summary=f"{base_reason} [Reprice #{attempt_num} @ ${new_limit:.4f}]",
+            indicators=dict(self._pending_exit_indicators or self._last_indicators),
+        )
+        self._exit_reprice_attempts = attempt_num
+        self._pending_exit_reprice = (reprice_decision, quote, recv_ns)
+        for order in open_sells:
+            self.cancel_order(order)
         return True
 
     def _check_bar_exit(
@@ -702,6 +828,9 @@ class BaseExplainableStrategy(Strategy):
         indicators: dict[str, float],
         recv_ns: int,
     ) -> None:
+        if not _is_valid_quote(quote):
+            return
+        self._pending_exit_reprice = None
         if self._pending_entry_order_id is not None:
             pending = self._find_open_order(self._pending_entry_order_id)
             if pending is not None and pending.is_open and not pending.is_pending_cancel:
@@ -773,7 +902,38 @@ class BaseExplainableStrategy(Strategy):
         signal_ns: int,
     ) -> None:
         et_date = now_utc.astimezone(_ET_TZ).date()
-        limit_price = float(decision.limit_price or quote.ask)
+        if not _is_valid_quote(quote):
+            safe_target = (
+                float(decision.target_move_per_share)
+                if math.isfinite(decision.target_move_per_share)
+                else 0.0
+            )
+            cost_decision = evaluate_cost_gate(
+                quote=quote,
+                shares=1,
+                target_move_per_share=max(1e-4, safe_target),
+                now_utc=now_utc,
+                config=self.bot_config,
+            )
+            safe_limit = (
+                float(decision.limit_price)
+                if decision.limit_price is not None and math.isfinite(decision.limit_price)
+                else 0.0
+            )
+            self._record_skip(
+                now_utc=now_utc,
+                trade_date=et_date,
+                event_type=DecisionEventType.SKIPPED_COST_GATE,
+                shares=0,
+                limit_price=safe_limit,
+                decision=decision,
+                block_reason=cost_decision.reason,
+                cost_check=cost_decision.snapshot,
+                slot_label=f"0/{self.bot_config.target_slots}",
+            )
+            return
+        raw_limit = float(decision.limit_price if decision.limit_price is not None else quote.ask)
+        limit_price = self._marketable_entry_price(raw_limit) if raw_limit > 0.0 and math.isfinite(raw_limit) else raw_limit
         shares, slot_label, skip_event, skip_reason = self._compute_entry_shares(
             limit_price=limit_price,
             as_of=et_date,
@@ -941,6 +1101,8 @@ class BaseExplainableStrategy(Strategy):
         quote: QuoteSnapshot,
         quote_recv_ns: int,
         signal_ns: int,
+        *,
+        is_reprice: bool = False,
     ) -> None:
         limit_px = float(decision.limit_price or self._marketable_exit_price(quote.bid))
         order = self.order_factory.limit(
@@ -958,6 +1120,9 @@ class BaseExplainableStrategy(Strategy):
         self._pending_exit_reason = decision.reason_summary
         self._pending_exit_indicators = dict(decision.indicators)
         self._pending_exit_quote = quote
+        self._active_exit_limit_price = float(order.price)
+        if not is_reprice:
+            self._exit_reprice_attempts = 0
 
         self.submit_order(order)
         emit_ns = py_time.monotonic_ns()
@@ -1040,9 +1205,9 @@ class BaseExplainableStrategy(Strategy):
                     px_val = float(pos.avg_px_open)
             inst = self.cache.instrument(pos.instrument_id)
             mark_price_obj = (
-                inst.make_price(max(0.01, px_val))
+                inst.make_price(max(float(inst.price_increment), px_val))
                 if inst is not None
-                else Price.from_str(f"{max(0.0001, px_val):.4f}")
+                else Price.from_str(f"{max(1e-4, px_val):.4f}")
             )
             open_val += qty * px_val
             unrealized_pnl += float(pos.unrealized_pnl(mark_price_obj))
@@ -1105,29 +1270,48 @@ class BaseExplainableStrategy(Strategy):
             self._pending_entry_cost_check = None
             return
 
-        if order_id == self._pending_exit_order_id or self._eod_reprice_context is not None:
+        if (
+            order_id == self._pending_exit_order_id
+            or self._eod_reprice_context is not None
+            or self._pending_exit_reprice is not None
+        ):
             if order_id == self._pending_exit_order_id:
                 self._pending_exit_order_id = None
                 self._pending_exit_event_type = None
                 self._pending_exit_reason = ""
                 self._pending_exit_indicators = {}
                 self._pending_exit_quote = None
+                self._active_exit_limit_price = None
             if rejected_reason is not None:
                 self._eod_reprice_context = None
+                self._pending_exit_reprice = None
                 return
-            if self._eod_reprice_context is not None:
-                has_active_sell = any(
-                    o.is_sell
-                    for o in (
-                        *self.cache.orders_open(instrument_id=self.instrument_id),
-                        *self.cache.orders_inflight(instrument_id=self.instrument_id),
-                    )
+            has_active_sell = any(
+                o.is_sell
+                for o in (
+                    *self.cache.orders_open(instrument_id=self.instrument_id),
+                    *self.cache.orders_inflight(instrument_id=self.instrument_id),
                 )
-                open_qty = self._open_position_qty()
+            )
+            open_qty = self._open_position_qty()
+            if self._eod_reprice_context is not None:
+                self._pending_exit_reprice = None
                 if not has_active_sell and open_qty > 0:
                     quote, et_dt, indicators, recv_ns = self._eod_reprice_context
                     self._eod_reprice_context = None
                     self._submit_eod_exit(open_qty, quote, et_dt, indicators, recv_ns)
+            elif self._pending_exit_reprice is not None:
+                if not has_active_sell and open_qty > 0:
+                    decision, quote, recv_ns = self._pending_exit_reprice
+                    self._pending_exit_reprice = None
+                    self._submit_exit(
+                        decision,
+                        open_qty,
+                        quote,
+                        recv_ns,
+                        py_time.monotonic_ns(),
+                        is_reprice=True,
+                    )
 
     def _record_explanation(
         self,
@@ -1208,16 +1392,18 @@ class BaseExplainableStrategy(Strategy):
         target_move: float,
         now_utc: datetime,
     ) -> CostCheckSnapshot:
+        safe_target = float(target_move) if math.isfinite(target_move) else 0.0
         return evaluate_cost_gate(
             quote=quote,
             shares=max(1, shares),
-            target_move_per_share=max(0.01, target_move),
+            target_move_per_share=max(1e-4, safe_target),
             now_utc=now_utc,
             config=self.bot_config,
         ).snapshot
 
     def _quote_for_bar(self, bar_ts_utc: datetime, close_px: float) -> QuoteSnapshot:
-        if self._last_quote is not None:
+        if _is_valid_quote(self._last_quote):
+            assert self._last_quote is not None
             return self._last_quote
         bid = round(max(1e-4, close_px - 0.01), 4)
         ask = round(max(bid, close_px + 0.01), 4)
@@ -1231,14 +1417,28 @@ class BaseExplainableStrategy(Strategy):
             ts_utc=bar_ts_utc,
         )
 
+    def _instrument_min_increment(self) -> float | None:
+        if self._instrument is not None:
+            return float(self._instrument.price_increment)
+        return None
+
+    def _marketable_entry_price(self, ask: float) -> float:
+        return marketable_buy_limit(ask, min_increment=self._instrument_min_increment())
+
     def _marketable_exit_price(self, bid: float) -> float:
-        raw = max(0.01, bid * (1.0 - self.config.max_exit_slippage_pct))
-        return round(raw, 2)
+        return marketable_sell_limit(
+            bid,
+            self.config.max_exit_slippage_pct,
+            min_increment=self._instrument_min_increment(),
+        )
 
     def _make_price(self, value: float) -> Price:
         if self._instrument is not None:
-            return self._instrument.make_price(max(0.01, value))
-        return Price.from_str(f"{max(0.01, value):.2f}")
+            min_tick = float(self._instrument.price_increment)
+            return self._instrument.make_price(max(min_tick, value))
+        if value < 1.0:
+            return Price.from_str(f"{max(1e-4, value):.4f}")
+        return Price.from_str(f"{value:.2f}")
 
     def _make_qty(self, shares: int) -> Quantity:
         if self._instrument is not None:
@@ -1313,6 +1513,9 @@ class BaseExplainableStrategy(Strategy):
         self._active_stop_pct = 0.0
         self._active_highest_price = None
         self._active_bars_held = 0
+        self._active_exit_limit_price = None
+        self._exit_reprice_attempts = 0
+        self._pending_exit_reprice = None
         self._eod_reprice_context = None
 
     @staticmethod

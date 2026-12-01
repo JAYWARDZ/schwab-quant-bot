@@ -476,3 +476,152 @@ def test_vectorbt_sweeper_does_not_fallback_to_in_sample_when_oos_has_zero_trade
     assert len(results[0].out_of_sample_scorecard.weeks) >= 1
     assert results[0].out_of_sample_scorecard.total_net_pnl > 0.0
     assert results[0].params["min_rvol"] < 1.8
+
+
+def test_vectorbt_sweeper_prefers_2x_spread_resilient_params_over_fragile_1x_leader(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from schwab_bot.strategies import STRATEGY_REGISTRY, StrategyMeta
+
+    class _StressCompareStrategy:
+        trailing_stop = False
+
+        @classmethod
+        def meta(cls) -> StrategyMeta:
+            return StrategyMeta(
+                name="_stress_cmp",
+                display_name="StressCmp",
+                archetype="test",
+                plain_english_guide="test",
+                default_params={"mode_flag": 0.0},
+                param_grid={"mode_flag": [0.0, 1.0]},  # 0=fragile high 1x, 1=robust under 2x
+            )
+
+        @classmethod
+        def evaluate_signals_df(cls, df: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:
+            n = len(df)
+            flag = float(params.get("mode_flag", 0.0))
+            enter = [False] * n
+            exit_arr = [False] * n
+            if flag < 0.5:
+                # Fragile: enters wide-spread bars (0->1, 2->3) -> profitable at 1x, negative at 2x
+                enter[0] = True
+                exit_arr[1] = True
+                enter[2] = True
+                exit_arr[3] = True
+            else:
+                # Robust: enters tight-spread bar (4->5) -> slightly lower 1x PnL, stays positive at 2x
+                enter[4] = True
+                exit_arr[5] = True
+            return pd.DataFrame(
+                {
+                    "enter_long": enter,
+                    "exit_long": exit_arr,
+                    "reason": ["sig"] * n,
+                    "target_move_per_share": [0.50] * n,
+                    "stop_pct": [0.0] * n,
+                },
+                index=df.index,
+            )
+
+    monkeypatch.setitem(STRATEGY_REGISTRY, "_stress_cmp", _StressCompareStrategy)
+    et_tz = ZoneInfo("America/New_York")
+    t0 = datetime(2026, 10, 5, 10, 0, tzinfo=et_tz).astimezone(timezone.utc)
+    # Bars 0-3: wide spread (0.08 -> half=0.04) with small mid gain (+0.11/sh):
+    #   1.0x net = +0.03/sh * 2 trades; 2.0x net = -0.05/sh * 2 trades (NEGATIVE under 2x!)
+    # Bars 4-5: tight spread (0.01 -> half=0.005) with moderate mid gain (+0.05/sh):
+    #   1.0x net = +0.04/sh (lower than fragile's 0.06/sh); 2.0x net = +0.03/sh (POSITIVE under 2x!)
+    bars = pd.DataFrame(
+        [
+            {"ts_utc": t0 + timedelta(minutes=0), "open": 6.80, "high": 6.85, "low": 6.75, "close": 6.80, "volume": 1000, "bid": 6.76, "ask": 6.84, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=1), "open": 6.91, "high": 6.96, "low": 6.86, "close": 6.91, "volume": 1000, "bid": 6.87, "ask": 6.95, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=2), "open": 6.80, "high": 6.85, "low": 6.75, "close": 6.80, "volume": 1000, "bid": 6.76, "ask": 6.84, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=3), "open": 6.91, "high": 6.96, "low": 6.86, "close": 6.91, "volume": 1000, "bid": 6.87, "ask": 6.95, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=4), "open": 6.80, "high": 6.81, "low": 6.79, "close": 6.80, "volume": 1000, "bid": 6.795, "ask": 6.805, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=5), "open": 6.85, "high": 6.86, "low": 6.84, "close": 6.85, "volume": 1000, "bid": 6.845, "ask": 6.855, "venue": "NASDAQ"},
+        ]
+    )
+
+    results = VectorBTSweeper(BotConfig()).sweep(
+        "_stress_cmp", bars, starting_equity=2000.0, spread_multipliers=(1.0, 2.0)
+    )
+    fragile_2x = next(r for r in results if r.params["mode_flag"] == 0.0 and r.spread_multiplier == 2.0)
+    fragile_1x = next(r for r in results if r.params["mode_flag"] == 0.0 and r.spread_multiplier == 1.0)
+    robust_1x = next(r for r in results if r.params["mode_flag"] == 1.0 and r.spread_multiplier == 1.0)
+    robust_2x = next(r for r in results if r.params["mode_flag"] == 1.0 and r.spread_multiplier == 2.0)
+    assert fragile_1x.scorecard.total_net_pnl > robust_1x.scorecard.total_net_pnl > 0.0
+    assert fragile_2x.scorecard.total_net_pnl < 0.0
+    assert robust_2x.scorecard.total_net_pnl > 0.0
+    assert results[0].params["mode_flag"] == 1.0
+
+
+def test_nautilus_verifier_subdollar_4dp_and_preserves_inverted_quotes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from schwab_bot.lab.sweeper import _prepare_market_frame
+    from schwab_bot.strategies import BaseExplainableStrategy, STRATEGY_REGISTRY, StrategyMeta
+
+    class _SimpleVerifyStrategy(BaseExplainableStrategy):
+        @classmethod
+        def meta(cls) -> StrategyMeta:
+            return StrategyMeta(
+                name="_simple_verify",
+                display_name="SimpleVerify",
+                archetype="test",
+                plain_english_guide="test",
+                default_params={"stop_pct": 0.05},
+                param_grid={},
+            )
+
+        @classmethod
+        def evaluate_signals_df(cls, df: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:
+            n = len(df)
+            return pd.DataFrame(
+                {
+                    "enter_long": [i == 0 for i in range(n)],
+                    "exit_long": [i == 1 for i in range(n)],
+                    "reason": ["entry" if i == 0 else "exit" for i in range(n)],
+                    "target_move_per_share": [0.10] * n,
+                    "stop_pct": [0.05] * n,
+                },
+                index=df.index,
+            )
+
+    monkeypatch.setitem(STRATEGY_REGISTRY, "_simple_verify", _SimpleVerifyStrategy)
+    et_tz = ZoneInfo("America/New_York")
+    t0 = datetime(2026, 10, 5, 10, 0, tzinfo=et_tz).astimezone(timezone.utc)
+
+    # 1) _prepare_market_frame preserves inverted quotes instead of clamping ask = max(bid, ask)
+    inv_df = pd.DataFrame(
+        [
+            {"ts_utc": t0, "open": 6.80, "high": 6.85, "low": 6.75, "close": 6.80, "volume": 1000, "bid": 6.90, "ask": 6.80, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=1), "open": 6.82, "high": 6.85, "low": 6.80, "close": 6.82, "volume": 1000, "bid": 6.81, "ask": 6.83, "venue": "NASDAQ"},
+        ]
+    )
+    prepared = _prepare_market_frame(inv_df)
+    assert prepared.loc[0, "bid"] == pytest.approx(6.90)
+    assert prepared.loc[0, "ask"] == pytest.approx(6.80)
+
+    store_inv = ExplanationStore(tmp_path / "inv.db", tmp_path / "inv.jsonl")
+    card_inv, exps_inv = NautilusVerifier(BotConfig()).verify(
+        "_simple_verify", {}, inv_df, starting_equity=2000.0, explanation_store=store_inv, symbol="INV"
+    )
+    assert card_inv.weeks == []
+    assert any(e.event_type == DecisionEventType.SKIPPED_COST_GATE for e in exps_inv)
+
+    # 2) Sub-dollar (< $1.00) 4dp frame succeeds in NautilusVerifier
+    sub_df = pd.DataFrame(
+        [
+            {"ts_utc": t0, "open": 0.4530, "high": 0.4535, "low": 0.4525, "close": 0.4532, "volume": 5000, "bid": 0.4530, "ask": 0.4532, "bid_size": 1000, "ask_size": 1000, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=1), "open": 0.4600, "high": 0.4610, "low": 0.4590, "close": 0.4605, "volume": 5000, "bid": 0.4600, "ask": 0.4605, "bid_size": 1000, "ask_size": 1000, "venue": "NASDAQ"},
+            {"ts_utc": t0 + timedelta(minutes=2), "open": 0.4600, "high": 0.4610, "low": 0.4590, "close": 0.4605, "volume": 5000, "bid": 0.4600, "ask": 0.4605, "bid_size": 1000, "ask_size": 1000, "venue": "NASDAQ"},
+        ]
+    )
+    store_sub = ExplanationStore(tmp_path / "sub_v.db", tmp_path / "sub_v.jsonl")
+    card_sub, exps_sub = NautilusVerifier(BotConfig()).verify(
+        "_simple_verify", {}, sub_df, starting_equity=2000.0, explanation_store=store_sub, symbol="SUB"
+    )
+    assert len(card_sub.weeks) == 1
+    assert card_sub.total_net_pnl > 0.0
+    entry_ev = next(e for e in exps_sub if e.event_type == DecisionEventType.ENTRY_FILLED)
+    assert entry_ev.limit_price == pytest.approx(0.4532)

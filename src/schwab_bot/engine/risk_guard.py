@@ -87,8 +87,8 @@ class RiskGuard:
         start_of_day_equity: float,
         max_orders_per_symbol_per_min: int = 5,
     ) -> None:
-        if start_of_day_equity <= 0.0:
-            raise ValueError("start_of_day_equity must be positive")
+        if not math.isfinite(start_of_day_equity) or start_of_day_equity <= 0.0:
+            raise ValueError("start_of_day_equity must be finite and positive")
         if max_orders_per_symbol_per_min < 1:
             raise ValueError("max_orders_per_symbol_per_min must be at least 1")
         self.config = config
@@ -139,7 +139,7 @@ class RiskGuard:
                 raise ModeSwitchDeniedError(
                     "Option B requires an approved Schwab Margin Account"
                 )
-            if verified_equity < self.config.pdt_unlock_floor:
+            if not math.isfinite(verified_equity) or verified_equity < self.config.pdt_unlock_floor:
                 raise ModeSwitchDeniedError(
                     f"Option B requires verified equity >= ${self.config.pdt_unlock_floor:,.2f} "
                     f"(got ${verified_equity:,.2f})"
@@ -179,6 +179,20 @@ class RiskGuard:
             return _reject(
                 DecisionEventType.SKIPPED_RISK_LIMIT,
                 f"evaluate_entry only gates BUY intents (got {intent.side})",
+            )
+
+        if not all(
+            math.isfinite(val)
+            for val in (
+                intent.limit_price,
+                current_equity,
+                open_long_market_value,
+                open_buy_reserves,
+            )
+        ):
+            return _reject(
+                DecisionEventType.SKIPPED_RISK_LIMIT,
+                "non-finite numeric input in order intent or account metrics",
             )
 
         now_utc = _ensure_utc(intent.now_utc)

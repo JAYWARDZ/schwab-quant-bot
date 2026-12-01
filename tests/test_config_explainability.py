@@ -150,3 +150,45 @@ def test_all_event_types_render_distinct_narratives_and_store_queries(tmp_path: 
     assert len(reopened.query(symbol="XYZ")) == 4
     assert len(reopened.query(strategy="orb_breakout")) == 4
     assert len(reopened.query(symbol="XYZ", strategy="orb_breakout", limit=1)) == 1
+
+
+def test_gitignore_excludes_secrets_tokens_databases_and_data_dir():
+    project_root = Path(__file__).resolve().parents[1]
+    gitignore_path = project_root / ".gitignore"
+    assert gitignore_path.exists()
+    patterns = {
+        line.strip()
+        for line in gitignore_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert {".env", "*.db", "*.jsonl", "*.parquet", "schwab_token.json", "*_token.json", "data/"} <= patterns
+
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is not None:
+        in_repo = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if in_repo.returncode == 0 and in_repo.stdout.strip() == "true":
+            sample_paths = [
+                "schwab_token.json",
+                "custom_token.json",
+                "data/schwab_token.json",
+                ".env",
+                "paper.db",
+                "bars.parquet",
+            ]
+            check = subprocess.run(
+                ["git", "check-ignore", *sample_paths],
+                cwd=project_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            ignored = set(check.stdout.splitlines())
+            assert set(sample_paths) <= ignored

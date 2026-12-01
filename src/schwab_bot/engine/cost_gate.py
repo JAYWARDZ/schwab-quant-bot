@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 from pydantic import BaseModel
@@ -45,13 +46,22 @@ def evaluate_cost_gate(
 ) -> CostGateDecision:
     """Validate quote quality, spread limit, price cap, and reward-to-cost expectancy."""
     age_ms = (_ensure_utc(now_utc) - _ensure_utc(quote.ts_utc)).total_seconds() * 1000.0
-    spread_dollars = quote.ask - quote.bid
-    spread_pct = spread_dollars / quote.ask if quote.ask > 0.0 else 0.0
+    finite_inputs = (
+        math.isfinite(quote.bid)
+        and math.isfinite(quote.ask)
+        and math.isfinite(target_move_per_share)
+    )
+    bid_val = float(quote.bid) if math.isfinite(quote.bid) else 0.0
+    ask_val = float(quote.ask) if math.isfinite(quote.ask) else 0.0
+    target_val = float(target_move_per_share) if math.isfinite(target_move_per_share) else 0.0
+
+    spread_dollars = ask_val - bid_val
+    spread_pct = spread_dollars / ask_val if ask_val > 0.0 else 0.0
     venue_commission = commission_for_venue(quote.venue)
 
     effective_shares = max(0, shares)
     round_trip_cost = max(0.0, spread_dollars) * effective_shares + 2.0 * venue_commission
-    expected_gross_profit = max(0.0, target_move_per_share) * effective_shares
+    expected_gross_profit = max(0.0, target_val) * effective_shares
     if round_trip_cost > 0.0:
         reward_to_cost_ratio = expected_gross_profit / round_trip_cost
     else:
@@ -59,22 +69,25 @@ def evaluate_cost_gate(
 
     reason = "ok"
     passed = True
-    if age_ms > config.max_quote_age_ms:
+    if not finite_inputs:
+        passed = False
+        reason = "non-finite quote or target move"
+    elif age_ms > config.max_quote_age_ms:
         passed = False
         reason = f"stale quote ({age_ms:.0f}ms > {config.max_quote_age_ms}ms)"
-    elif quote.bid <= 0.0 or quote.ask <= 0.0:
+    elif bid_val <= 0.0 or ask_val <= 0.0:
         passed = False
         reason = "non-positive quote price"
-    elif quote.ask < quote.bid:
+    elif ask_val < bid_val:
         passed = False
         reason = "inverted quote (ask < bid)"
-    elif quote.ask >= config.max_price:
+    elif ask_val >= config.max_price:
         passed = False
-        reason = f"ask ${quote.ask:.2f} >= max_price ${config.max_price:.2f}"
+        reason = f"ask ${ask_val:.2f} >= max_price ${config.max_price:.2f}"
     elif spread_pct > config.max_spread_pct:
         passed = False
         reason = f"spread {spread_pct * 100:.2f}% > max {config.max_spread_pct * 100:.2f}%"
-    elif shares <= 0 or target_move_per_share <= 0.0:
+    elif shares <= 0 or target_val <= 0.0:
         passed = False
         reason = "non-positive shares or target move"
     elif expected_gross_profit < round_trip_cost * config.min_reward_to_cost_ratio:
@@ -85,8 +98,8 @@ def evaluate_cost_gate(
         )
 
     snapshot = CostCheckSnapshot(
-        bid=quote.bid,
-        ask=quote.ask,
+        bid=bid_val,
+        ask=ask_val,
         spread_dollars=spread_dollars,
         spread_pct=spread_pct,
         venue_commission=venue_commission,

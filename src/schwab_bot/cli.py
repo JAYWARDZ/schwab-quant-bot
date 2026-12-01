@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from schwab_bot.adapters.paper_adapter import (
+    CompletedPaperTrade,
     GraduationReport,
     PaperOrder,
     PaperPosition,
@@ -205,7 +206,14 @@ def _serialize_paper_state(
         "symbol": symbol,
         "mode": mode.value,
         "halted": halted,
+        "starting_equity": float(adapter.starting_equity),
         "snapshot": snap,
+        "open_buy_reservations": dict(adapter._reserved_amounts),
+        "completed_trades": [
+            trade.model_dump(mode="json") for trade in adapter.completed_trades
+        ],
+        "realized_net_pnl": float(adapter._realized_net_pnl),
+        "option_b_cash_delta": float(adapter._option_b_cash_delta),
         "open_positions": {
             sym: pos.model_dump(mode="json")
             for sym, pos in adapter.positions.items()
@@ -760,6 +768,10 @@ def _rehydrate_paper_adapter(
     persisted_snap = (paper_state or {}).get("snapshot") or {}
     raw_equity = persisted_snap.get("equity") or (paper_state or {}).get("equity") or equity
     resolved_equity = float(raw_equity) if float(raw_equity) > 0.0 else float(equity)
+    raw_starting_equity = (paper_state or {}).get("starting_equity") or resolved_equity
+    resolved_starting_equity = (
+        float(raw_starting_equity) if float(raw_starting_equity) > 0.0 else resolved_equity
+    )
     cfg = BotConfig(stage=TradingStage.PAPER, mode=resolved_mode)
     ledger = SettledCashLedger(data_dir / "paper_ledger.db", resolved_equity)
     guard = RiskGuard(cfg, ledger, start_of_day_equity=resolved_equity)
@@ -768,15 +780,29 @@ def _rehydrate_paper_adapter(
         ledger,
         guard,
         explanation_store=_build_explanation_store(data_dir),
-        starting_equity=resolved_equity,
+        starting_equity=resolved_starting_equity,
     )
+    adapter._reserved_amounts = ledger.open_reservations()
 
     if paper_state:
+        for item in paper_state.get("completed_trades") or []:
+            trade = CompletedPaperTrade.model_validate(item)
+            adapter.completed_trades.append(trade)
+            adapter._trading_dates.add(trade.exit_ts.astimezone(_ET_TZ).date())
+        if "realized_net_pnl" in paper_state:
+            adapter._realized_net_pnl = float(paper_state["realized_net_pnl"])
+        elif adapter.completed_trades:
+            adapter._realized_net_pnl = sum(t.net_pnl for t in adapter.completed_trades)
+        if "option_b_cash_delta" in paper_state:
+            adapter._option_b_cash_delta = float(paper_state["option_b_cash_delta"])
         for sym, raw_quote in (paper_state.get("last_quotes") or {}).items():
-            adapter.last_quotes[sym] = QuoteSnapshot.model_validate(raw_quote)
+            quote = QuoteSnapshot.model_validate(raw_quote)
+            adapter.last_quotes[sym] = quote
+            adapter._trading_dates.add(quote.ts_utc.astimezone(_ET_TZ).date())
         for sym, raw_pos in (paper_state.get("open_positions") or {}).items():
             pos = PaperPosition.model_validate(raw_pos)
             adapter.positions[sym] = pos
+            adapter._trading_dates.add(pos.entry_ts.astimezone(_ET_TZ).date())
             guard.acquire_symbol_lock(sym, pos.strategy)
         for oid, raw_order in (paper_state.get("working_orders") or {}).items():
             order = PaperOrder.model_validate(raw_order)
@@ -851,10 +877,17 @@ def execute_kill_switch(
 
     def _paper_quote_for_symbol(sym: str) -> QuoteSnapshot:
         quote = paper_adapter.last_quotes.get(sym)
-        if quote is not None and quote.bid > 0.0:
+        if (
+            quote is not None
+            and math.isfinite(quote.bid)
+            and math.isfinite(quote.ask)
+            and quote.bid > 0.0
+            and quote.ask > 0.0
+            and quote.ask >= quote.bid
+        ):
             return quote
         pos = paper_adapter.positions.get(sym)
-        if pos is not None and pos.last_price > 0.0:
+        if pos is not None and math.isfinite(pos.last_price) and pos.last_price > 0.0:
             return QuoteSnapshot(
                 symbol=sym,
                 venue=pos.venue or "UNKNOWN",
@@ -864,7 +897,7 @@ def execute_kill_switch(
                 ask_size=100,
                 ts_utc=now_utc,
             )
-        raise ValueError(f"Missing persisted L1 quote for open paper position {sym}")
+        raise ValueError(f"Missing or invalid persisted L1 quote for open paper position {sym}")
 
     res = paper_adapter.cancel_all_and_flatten(_paper_quote_for_symbol)
     if paper_state is not None:
@@ -897,12 +930,14 @@ def _run_kill(args: argparse.Namespace) -> int:
         print("Emergency kill switch / paper halt cleared.")
         return 0
     token_path = Path(args.token_path) if args.token_path else None
+    mode = AccountMode(getattr(args, "mode", AccountMode.OPTION_A_CASH_T1.value))
     try:
         resolved_target, res = execute_kill_switch(
             data_dir=data_dir,
             target=args.target,
             equity=float(args.equity),
             token_path=token_path,
+            mode=mode,
             account_hash=getattr(args, "account_hash", None),
             account_number=getattr(args, "account_number", None),
         )
@@ -1013,6 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_kill = sub.add_parser("kill", help="Emergency Kill Switch: cancel all orders and flatten")
     p_kill.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
     p_kill.add_argument("--target", choices=["auto", "paper", "live"], default="auto")
+    p_kill.add_argument("--mode", choices=[m.value for m in AccountMode], default=AccountMode.OPTION_A_CASH_T1.value)
     p_kill.add_argument("--token-path", default=None)
     p_kill.add_argument("--equity", type=float, default=2000.0)
     p_kill.add_argument("--account-hash", default=None)

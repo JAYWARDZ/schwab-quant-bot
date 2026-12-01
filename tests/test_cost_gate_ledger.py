@@ -181,3 +181,19 @@ def test_ledger_persistence_price_improvement_submin_slots_and_reconciliation(tm
     drift = reopened.reconcile_broker_settled_cash(broker_settled_cash=470.00, as_of=date(2026, 11, 11))
     assert drift == pytest.approx(3.90)
     assert reopened.available_settled_cash(date(2026, 11, 11)) == pytest.approx(270.00)
+
+
+def test_cost_gate_rejects_non_finite_quote_and_target_inputs():
+    cfg = BotConfig()
+    now = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    bad_quotes = [
+        (QuoteSnapshot(symbol="Z", venue="NASDAQ", bid=float("nan"), ask=6.50, bid_size=100, ask_size=100, ts_utc=now), 0.20),
+        (QuoteSnapshot(symbol="Z", venue="NASDAQ", bid=6.48, ask=float("nan"), bid_size=100, ask_size=100, ts_utc=now), 0.20),
+        (QuoteSnapshot(symbol="Z", venue="NASDAQ", bid=6.48, ask=float("inf"), bid_size=100, ask_size=100, ts_utc=now), 0.20),
+        (QuoteSnapshot(symbol="Z", venue="NASDAQ", bid=6.48, ask=6.50, bid_size=100, ask_size=100, ts_utc=now), float("nan")),
+        (QuoteSnapshot(symbol="Z", venue="NASDAQ", bid=6.48, ask=6.50, bid_size=100, ask_size=100, ts_utc=now), float("inf")),
+    ]
+    for q, target in bad_quotes:
+        res = evaluate_cost_gate(q, shares=30, target_move_per_share=target, now_utc=now, config=cfg)
+        assert res.passed is False
+        assert "non-finite" in res.reason.lower()

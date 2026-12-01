@@ -2,7 +2,10 @@
 *.db
 *.jsonl
 *.parquet
+schwab_token.json
+*_token.json
 tokens/
+data/
 .venv/
 __pycache__/
 *.py[cod]
