@@ -1,0 +1,367 @@
+"""5-view local Streamlit + Plotly interactive explainer dashboard."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+from schwab_bot.adapters.paper_adapter import (
+    GraduationReport,
+    SimulatedPaperAdapter,
+    evaluate_paper_graduation,
+)
+from schwab_bot.adapters.schwab_adapter import SchwabTokenStatus, inspect_schwab_token
+from schwab_bot.cli import default_synthetic_snapshots
+from schwab_bot.config import AccountMode, BotConfig, TradingStage
+from schwab_bot.data.feeds import HistoricalDataLoader
+from schwab_bot.data.watchlist import DailyScanner, WatchlistStore
+from schwab_bot.engine.cost_gate import QuoteSnapshot
+from schwab_bot.engine.ledger import SettledCashLedger
+from schwab_bot.engine.risk_guard import RiskGuard
+from schwab_bot.explainability.models import ExplanationStore
+from schwab_bot.lab.sweeper import NautilusVerifier, VectorBTSweeper
+from schwab_bot.lab.weekly_metrics import WeeklyScorecard
+from schwab_bot.strategies import STRATEGY_REGISTRY
+from schwab_bot.ui.viewmodels import (
+    build_graduation_checklist,
+    build_paper_ops_snapshot,
+    build_scanner_rows,
+    build_strategy_chart_figure,
+    build_sweep_comparison_rows,
+    build_watchlist_rows,
+    build_weekly_return_figure,
+)
+
+TAB_TITLES = (
+    "Daily Scanner & Watchlist",
+    "Strategy Explorer",
+    "Weekly Tuner & Comparison Lab",
+    "Paper & Live Operations Monitor",
+    "Graduation Gate & Kill Switch",
+)
+
+
+def _data_dir() -> Path:
+    return Path(os.environ.get("SCHWAB_BOT_DATA_DIR", "data"))
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _render_scanner_tab(data_dir: Path, config: BotConfig) -> None:
+    st.subheader("Daily Scanner & Editable Watchlist")
+    wl_store = WatchlistStore(data_dir / "watchlist.db", max_active=config.max_active_symbols)
+
+    col_scan, col_source = st.columns([1, 2])
+    source_choice = col_source.selectbox(
+        "Scanner Source",
+        options=["synthetic", "polygon"],
+        index=0,
+        key="scanner_source",
+    )
+    if col_scan.button("Run Daily Scan", key="btn_run_scan"):
+        provider = default_synthetic_snapshots if source_choice == "synthetic" else None
+        try:
+            candidates = DailyScanner(config, snapshot_provider=provider).scan()
+            wl_store.apply_scan(candidates)
+            st.session_state["last_scan_candidates"] = candidates
+            st.success(f"Found {len(candidates)} candidate(s) under ${config.max_price:.2f}.")
+        except Exception as exc:
+            st.error(f"Scanner failed: {exc}")
+
+    candidates = st.session_state.get("last_scan_candidates", [])
+    if candidates:
+        st.caption("Latest Scanner Candidates")
+        st.dataframe(build_scanner_rows(candidates), width="stretch")
+
+    st.caption("Active Watchlist Controls")
+    c1, c2, c3, c4 = st.columns(4)
+    target_sym = c1.text_input("Symbol", value="XYZ", key="wl_sym")
+    target_venue = c2.text_input("Venue", value="NASDAQ", key="wl_venue")
+    target_price = c3.number_input("Price ($)", min_value=0.01, max_value=7.99, value=6.80, key="wl_px")
+    action = c4.selectbox("Action", ["Pin", "Add Manual", "Remove", "Blacklist"], key="wl_action")
+
+    if st.button("Apply Watchlist Edit", key="btn_wl_edit"):
+        try:
+            if action == "Pin":
+                wl_store.pin(target_sym)
+            elif action == "Add Manual":
+                wl_store.add_manual(target_sym, target_venue, float(target_price))
+            elif action == "Remove":
+                wl_store.remove(target_sym)
+            else:
+                wl_store.blacklist(target_sym)
+            st.success(f"Applied {action} to {target_sym.upper()}.")
+        except Exception as exc:
+            st.error(f"Watchlist update failed: {exc}")
+
+    active_entries = wl_store.active_symbols()
+    if active_entries:
+        st.dataframe(build_watchlist_rows(active_entries), width="stretch")
+    else:
+        st.info("Watchlist is empty. Run a scan or add a manual symbol above.")
+
+
+def _render_explorer_tab(data_dir: Path, config: BotConfig) -> None:
+    st.subheader("Strategy Explorer & Plain-English Trade Rationales")
+    strat_name = st.selectbox("Strategy", options=sorted(STRATEGY_REGISTRY), key="exp_strategy")
+    strategy_cls = STRATEGY_REGISTRY[strat_name]
+    meta = strategy_cls.meta()
+    st.info(f"**{meta.display_name} ({meta.archetype})**: {meta.plain_english_guide}")
+
+    c1, c2, c3 = st.columns(3)
+    symbol = c1.text_input("Symbol", value="XYZ", key="exp_symbol").strip().upper() or "XYZ"
+    venue = c2.text_input("Venue", value="NASDAQ", key="exp_venue").strip().upper() or "NASDAQ"
+    weeks = int(c3.slider("Weeks (Synthetic Demo)", min_value=1, max_value=6, value=2, key="exp_weeks"))
+
+    if st.button("Replay Strategy & Generate Trade Narratives", key="btn_exp_replay"):
+        loader = HistoricalDataLoader(data_dir / "cache")
+        bars_df = loader.generate_synthetic_fixture(symbol, venue, weeks=weeks)
+        store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+        scorecard, explanations = NautilusVerifier(config).verify(
+            strategy_name=strat_name,
+            params=dict(meta.default_params),
+            bars_df=bars_df,
+            starting_equity=2000.0,
+            explanation_store=store,
+            symbol=symbol,
+        )
+        st.session_state["exp_bars"] = bars_df
+        st.session_state["exp_events"] = explanations
+        st.session_state["exp_scorecard"] = scorecard
+
+    bars_df = st.session_state.get("exp_bars")
+    events = st.session_state.get("exp_events")
+    if bars_df is not None and events is not None:
+        fig = build_strategy_chart_figure(bars_df, events)
+        st.plotly_chart(fig, width="stretch")
+        if events:
+            st.caption("Plain-English Trade Audit Log")
+            st.dataframe(
+                [
+                    {
+                        "UTC Time": e.ts_utc.isoformat(),
+                        "Event": e.event_type.value,
+                        "Symbol": e.symbol,
+                        "Shares": e.shares,
+                        "Limit ($)": e.limit_price,
+                        "Narrative": e.narrative,
+                    }
+                    for e in events
+                ],
+                width="stretch",
+            )
+
+
+def _render_tuner_tab(data_dir: Path, config: BotConfig) -> None:
+    st.subheader("Weekly Tuner & Walk-Forward Comparison Lab")
+    strat_name = st.selectbox("Strategy to Tune", options=sorted(STRATEGY_REGISTRY), key="tune_strategy")
+    meta = STRATEGY_REGISTRY[strat_name].meta()
+
+    c1, c2, c3 = st.columns(3)
+    symbol = c1.text_input("Symbol", value="XYZ", key="tune_sym").strip().upper() or "XYZ"
+    weeks = int(c2.slider("History Weeks", min_value=4, max_value=12, value=5, key="tune_weeks"))
+    stress_2x = c3.checkbox("Include 2x Spread Stress Test", value=True, key="tune_stress")
+
+    slider_params: dict[str, float] = {}
+    if meta.param_grid:
+        cols = st.columns(len(meta.param_grid))
+        for col, (param_name, grid_vals) in zip(cols, meta.param_grid.items()):
+            slider_params[param_name] = float(
+                col.select_slider(
+                    param_name,
+                    options=sorted(grid_vals),
+                    value=meta.default_params.get(param_name, grid_vals[0]),
+                    key=f"tune_p_{strat_name}_{param_name}",
+                )
+            )
+
+    if st.button("Run VectorBT Sweep & Nautilus Parity Check", key="btn_tune_run"):
+        loader = HistoricalDataLoader(data_dir / "cache")
+        bars_df = loader.generate_synthetic_fixture(symbol, "NASDAQ", weeks=weeks)
+        mults = (1.0, 2.0) if stress_2x else (1.0,)
+        cands = VectorBTSweeper(config).sweep(
+            strategy_name=strat_name,
+            bars_df=bars_df,
+            starting_equity=2000.0,
+            spread_multipliers=mults,
+        )
+        store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+        verified_card, _ = NautilusVerifier(config).verify(
+            strategy_name=strat_name,
+            params=slider_params or (cands[0].params if cands else {}),
+            bars_df=bars_df,
+            starting_equity=2000.0,
+            explanation_store=store,
+            symbol=symbol,
+        )
+        st.session_state["tune_cands"] = cands
+        st.session_state["tune_card"] = verified_card
+
+    cands = st.session_state.get("tune_cands")
+    card = st.session_state.get("tune_card")
+    if card is not None:
+        st.plotly_chart(build_weekly_return_figure(card), width="stretch")
+    if cands:
+        st.caption("VectorBT Ranked Parameter Candidates")
+        st.dataframe(build_sweep_comparison_rows(cands), width="stretch")
+
+
+def _render_ops_tab(data_dir: Path, config: BotConfig) -> None:
+    st.subheader("Paper & Live Operations Monitor")
+    paper_state = _read_json(data_dir / "paper_state.json")
+    snap = (paper_state or {}).get("snapshot", {})
+    scorecard_data = (paper_state or {}).get("scorecard", {})
+
+    ops = build_paper_ops_snapshot(
+        equity=float(snap.get("equity", 2000.0)),
+        settled_cash=float(snap.get("settled_cash", 2000.0)),
+        unsettled_cash=float(snap.get("unsettled_cash", 0.0)),
+        open_long_mv=float(snap.get("open_long_market_value", 0.0)),
+        mode=config.mode,
+        config=config,
+        weekly_net_pnl=float(scorecard_data.get("total_net_pnl", 0.0)),
+    )
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Account Equity", f"${ops['equity']:,.2f}")
+    m2.metric("Settled Cash", f"${ops['settled_cash']:,.2f}")
+    m3.metric(
+        "Active Slots (Option A)" if config.mode == AccountMode.OPTION_A_CASH_T1 else "1.0x Utilization (Option B)",
+        f"{ops['active_slots']}/{ops['target_slots']}"
+        if config.mode == AccountMode.OPTION_A_CASH_T1
+        else f"{ops['utilization_pct']:.1f}%",
+    )
+    m4.metric("Weekly Net P&L", f"${ops['weekly_net_pnl']:+.2f}")
+
+    latency_rows = (paper_state or {}).get("latency", [])
+    if latency_rows:
+        st.caption("Tick-to-Order Latency Telemetry (us internal / ms wire)")
+        st.dataframe(latency_rows, width="stretch")
+
+    store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+    recent = store.query(limit=50)
+    if recent:
+        st.caption("Live Plain-English Decision Feed")
+        for ev in recent[:20]:
+            st.text(ev.narrative)
+    else:
+        st.info("No trade explanations logged yet. Run `bot verify` or `bot paper`.")
+
+
+def _render_graduation_tab(data_dir: Path, config: BotConfig) -> None:
+    st.subheader("Graduation Gate & Emergency Kill Switch")
+    stage1_data = _read_json(data_dir / "stage1_verified.json") or {}
+    stage1_ok = bool(stage1_data.get("net_positive", False))
+
+    grad_data = _read_json(data_dir / "paper_graduation.json")
+    if grad_data is not None:
+        paper_report = GraduationReport.model_validate(grad_data)
+    else:
+        empty_card = WeeklyScorecard(
+            weeks=[],
+            total_net_pnl=0.0,
+            weekly_win_rate=0.0,
+            worst_week_return_pct=0.0,
+            gross_pnl=0.0,
+            total_spread_cost=0.0,
+            total_commission_cost=0.0,
+        )
+        paper_report = evaluate_paper_graduation(empty_card, trading_days_completed=0, violation_count=0)
+
+    token_path = data_dir / "schwab_token.json"
+    token_status: SchwabTokenStatus | None = None
+    if token_path.exists():
+        try:
+            token_status = inspect_schwab_token(token_path)
+        except Exception:
+            token_status = None
+
+    checklist = build_graduation_checklist(stage1_ok, paper_report, token_status)
+    for item in checklist:
+        icon = "✅" if item["passed"] else "⬜"
+        st.markdown(f"{icon} **{item['stage']} — {item['item']}**: {item['detail']}")
+
+    st.divider()
+    st.error("Emergency Kill Switch: cancels all working orders/stops and flattens positions.")
+    if st.button("TRIGGER EMERGENCY KILL SWITCH", type="primary", key="btn_kill_switch"):
+        ledger = SettledCashLedger(data_dir / "paper_ledger.db", 2000.0)
+        guard = RiskGuard(
+            BotConfig(stage=TradingStage.PAPER, mode=config.mode),
+            ledger,
+            start_of_day_equity=2000.0,
+        )
+        adapter = SimulatedPaperAdapter(
+            config,
+            ledger,
+            guard,
+            explanation_store=ExplanationStore(
+                data_dir / "explanations.db",
+                data_dir / "explanations.jsonl",
+            ),
+        )
+        now_utc = datetime.now(timezone.utc)
+        res = adapter.cancel_all_and_flatten(
+            lambda sym: QuoteSnapshot(
+                symbol=sym,
+                venue="NASDAQ",
+                bid=6.50,
+                ask=6.52,
+                bid_size=100,
+                ask_size=100,
+                ts_utc=now_utc,
+            )
+        )
+        (data_dir / "kill_switch.json").write_text(
+            json.dumps({"triggered_at": now_utc.isoformat(), "target": "paper", "result": res}, indent=2, default=str),
+            encoding="utf-8",
+        )
+        st.warning(f"Kill Switch executed: {res}")
+
+
+def run_dashboard() -> None:
+    """Render the 5-tab Streamlit explainer dashboard."""
+    st.set_page_config(page_title="Schwab Quant Bot Lab", layout="wide")
+    st.title("Schwab Quant Bot — Local Interactive Explainer Dashboard")
+
+    data_dir = _data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    with st.sidebar:
+        st.header("Runtime Mode")
+        mode_val = st.selectbox(
+            "Account Mode",
+            options=[AccountMode.OPTION_A_CASH_T1.value, AccountMode.OPTION_B_HIGH_TURNOVER_1X.value],
+            index=0,
+            key="sidebar_mode",
+        )
+        config = BotConfig(mode=AccountMode(mode_val))
+        st.caption(f"Data directory: `{data_dir}`")
+
+    tabs = st.tabs(list(TAB_TITLES))
+    with tabs[0]:
+        _render_scanner_tab(data_dir, config)
+    with tabs[1]:
+        _render_explorer_tab(data_dir, config)
+    with tabs[2]:
+        _render_tuner_tab(data_dir, config)
+    with tabs[3]:
+        _render_ops_tab(data_dir, config)
+    with tabs[4]:
+        _render_graduation_tab(data_dir, config)
+
+
+if __name__ == "__main__":
+    run_dashboard()

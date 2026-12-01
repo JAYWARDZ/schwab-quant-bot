@@ -28,6 +28,9 @@ dev = [
     "pytest",
 ]
 
+[project.scripts]
+bot = "schwab_bot.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
