@@ -1008,3 +1008,418 @@ def test_disaster_stop_preserves_state_on_cancel_failure_and_ignores_rejected_st
     assert "XYZ" not in adapter._active_disaster_stops
     assert all(o.get("status") != "WORKING" for o in adapter._working_orders.values())
 
+
+def test_for_kill_switch_bypasses_paper_graduation_but_blocks_buy_orders(tmp_path: Path):
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "ks_live.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, 2000.0)
+    fake = FakeSchwabClient(fill_on_attempt=1)
+
+    # Still requires LIVE_TRADING_CONFIRMED=true and TradingStage.LIVE
+    with pytest.raises(LiveStageLockedError):
+        SchwabLiveAdapter(
+            cfg,
+            ledger,
+            guard,
+            client=fake,
+            env={"LIVE_TRADING_CONFIRMED": "false"},
+            paper_graduated=False,
+            for_kill_switch=True,
+        )
+    with pytest.raises(LiveStageLockedError):
+        SchwabLiveAdapter(
+            BotConfig(stage=TradingStage.PAPER),
+            ledger,
+            RiskGuard(BotConfig(stage=TradingStage.PAPER), ledger, 2000.0),
+            client=fake,
+            env={"LIVE_TRADING_CONFIRMED": "true"},
+            paper_graduated=False,
+            for_kill_switch=True,
+        )
+
+    # Succeeds without paper_graduated=True, flattens open positions, and blocks BUY orders
+    adapter = SchwabLiveAdapter(
+        cfg,
+        ledger,
+        guard,
+        client=fake,
+        env={"LIVE_TRADING_CONFIRMED": "true"},
+        paper_graduated=False,
+        for_kill_switch=True,
+    )
+    now = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    q = QuoteSnapshot(symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=200, ask_size=200, ts_utc=now)
+    with pytest.raises(LiveStageLockedError):
+        adapter.submit_limit_order(
+            OrderIntent(
+                order_id="ks-buy",
+                symbol="XYZ",
+                strategy="vwap_pullback",
+                side="BUY",
+                shares=10,
+                limit_price=6.80,
+                target_move_per_share=0.20,
+                quote=q,
+                now_utc=now,
+            )
+        )
+    assert fake.placed == []
+
+    res = adapter.cancel_all_and_flatten(lambda s: q.model_copy(update={"symbol": s}))
+    assert "open-1" in res["canceled_orders"]
+    assert res["flattened_symbols"] == ["XYZ"]
+
+
+def test_exit_reconciles_already_filled_and_partially_filled_disaster_stop(tmp_path: Path):
+    class StopRaceClient(FakeSchwabClient):
+        def __init__(self):
+            super().__init__(fill_on_attempt=1)
+            self.order_states: dict[str, dict] = {}
+            self.fail_cancel_ids: set[str] = set()
+
+        def cancel_order(self, order_id: str) -> None:
+            if order_id in self.fail_cancel_ids:
+                raise RuntimeError(f"Cannot cancel {order_id}: already filled/closed")
+            super().cancel_order(order_id)
+
+        def get_order(self, order_id: str) -> dict:
+            return dict(self.order_states[order_id])
+
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    now = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    quote = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.70, ask=6.72, bid_size=500, ask_size=500, ts_utc=now
+    )
+
+    # Case 1: Disaster stop already FILLED all 40 shares before execute_exit_with_repricing
+    ledger1 = SettledCashLedger(tmp_path / "ds_full.db", 2000.0)
+    guard1 = RiskGuard(cfg, ledger1, 2000.0)
+    c1 = StopRaceClient()
+    a1 = SchwabLiveAdapter(
+        cfg, ledger1, guard1, client=c1, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    a1.risk_guard.acquire_symbol_lock("XYZ", "vwap_pullback")
+    a1._symbol_strategies["XYZ"] = "vwap_pullback"
+    stop1 = a1.on_entry_partial_or_full_fill("b1", "XYZ", "NASDAQ", filled_qty=40, avg_price=6.80)
+    assert stop1 is not None
+    c1.fail_cancel_ids.add(stop1)
+    c1.order_states[stop1] = {
+        "order_id": stop1,
+        "status": "FILLED",
+        "filled_qty": 40,
+        "remaining_qty": 0,
+        "quantity": 40,
+        "avg_fill_price": 6.46,
+    }
+    c1.positions = []
+    placed_before = len(c1.placed)
+
+    res1 = a1.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote)
+    assert res1["status"] == "FILLED"
+    assert res1["orders"] == []
+    assert len(c1.placed) == placed_before  # No duplicate SELL submitted!
+    assert "XYZ" not in a1._active_disaster_stops
+    assert a1._positions == {}
+    assert guard1.acquire_symbol_lock("XYZ", "orb_breakout") is True
+
+    # Case 2: Disaster stop partially filled 25 of 40 shares -> exit only sells remaining 15 shares
+    ledger2 = SettledCashLedger(tmp_path / "ds_part.db", 2000.0)
+    guard2 = RiskGuard(cfg, ledger2, 2000.0)
+    c2 = StopRaceClient()
+    a2 = SchwabLiveAdapter(
+        cfg, ledger2, guard2, client=c2, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    a2.risk_guard.acquire_symbol_lock("XYZ", "vwap_pullback")
+    a2._symbol_strategies["XYZ"] = "vwap_pullback"
+    stop2 = a2.on_entry_partial_or_full_fill("b2", "XYZ", "NASDAQ", filled_qty=40, avg_price=6.80)
+    assert stop2 is not None
+    c2.fail_cancel_ids.add(stop2)
+    c2.order_states[stop2] = {
+        "order_id": stop2,
+        "status": "CANCELED",
+        "filled_qty": 25,
+        "remaining_qty": 15,
+        "quantity": 40,
+        "avg_fill_price": 6.46,
+    }
+    c2.positions = [{"symbol": "XYZ", "venue": "NASDAQ", "qty": 15}]
+    placed_before2 = len(c2.placed)
+
+    res2 = a2.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote)
+    assert res2["status"] == "FILLED"
+    assert len(c2.placed) == placed_before2 + 1
+    assert c2.placed[-1]["orderLegCollection"][0]["instruction"] == "SELL"
+    assert c2.placed[-1]["quantity"] == 15  # Never oversold 40!
+    assert "XYZ" not in a2._active_disaster_stops
+    assert a2._positions == {}
+
+    # Case 3: submit_limit_order(side="SELL") when disaster stop already FILLED -> no duplicate SELL placed
+    ledger3 = SettledCashLedger(tmp_path / "ds_sell_intent.db", 2000.0)
+    guard3 = RiskGuard(cfg, ledger3, 2000.0)
+    c3 = StopRaceClient()
+    a3 = SchwabLiveAdapter(
+        cfg, ledger3, guard3, client=c3, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    a3.risk_guard.acquire_symbol_lock("XYZ", "vwap_pullback")
+    a3._symbol_strategies["XYZ"] = "vwap_pullback"
+    stop3 = a3.on_entry_partial_or_full_fill("b3", "XYZ", "NASDAQ", filled_qty=40, avg_price=6.80)
+    assert stop3 is not None
+    c3.fail_cancel_ids.add(stop3)
+    c3.order_states[stop3] = {
+        "order_id": stop3,
+        "status": "FILLED",
+        "filled_qty": 40,
+        "remaining_qty": 0,
+        "quantity": 40,
+        "avg_fill_price": 6.46,
+    }
+    c3.positions = []
+    placed_before3 = len(c3.placed)
+
+    res3 = a3.submit_limit_order(
+        OrderIntent(
+            order_id="s-dup-guard",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="SELL",
+            shares=40,
+            limit_price=6.70,
+            target_move_per_share=0.0,
+            quote=quote,
+            now_utc=now,
+        )
+    )
+    assert res3["status"] == "FILLED"
+    assert res3["quantity"] == 0
+    assert len(c3.placed) == placed_before3
+    assert "XYZ" not in a3._active_disaster_stops
+    assert guard3.acquire_symbol_lock("XYZ", "orb_breakout") is True
+
+
+def test_execute_exit_repricing_captures_cancel_race_partial_fill(tmp_path: Path):
+    class CancelRaceClient(FakeSchwabClient):
+        def __init__(self, post_cancel_filled: int):
+            super().__init__(fill_on_attempt=2)
+            self._post_cancel_filled = post_cancel_filled
+            self._polls: dict[str, int] = {}
+
+        def get_order(self, order_id: str) -> dict:
+            n = self._polls.get(order_id, 0) + 1
+            self._polls[order_id] = n
+            if n == 1:
+                return {
+                    "order_id": order_id,
+                    "status": "WORKING",
+                    "filled_qty": 0,
+                    "remaining_qty": 40,
+                    "quantity": 40,
+                    "avg_fill_price": None,
+                }
+            # Executed between first status check and cancel confirmation
+            status = "FILLED" if self._post_cancel_filled >= 40 else "CANCELED"
+            return {
+                "order_id": order_id,
+                "status": status,
+                "filled_qty": self._post_cancel_filled,
+                "remaining_qty": max(0, 40 - self._post_cancel_filled),
+                "quantity": 40,
+                "avg_fill_price": 6.74,
+            }
+
+    cfg = BotConfig(stage=TradingStage.LIVE, max_exit_slippage_pct=0.005)
+    now = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    quote = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.78, ask=6.80, bid_size=500, ask_size=500, ts_utc=now
+    )
+
+    # Case 1: 25 of 40 fill before cancel confirms -> retry 2 only sells remaining 15
+    ledger1 = SettledCashLedger(tmp_path / "cr1.db", 2000.0)
+    guard1 = RiskGuard(cfg, ledger1, 2000.0)
+    c1 = CancelRaceClient(post_cancel_filled=25)
+    a1 = SchwabLiveAdapter(
+        cfg, ledger1, guard1, client=c1, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    a1._positions["XYZ"] = 40
+    res1 = a1.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote, max_retries=3)
+    assert res1["status"] == "FILLED"
+    assert [p["quantity"] for p in c1.placed] == [40, 15]
+    assert a1._positions == {}
+    assert ledger1.available_settled_cash(date(2026, 11, 11)) == pytest.approx(
+        2000.0 + 25 * 6.74 + 15 * res1["limit_price"]
+    )
+
+    # Case 2: All 40 fill before cancel confirms -> immediately returns FILLED on attempt 1 with 0 retries
+    ledger2 = SettledCashLedger(tmp_path / "cr2.db", 2000.0)
+    guard2 = RiskGuard(cfg, ledger2, 2000.0)
+    c2 = CancelRaceClient(post_cancel_filled=40)
+    a2 = SchwabLiveAdapter(
+        cfg, ledger2, guard2, client=c2, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    a2._positions["XYZ"] = 40
+    res2 = a2.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote, max_retries=3)
+    assert res2["status"] == "FILLED"
+    assert res2["attempts"] == 1
+    assert len(c2.placed) == 1
+    assert a2._positions == {}
+
+
+def test_schwab_bridge_guards_explicit_json_null_fields():
+    class Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    raw = SimpleNamespace(
+        Account=SimpleNamespace(Fields=SimpleNamespace(POSITIONS="positions")),
+        get_order=lambda oid, h: Resp(
+            {
+                "orderId": None,
+                "status": None,
+                "filledQuantity": None,
+                "remainingQuantity": None,
+                "quantity": None,
+                "orderLegCollection": [{"quantity": None, "instrument": None}],
+                "orderActivityCollection": [
+                    None,
+                    {"executionLegs": [None, {"quantity": None, "price": None}]},
+                ],
+            }
+        ),
+        get_orders_for_account=lambda h: Resp(
+            [
+                {
+                    "orderId": None,
+                    "status": "WORKING",
+                    "orderType": None,
+                    "quantity": None,
+                    "orderLegCollection": [{"instrument": None, "quantity": None}],
+                }
+            ]
+        ),
+        get_account=lambda h, fields=None: Resp(
+            {
+                "securitiesAccount": {
+                    "type": None,
+                    "currentBalances": None,
+                    "initialBalances": {
+                        "settledFunds": None,
+                        "cashBalance": None,
+                        "unsettledCash": None,
+                        "cashAvailableForTrading": None,
+                        "liquidationValue": None,
+                        "equity": None,
+                    },
+                    "positions": [
+                        {
+                            "instrument": None,
+                            "symbol": "XYZ",
+                            "longQuantity": 10.0,
+                            "shortQuantity": None,
+                            "marketValue": None,
+                            "averagePrice": None,
+                        }
+                    ],
+                }
+            }
+        ),
+    )
+    bridge = SchwabPyClientBridge(raw_client=raw, account_hash="H_NULL")
+    ord_info = bridge.get_order("123")
+    assert ord_info == {
+        "order_id": "123",
+        "status": "UNKNOWN",
+        "filled_qty": 0,
+        "remaining_qty": 0,
+        "quantity": 0,
+        "avg_fill_price": None,
+    }
+    open_orders = bridge.get_open_orders()
+    assert open_orders == [
+        {"order_id": "", "symbol": "", "status": "WORKING", "orderType": None, "quantity": 0}
+    ]
+    positions = bridge.get_positions()
+    assert positions == [
+        {"symbol": "XYZ", "venue": "UNKNOWN", "qty": 10, "market_value": 0.0, "averagePrice": 0.0}
+    ]
+    assert bridge.get_account_balances() == {"settled_cash": 0.0, "equity": 0.0}
+
+
+def test_scale_in_insufficient_cash_and_place_error_preserve_symbol_lock(tmp_path: Path):
+    from unittest.mock import patch
+    from schwab_bot.engine.risk_guard import RiskDecision
+
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "scale_lock.db", 500.0)
+    guard = RiskGuard(cfg, ledger, 500.0)
+    fake = FakeSchwabClient(fill_on_attempt=1)
+    adapter = SchwabLiveAdapter(
+        cfg, ledger, guard, client=fake, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    q = QuoteSnapshot(symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=300, ask_size=300, ts_utc=t0)
+
+    # Open an initial 40-share position ($272, leaving $228 settled cash)
+    first = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="b-init",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=40,
+            limit_price=6.80,
+            target_move_per_share=0.20,
+            quote=q,
+            now_utc=t0,
+        )
+    )
+    assert first["status"] == "FILLED"
+
+    # Scale-in BUY for 50 shares ($340 > $228) hits InsufficientSettledCashError -> MUST NOT release lock
+    with patch.object(
+        guard,
+        "evaluate_entry",
+        return_value=RiskDecision(allowed=True, event_type=None, reason="ok"),
+    ):
+        rej = adapter.submit_limit_order(
+            OrderIntent(
+                order_id="b-scale-cash",
+                symbol="XYZ",
+                strategy="vwap_pullback",
+                side="BUY",
+                shares=50,
+                limit_price=6.80,
+                target_move_per_share=0.20,
+                quote=q,
+                now_utc=t0,
+            )
+        )
+    assert rej["status"] == "REJECTED"
+    assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is False
+
+    # Initial BUY on another symbol AAA hitting InsufficientSettledCashError STILL releases lock cleanly
+    with patch.object(
+        guard,
+        "evaluate_entry",
+        return_value=RiskDecision(allowed=True, event_type=None, reason="ok"),
+    ):
+        rej_aaa = adapter.submit_limit_order(
+            OrderIntent(
+                order_id="b-aaa-cash",
+                symbol="AAA",
+                strategy="vwap_pullback",
+                side="BUY",
+                shares=50,
+                limit_price=6.80,
+                target_move_per_share=0.20,
+                quote=q.model_copy(update={"symbol": "AAA"}),
+                now_utc=t0,
+            )
+        )
+    assert rej_aaa["status"] == "REJECTED"
+    assert guard.acquire_symbol_lock("AAA", "orb_breakout") is True
+

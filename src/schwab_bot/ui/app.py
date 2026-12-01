@@ -334,9 +334,12 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
             st.error(f"Kill Switch failed: {exc}")
 
     kill_state = _read_json(data_dir / "kill_switch.json")
-    if kill_state and kill_state.get("active") is True:
+    paper_state = _read_json(data_dir / "paper_state.json")
+    if (kill_state and kill_state.get("active") is True) or (
+        paper_state and paper_state.get("halted") is True
+    ):
         st.warning("Kill Switch is currently ACTIVE. Clear/acknowledge below before resuming.")
-        if st.button("Acknowledge & Reset Kill Switch", key="btn_reset_kill_switch"):
+        if st.button("Reset Kill Switch", key="btn_reset_kill_switch"):
             clear_kill_switch(data_dir)
             st.success("Kill Switch / paper halt state cleared.")
 

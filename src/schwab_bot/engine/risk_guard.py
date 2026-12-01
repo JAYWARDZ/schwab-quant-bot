@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, time, timedelta, timezone
@@ -120,6 +121,12 @@ class RiskGuard:
         if self._symbol_locks.get(sym) == strategy:
             del self._symbol_locks[sym]
 
+    def reset_daily_equity(self, equity: float) -> None:
+        """Update start-of-day equity baseline when finite and strictly positive."""
+        val = float(equity)
+        if math.isfinite(val) and val > 0.0:
+            self.start_of_day_equity = val
+
     def set_mode(
         self,
         new_mode: AccountMode,
@@ -138,11 +145,13 @@ class RiskGuard:
                     f"(got ${verified_equity:,.2f})"
                 )
         self._mode = new_mode
+        self.config = self.config.model_copy(update={"mode": new_mode})
 
     def assert_live_stage_allowed(
         self,
         env: Mapping[str, str],
         paper_graduated: bool,
+        require_paper_graduated: bool = True,
     ) -> None:
         """Verify Stage 3 live execution double opt-in and paper-trading graduation."""
         if self.config.stage != TradingStage.LIVE:
@@ -153,7 +162,7 @@ class RiskGuard:
             raise LiveStageLockedError(
                 "Live stage locked: LIVE_TRADING_CONFIRMED must be set to 'true'"
             )
-        if not paper_graduated:
+        if require_paper_graduated and not paper_graduated:
             raise LiveStageLockedError(
                 "Live stage locked: 1-week paper trading graduation gate not passed"
             )

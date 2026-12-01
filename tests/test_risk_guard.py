@@ -133,3 +133,40 @@ def test_option_a_cash_gate_cost_gate_lock_release_and_runaway_cap(tmp_path: Pat
     assert guard.evaluate_entry(_intent(symbol="LOCKED", strategy="orb", now_utc=t_later + timedelta(minutes=2)), 250.0, 0.0, 0.0).event_type == DecisionEventType.SKIPPED_SYMBOL_LOCK
     guard.release_symbol_lock("LOCKED", "vwap")
     assert guard.acquire_symbol_lock("LOCKED", "orb") is True
+
+
+def test_reset_daily_equity_restores_trading_next_day_and_set_mode_syncs_config(tmp_path: Path):
+    cfg = BotConfig()
+    ledger = SettledCashLedger(tmp_path / "daily.db", 26000.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=26000.0)
+
+    # -2.5% intraday drawdown (26000 -> 25350) trips the 2.0% daily loss breaker on Day 1
+    day1_ts = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    halted_res = guard.evaluate_entry(_intent(now_utc=day1_ts, shares=20, price=6.80), 25350.0, 0.0, 0.0)
+    assert halted_res.allowed is False
+    assert halted_res.event_type == DecisionEventType.SKIPPED_RISK_LIMIT
+    assert "daily loss breaker" in halted_res.reason
+
+    # Non-finite or non-positive values must be ignored by reset_daily_equity
+    guard.reset_daily_equity(0.0)
+    guard.reset_daily_equity(-500.0)
+    guard.reset_daily_equity(float("nan"))
+    guard.reset_daily_equity(float("inf"))
+    assert guard.start_of_day_equity == pytest.approx(26000.0)
+
+    # Next trading session resets start-of-day equity to $25,350 -> trading resumes cleanly
+    guard.reset_daily_equity(25350.0)
+    assert guard.start_of_day_equity == pytest.approx(25350.0)
+    day2_ts = datetime(2026, 11, 11, 15, 0, tzinfo=timezone.utc)
+    resumed_res = guard.evaluate_entry(_intent(now_utc=day2_ts, shares=20, price=6.80), 25350.0, 0.0, 0.0)
+    assert resumed_res.allowed is True
+
+    # set_mode keeps guard.config.mode synchronized with guard.mode
+    assert guard.config.mode == AccountMode.OPTION_A_CASH_T1
+    guard.set_mode(
+        AccountMode.OPTION_B_HIGH_TURNOVER_1X,
+        verified_equity=26000.0,
+        is_margin_approved=True,
+    )
+    assert guard.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X
+    assert guard.config.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X

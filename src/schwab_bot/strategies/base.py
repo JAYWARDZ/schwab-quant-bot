@@ -288,6 +288,7 @@ class BaseExplainableStrategy(Strategy):
         self._active_bars_held: int = 0
         self._active_slot_label: str = f"1/{self.bot_config.target_slots}"
         self._realized_weekly_pnl: float = 0.0
+        self._last_et_session_date: date | None = None
 
     @classmethod
     def meta(cls) -> StrategyMeta:
@@ -326,6 +327,7 @@ class BaseExplainableStrategy(Strategy):
         )
         self._last_quote = quote
         self._last_quote_recv_ns = recv_ns
+        self._maybe_roll_session_date(ts_utc, quote)
 
         if self._handle_active_position_tick(quote, ts_utc, recv_ns):
             return
@@ -343,6 +345,7 @@ class BaseExplainableStrategy(Strategy):
         bar_ts_utc = self._ns_to_utc(int(bar.ts_event))
         close_px = float(bar.close)
         quote = self._quote_for_bar(bar_ts_utc, close_px)
+        self._maybe_roll_session_date(bar_ts_utc, quote)
 
         self._bar_history.append(
             {
@@ -869,7 +872,7 @@ class BaseExplainableStrategy(Strategy):
                     )
                     self._reserved_entry_orders.add(order_id)
                 except InsufficientSettledCashError as exc:
-                    self.risk_guard.release_symbol_lock(self.symbol, self.meta().name)
+                    self._maybe_release_symbol_lock()
                     self._record_skip(
                         now_utc=now_utc,
                         trade_date=et_date,
@@ -1077,8 +1080,7 @@ class BaseExplainableStrategy(Strategy):
                 if order_id in self._reserved_entry_orders:
                     self.risk_guard.ledger.on_buy_cancel(order_id)
                     self._reserved_entry_orders.discard(order_id)
-                if self._open_position_qty() == 0:
-                    self.risk_guard.release_symbol_lock(self.symbol, self.meta().name)
+                self._maybe_release_symbol_lock()
             if rejected_reason is not None and self._pending_entry_decision is not None:
                 now_utc = self._pending_entry_quote.ts_utc if self._pending_entry_quote else datetime.now(timezone.utc)
                 et_date = now_utc.astimezone(_ET_TZ).date()
@@ -1282,6 +1284,25 @@ class BaseExplainableStrategy(Strategy):
             if str(order.client_order_id) == order_id_str:
                 return order
         return None
+
+    def _maybe_roll_session_date(self, ts_utc: datetime, quote: QuoteSnapshot) -> None:
+        if self.risk_guard is None:
+            return
+        et_date = ts_utc.astimezone(_ET_TZ).date()
+        if self._last_et_session_date is None:
+            self._last_et_session_date = et_date
+            return
+        if et_date > self._last_et_session_date:
+            self._last_et_session_date = et_date
+            current_equity, _, _ = self._current_equity_and_exposure(quote)
+            self.risk_guard.reset_daily_equity(current_equity)
+
+    def _maybe_release_symbol_lock(self) -> None:
+        if self.risk_guard is None:
+            return
+        if self._open_position_qty() > 0 or self._has_open_orders():
+            return
+        self.risk_guard.release_symbol_lock(self.symbol, self.meta().name)
 
     def _reset_active_position_state(self) -> None:
         self._active_entry_price = None

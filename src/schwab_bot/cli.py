@@ -445,13 +445,34 @@ def _run_paper(args: argparse.Namespace) -> int:
         starting_equity=float(args.equity),
     )
 
-    params = dict(strategy_cls.meta().default_params)
-    sig_df = strategy_cls.evaluate_signals_df(bars_df, params)
     sym = args.symbol.strip().upper()
+    params = dict(strategy_cls.meta().default_params)
+    raw_params_json = getattr(args, "params_json", None)
+    if raw_params_json:
+        try:
+            loaded_params = json.loads(raw_params_json)
+            if not isinstance(loaded_params, dict):
+                raise ValueError("--params-json must decode to a JSON object")
+            params.update({str(k): float(v) for k, v in loaded_params.items()})
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            print(f"Paper params parse failed: {exc}", file=sys.stderr)
+            return 1
+    else:
+        saved_best = _read_json_if_exists(data_dir / f"best_{args.strategy}_{sym}.json")
+        if saved_best and isinstance(saved_best.get("params"), dict):
+            params.update({str(k): float(v) for k, v in saved_best["params"].items()})
+
+    sig_df = strategy_cls.evaluate_signals_df(bars_df, params)
     eod_time = time.fromisoformat(cfg.eod_flat_et)
+    max_hold_bars = int(params.get("max_hold_bars", 0))
+    use_trailing_stop = bool(getattr(strategy_cls, "trailing_stop", False))
 
     active_target_px: float | None = None
     active_stop_px: float | None = None
+    active_stop_pct: float = 0.0
+    active_highest_px: float | None = None
+    active_bars_held: int = 0
+    has_pending_entry_levels: bool = False
     pending_target_move: float = 0.0
     pending_stop_pct: float = 0.0
     order_seq = 0
@@ -491,33 +512,54 @@ def _run_paper(args: argparse.Namespace) -> int:
         adapter.on_quote(quote)
         if et_date not in seen_days:
             if seen_days:
-                guard.start_of_day_equity = max(
-                    1e-6, float(adapter.get_account_snapshot()["equity"])
-                )
+                guard.reset_daily_equity(float(adapter.get_account_snapshot()["equity"]))
             seen_days.add(et_date)
         pos = adapter.positions.get(sym)
 
-        if pos is not None and active_target_px is None and pending_target_move > 0.0:
+        just_filled_entry = False
+        if pos is not None and has_pending_entry_levels:
             active_target_px = pos.avg_entry_price + pending_target_move
+            active_stop_pct = pending_stop_pct
             active_stop_px = (
-                pos.avg_entry_price * (1.0 - pending_stop_pct)
-                if pending_stop_pct > 0.0
+                round(pos.avg_entry_price * (1.0 - active_stop_pct), 4)
+                if active_stop_pct > 0.0
                 else None
             )
+            active_highest_px = pos.avg_entry_price
+            active_bars_held = 0
             pending_target_move = 0.0
             pending_stop_pct = 0.0
+            has_pending_entry_levels = False
+            just_filled_entry = True
 
         if et_dt.time() >= eod_time and adapter.working_orders:
             for oid in list(adapter.working_orders):
                 adapter.cancel_order(oid)
+            if pos is None:
+                has_pending_entry_levels = False
+                pending_target_move = 0.0
+                pending_stop_pct = 0.0
+
+        if pos is not None and not just_filled_entry:
+            active_bars_held += 1
+            if use_trailing_stop and active_stop_pct > 0.0:
+                active_highest_px = max(active_highest_px or float(row["high"]), float(row["high"]))
+                trail_px = round(active_highest_px * (1.0 - active_stop_pct), 4)
+                active_stop_px = max(active_stop_px or 0.0, trail_px)
 
         if pos is not None and not adapter.working_orders:
             should_exit = et_dt.time() >= eod_time
-            if not should_exit and active_stop_px is not None and float(row["low"]) <= active_stop_px:
+            if (
+                not should_exit
+                and active_stop_px is not None
+                and (float(row["low"]) <= active_stop_px or float(row["close"]) <= active_stop_px)
+            ):
                 should_exit = True
             if not should_exit and active_target_px is not None and float(row["close"]) >= active_target_px:
                 should_exit = True
-            if not should_exit and bool(sig_df.iloc[idx]["exit_long"]):
+            if not should_exit and not just_filled_entry and max_hold_bars > 0 and active_bars_held >= max_hold_bars:
+                should_exit = True
+            if not should_exit and not just_filled_entry and bool(sig_df.iloc[idx]["exit_long"]):
                 should_exit = True
             if should_exit:
                 order_seq += 1
@@ -537,6 +579,9 @@ def _run_paper(args: argparse.Namespace) -> int:
                 )
                 active_target_px = None
                 active_stop_px = None
+                active_stop_pct = 0.0
+                active_highest_px = None
+                active_bars_held = 0
             continue
 
         if pos is None and not adapter.working_orders and et_dt.time() < eod_time:
@@ -573,15 +618,25 @@ def _run_paper(args: argparse.Namespace) -> int:
                         )
                     )
                     if order.status == "FILLED":
-                        fill_px = float(order.fill_price or quote.ask)
+                        fill_px = float(order.fill_price or buy_limit)
                         active_target_px = fill_px + pending_target_move
+                        active_stop_pct = pending_stop_pct
                         active_stop_px = (
-                            fill_px * (1.0 - pending_stop_pct)
-                            if pending_stop_pct > 0.0
+                            round(fill_px * (1.0 - active_stop_pct), 4)
+                            if active_stop_pct > 0.0
                             else None
                         )
+                        active_highest_px = fill_px
+                        active_bars_held = 0
                         pending_target_move = 0.0
                         pending_stop_pct = 0.0
+                        has_pending_entry_levels = False
+                    elif order.status == "WORKING":
+                        has_pending_entry_levels = True
+                    else:
+                        pending_target_move = 0.0
+                        pending_stop_pct = 0.0
+                        has_pending_entry_levels = False
 
     scorecard = adapter.compute_scorecard()
     days_completed = len(seen_days)
@@ -661,6 +716,7 @@ def _run_live(args: argparse.Namespace) -> int:
             token_path=token_path if token_path.exists() else None,
         )
         recon = adapter.reconcile_account(datetime.now(timezone.utc).astimezone(_ET_TZ).date())
+        guard.reset_daily_equity(float(recon["equity"]))
         if requested_mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
             margin_fn = getattr(client, "is_margin_approved", None)
             is_margin_approved = (
@@ -673,7 +729,7 @@ def _run_live(args: argparse.Namespace) -> int:
                 verified_equity=float(recon["equity"]),
                 is_margin_approved=is_margin_approved,
             )
-            adapter.config = BotConfig(stage=TradingStage.LIVE, mode=requested_mode)
+            adapter.config = guard.config
         token_status = adapter.get_token_status()
     except (
         LiveStageLockedError,
@@ -751,8 +807,6 @@ def execute_kill_switch(
         cfg = BotConfig(stage=TradingStage.LIVE, mode=mode)
         ledger = SettledCashLedger(data_dir / "live_ledger.db", float(equity))
         guard = RiskGuard(cfg, ledger, start_of_day_equity=float(equity))
-        grad_data = _read_json_if_exists(data_dir / "paper_graduation.json")
-        paper_graduated = bool(grad_data and grad_data.get("passed") is True)
         resolved_token = token_path if token_path is not None else data_dir / "schwab_token.json"
         resolved_hash = (
             account_hash
@@ -776,9 +830,10 @@ def execute_kill_switch(
             risk_guard=guard,
             client=client,
             env=os.environ,
-            paper_graduated=paper_graduated,
+            paper_graduated=False,
             explanation_store=_build_explanation_store(data_dir),
             token_path=resolved_token if resolved_token.exists() else None,
+            for_kill_switch=True,
         )
         res = adapter.cancel_all_and_flatten(lambda sym: adapter.get_quote(sym))
         _write_json(
@@ -941,6 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_paper.add_argument("--days", type=int, default=5)
     p_paper.add_argument("--equity", type=float, default=2000.0)
     p_paper.add_argument("--mode", choices=[m.value for m in AccountMode], default=AccountMode.OPTION_A_CASH_T1.value)
+    p_paper.add_argument("--params-json", default=None)
     p_paper.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
     p_paper.add_argument("--reset-kill-switch", action="store_true")
 
@@ -961,7 +1017,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--equity", type=float, default=2000.0)
     p_kill.add_argument("--account-hash", default=None)
     p_kill.add_argument("--account-number", default=None)
-    p_kill.add_argument("--reset", action="store_true")
+    p_kill.add_argument("--reset", "--clear", dest="reset", action="store_true")
 
     p_ui = sub.add_parser("ui", help="Launch 5-view local Streamlit explainer dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")

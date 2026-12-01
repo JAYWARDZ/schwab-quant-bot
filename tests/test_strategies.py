@@ -866,3 +866,96 @@ def test_open_reserves_includes_inflight_buy_orders_without_double_counting(
 
     assert compute_open_buy_reserves([strategy.order_a], [strategy.order_a, strategy.order_b]) == pytest.approx(1019.50)
 
+
+def test_base_strategy_resets_risk_guard_daily_equity_on_new_et_trading_date(tmp_path: Path):
+    cfg = BotConfig()
+    ledger = SettledCashLedger(tmp_path / "sod_strat.db", initial_settled_cash=2000.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=2000.0)
+    store = ExplanationStore(tmp_path / "sod_exp.db", tmp_path / "sod_exp.jsonl")
+
+    # Day 1 entry at 6.80, EOD exit at 6.95 (+$4.35 net on ~29 shares -> equity rises above 2000)
+    # Day 2 starts at 09:30 ET -> RiskGuard.start_of_day_equity must automatically reset to Day 2 equity
+    strat = STRATEGY_REGISTRY["micro_momentum"](
+        ExplainableStrategyConfig(
+            instrument_id="XYZ.NASDAQ",
+            bar_type="XYZ.NASDAQ-1-MINUTE-LAST-EXTERNAL",
+            venue="NASDAQ",
+            params={
+                "min_imbalance": 0.20,
+                "min_vol_burst": 1.2,
+                "vol_window": 3.0,
+                "target_pct": 0.01,
+                "stop_pct": 0.05,
+                "max_hold_bars": 20.0,
+            },
+        ),
+        bot_config=cfg,
+        risk_guard=guard,
+        explanation_store=store,
+    )
+    day1_open = datetime(2026, 11, 10, 14, 30, tzinfo=timezone.utc)
+    rows: list[dict] = []
+    for m in range(5):
+        rows.append(
+            {
+                "ts_utc": day1_open + timedelta(minutes=m),
+                "open": 6.80,
+                "high": 6.81,
+                "low": 6.79,
+                "close": 6.80,
+                "volume": 1000,
+                "bid": 6.79,
+                "ask": 6.81,
+                "bid_size": 400,
+                "ask_size": 400,
+            }
+        )
+    # 10:00 ET burst entry
+    rows.append(
+        {
+            "ts_utc": day1_open + timedelta(minutes=30),
+            "open": 6.80,
+            "high": 6.83,
+            "low": 6.80,
+            "close": 6.82,
+            "volume": 5000,
+            "bid": 6.81,
+            "ask": 6.82,
+            "bid_size": 900,
+            "ask_size": 100,
+        }
+    )
+    # 15:55 ET flat exit above entry (+~$0.13/sh)
+    rows.append(
+        {
+            "ts_utc": datetime(2026, 11, 10, 20, 55, tzinfo=timezone.utc),
+            "open": 6.94,
+            "high": 6.96,
+            "low": 6.94,
+            "close": 6.95,
+            "volume": 1000,
+            "bid": 6.95,
+            "ask": 6.97,
+            "bid_size": 400,
+            "ask_size": 400,
+        }
+    )
+    # Day 2 (2026-11-11 09:30 ET)
+    rows.append(
+        {
+            "ts_utc": datetime(2026, 11, 11, 14, 30, tzinfo=timezone.utc),
+            "open": 6.95,
+            "high": 6.96,
+            "low": 6.94,
+            "close": 6.95,
+            "volume": 1000,
+            "bid": 6.94,
+            "ask": 6.96,
+            "bid_size": 400,
+            "ask_size": 400,
+        }
+    )
+
+    _run_backtest(strat, "XYZ", "NASDAQ", 2000.0, rows)
+    assert guard.start_of_day_equity > 2000.0
+

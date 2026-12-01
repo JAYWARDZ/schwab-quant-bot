@@ -464,7 +464,7 @@ class SimulatedPaperAdapter:
                 )
                 self._reserved_amounts[intent.order_id] = notional + commission
             except InsufficientSettledCashError as exc:
-                self.risk_guard.release_symbol_lock(symbol, intent.strategy)
+                self._maybe_release_symbol_lock(symbol, intent.strategy)
                 return self._reject_buy(
                     intent,
                     symbol,

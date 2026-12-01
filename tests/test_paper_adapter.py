@@ -486,3 +486,83 @@ def test_paper_adapter_prevents_overselling_across_working_sells_and_preserves_o
     assert "s_guard" in adapter.working_orders
 
 
+def test_paper_adapter_scale_in_insufficient_cash_preserves_symbol_lock(tmp_path: Path):
+    from unittest.mock import patch
+    from schwab_bot.engine.risk_guard import RiskDecision
+
+    cfg = BotConfig()
+    ledger = SettledCashLedger(tmp_path / "lock_scale.db", 250.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=250.0)
+    adapter = SimulatedPaperAdapter(cfg, ledger, guard)
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+
+    # Case 1: Initial BUY hitting InsufficientSettledCashError releases symbol lock cleanly
+    q_init = QuoteSnapshot(
+        symbol="AAA", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=300, ask_size=300, ts_utc=t0
+    )
+    with patch.object(
+        guard,
+        "evaluate_entry",
+        return_value=RiskDecision(allowed=True, event_type=None, reason="ok"),
+    ):
+        rej_init = adapter.submit_limit_order(
+            OrderIntent(
+                order_id="init-fail",
+                symbol="AAA",
+                strategy="vwap_pullback",
+                side="BUY",
+                shares=40,  # $272 > $250 settled cash -> raises InsufficientSettledCashError in reserve_buy
+                limit_price=6.80,
+                target_move_per_share=0.20,
+                quote=q_init,
+                now_utc=t0,
+            )
+        )
+    assert rej_init.status == "REJECTED"
+    assert guard.acquire_symbol_lock("AAA", "orb_breakout") is True
+    guard.release_symbol_lock("AAA", "orb_breakout")
+
+    # Case 2: Existing filled position on XYZ -> scale-in BUY hitting InsufficientSettledCashError MUST keep lock
+    q_xyz = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=300, ask_size=300, ts_utc=t0
+    )
+    ok_buy = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="xyz-1",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=15,
+            limit_price=6.80,
+            target_move_per_share=0.20,
+            quote=q_xyz,
+            now_utc=t0,
+        )
+    )
+    assert ok_buy.status == "FILLED"
+
+    # Scale-in BUY passing evaluate_entry (mocked) but raising InsufficientSettledCashError on reserve_buy
+    with patch.object(
+        guard,
+        "evaluate_entry",
+        return_value=RiskDecision(allowed=True, event_type=None, reason="ok"),
+    ):
+        rej_scale = adapter.submit_limit_order(
+            OrderIntent(
+                order_id="xyz-scale-fail",
+                symbol="XYZ",
+                strategy="vwap_pullback",
+                side="BUY",
+                shares=25,  # $170 > $148 remaining settled cash
+                limit_price=6.80,
+                target_move_per_share=0.20,
+                quote=q_xyz,
+                now_utc=t0,
+            )
+        )
+    assert rej_scale.status == "REJECTED"
+    assert rej_scale.reason
+    # Lock MUST remain held by vwap_pullback because XYZ still has an open 15-share position
+    assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is False
+
+

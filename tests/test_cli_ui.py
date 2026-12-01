@@ -1150,3 +1150,347 @@ def test_paper_resets_start_of_day_equity_across_trading_days(
     assert len(observed_sod) == 2
     assert observed_sod[0] == pytest.approx(2000.0)
     assert observed_sod[1] > 2000.0  # Updated to Day 2 start-of-day equity (~2040.0)
+
+
+def test_live_kill_switch_succeeds_without_paper_graduation_and_ui_resets_halt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from schwab_bot.engine.cost_gate import QuoteSnapshot
+
+    class _MockKillClient:
+        def __init__(self) -> None:
+            self.placed: list[dict] = []
+            self.canceled: list[str] = []
+
+        def get_open_orders(self) -> list[dict]:
+            return [{"order_id": "open-1", "symbol": "XYZ"}]
+
+        def cancel_order(self, order_id: str) -> None:
+            self.canceled.append(order_id)
+
+        def get_positions(self) -> list[dict]:
+            return [{"symbol": "XYZ", "venue": "NASDAQ", "qty": 20}]
+
+        def get_account_balances(self) -> dict[str, float]:
+            return {"settled_cash": 2000.0, "equity": 2000.0}
+
+        def get_quote(self, symbol: str) -> QuoteSnapshot:
+            return QuoteSnapshot(
+                symbol=symbol,
+                venue="NASDAQ",
+                bid=6.80,
+                ask=6.82,
+                bid_size=300,
+                ask_size=300,
+                ts_utc=datetime.now(timezone.utc),
+            )
+
+        def place_order(self, payload: dict) -> dict:
+            self.placed.append(payload)
+            return {"order_id": "sell-1", "status": "FILLED", "avg_fill_price": payload["price"]}
+
+    # Missing LIVE_TRADING_CONFIRMED still blocks live kill switch even when paper_graduation.json is absent
+    monkeypatch.delenv("LIVE_TRADING_CONFIRMED", raising=False)
+    monkeypatch.setattr(
+        "schwab_bot.cli.create_schwab_client_from_env",
+        lambda env, token_path, account_hash=None, account_number=None: _MockKillClient(),
+    )
+    assert main(["kill", "--target", "live", "--data-dir", str(tmp_path)]) != 0
+
+    # With LIVE_TRADING_CONFIRMED=true and NO paper_graduation.json, live kill switch MUST succeed
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    c_missing = _MockKillClient()
+    monkeypatch.setattr(
+        "schwab_bot.cli.create_schwab_client_from_env",
+        lambda env, token_path, account_hash=None, account_number=None: c_missing,
+    )
+    assert main(["kill", "--target", "live", "--data-dir", str(tmp_path)]) == 0
+    assert c_missing.canceled == ["open-1"]
+    assert len(c_missing.placed) == 1
+
+    # Also succeeds when paper_graduation.json explicitly has "passed": false
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps(
+            {
+                "passed": False,
+                "trading_days_completed": 1,
+                "weekly_net_pnl": -10.0,
+                "violations": ["Completed 1 trading days (minimum 5 required)"],
+                "summary": "FAILED: Completed 1 trading days",
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_failed = _MockKillClient()
+    monkeypatch.setattr(
+        "schwab_bot.cli.create_schwab_client_from_env",
+        lambda env, token_path, account_hash=None, account_number=None: c_failed,
+    )
+    assert main(["kill", "--target", "live", "--data-dir", str(tmp_path)]) == 0
+    assert len(c_failed.placed) == 1
+    assert json.loads((tmp_path / "kill_switch.json").read_text(encoding="utf-8"))["active"] is True
+
+    # --clear alias resets kill_switch.json["active"] to False
+    assert main(["kill", "--clear", "--data-dir", str(tmp_path)]) == 0
+    assert json.loads((tmp_path / "kill_switch.json").read_text(encoding="utf-8"))["active"] is False
+
+    # UI "Reset Kill Switch" action clears active kill_switch.json and halted paper_state.json
+    (tmp_path / "kill_switch.json").write_text(
+        json.dumps({"active": True, "target": "paper"}), encoding="utf-8"
+    )
+    (tmp_path / "paper_state.json").write_text(
+        json.dumps({"halted": True, "mode": AccountMode.OPTION_A_CASH_T1.value}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SCHWAB_BOT_DATA_DIR", str(tmp_path))
+    from streamlit.testing.v1 import AppTest
+
+    app_path = Path(__file__).resolve().parents[1] / "src" / "schwab_bot" / "ui" / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=20)
+    at.run(timeout=20)
+    assert list(at.exception) == []
+    reset_btn = next(b for b in at.button if b.key == "btn_reset_kill_switch")
+    assert "Reset Kill Switch" in reset_btn.label
+    reset_btn.click().run(timeout=20)
+    assert json.loads((tmp_path / "kill_switch.json").read_text(encoding="utf-8"))["active"] is False
+    assert json.loads((tmp_path / "paper_state.json").read_text(encoding="utf-8"))["halted"] is False
+
+
+def test_paper_parity_loads_tuned_params_updates_trailing_stop_and_enforces_max_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import pandas as pd
+    from zoneinfo import ZoneInfo
+
+    et_tz = ZoneInfo("America/New_York")
+    open_et = datetime(2026, 9, 1, 9, 30, tzinfo=et_tz)
+
+    # 1) orb_breakout: best_orb_breakout_XYZ.json tuned params + trailing stop triggers above initial stop
+    orb_dir = tmp_path / "orb"
+    orb_dir.mkdir()
+    (orb_dir / "best_orb_breakout_XYZ.json").write_text(
+        json.dumps(
+            {
+                "strategy": "orb_breakout",
+                "symbol": "XYZ",
+                "params": {"orb_minutes": 5.0, "min_rvol": 1.1, "trailing_stop_pct": 0.02, "target_pct": 0.20},
+            }
+        ),
+        encoding="utf-8",
+    )
+    orb_rows: list[dict] = []
+    # Bars 0-4: 5m opening range high = 6.00 (satisfies compute_rvol min_periods=5)
+    for m in range(5):
+        orb_rows.append(
+            {
+                "ts_utc": (open_et + timedelta(minutes=m)).astimezone(timezone.utc),
+                "open": 5.95,
+                "high": 6.00,
+                "low": 5.94,
+                "close": 5.98,
+                "volume": 1000,
+                "bid": 5.97,
+                "ask": 5.99,
+                "bid_size": 500,
+                "ask_size": 500,
+                "venue": "NASDAQ",
+            }
+        )
+    # Bar 5: breakout above 6.00 @ 6.10 (initial 2% stop = 5.978)
+    orb_rows.append(
+        {
+            "ts_utc": (open_et + timedelta(minutes=5)).astimezone(timezone.utc),
+            "open": 5.99,
+            "high": 6.12,
+            "low": 5.99,
+            "close": 6.10,
+            "volume": 3000,
+            "bid": 6.09,
+            "ask": 6.10,
+            "bid_size": 500,
+            "ask_size": 500,
+            "venue": "NASDAQ",
+        }
+    )
+    # Bar 6: rally to high=6.80 -> trailing stop ratchets up to 6.80 * 0.98 = 6.664
+    orb_rows.append(
+        {
+            "ts_utc": (open_et + timedelta(minutes=6)).astimezone(timezone.utc),
+            "open": 6.12,
+            "high": 6.80,
+            "low": 6.12,
+            "close": 6.75,
+            "volume": 2000,
+            "bid": 6.74,
+            "ask": 6.76,
+            "bid_size": 500,
+            "ask_size": 500,
+            "venue": "NASDAQ",
+        }
+    )
+    # Bar 7: pullback low=6.60, close=6.62 (still way above entry 6.10 & initial stop 5.978,
+    # and above orb_high*0.98=5.88, so ONLY the dynamic trailing stop 6.664 triggers exit!)
+    orb_rows.append(
+        {
+            "ts_utc": (open_et + timedelta(minutes=7)).astimezone(timezone.utc),
+            "open": 6.74,
+            "high": 6.74,
+            "low": 6.60,
+            "close": 6.62,
+            "volume": 1000,
+            "bid": 6.61,
+            "ask": 6.63,
+            "bid_size": 500,
+            "ask_size": 500,
+            "venue": "NASDAQ",
+        }
+    )
+    orb_df = pd.DataFrame(orb_rows)
+    monkeypatch.setattr("schwab_bot.cli._load_bars_for_cli", lambda **kwargs: orb_df)
+    assert (
+        main(["paper", "--strategy", "orb_breakout", "--symbol", "XYZ", "--days", "1", "--data-dir", str(orb_dir)])
+        == 0
+    )
+    orb_state = json.loads((orb_dir / "paper_state.json").read_text(encoding="utf-8"))
+    assert orb_state["scorecard"]["weeks"][0]["trades"] == 1
+    assert orb_state["scorecard"]["total_net_pnl"] > 0.0  # Profitable trailing-stop exit at 6.61 vs 6.10 entry
+
+    # 2) micro_momentum: --params-json max_hold_bars=2 enforces exit after 2 bars held
+    mm_dir = tmp_path / "mm"
+    mm_rows: list[dict] = []
+    # Warmup bars 0-4 at 09:30-09:34 ET
+    for m in range(5):
+        mm_rows.append(
+            {
+                "ts_utc": (open_et + timedelta(minutes=m)).astimezone(timezone.utc),
+                "open": 6.00,
+                "high": 6.01,
+                "low": 5.99,
+                "close": 6.00,
+                "volume": 1000,
+                "bid": 5.99,
+                "ask": 6.01,
+                "bid_size": 400,
+                "ask_size": 400,
+                "venue": "NASDAQ",
+            }
+        )
+    # Bar 5 (09:35 ET): volume burst + bid imbalance enters @ 6.01 (target=6.01+0.60=6.61, stop=5.41)
+    mm_rows.append(
+        {
+            "ts_utc": (open_et + timedelta(minutes=5)).astimezone(timezone.utc),
+            "open": 6.00,
+            "high": 6.02,
+            "low": 6.00,
+            "close": 6.01,
+            "volume": 4000,
+            "bid": 6.00,
+            "ask": 6.01,
+            "bid_size": 900,
+            "ask_size": 100,
+            "venue": "NASDAQ",
+        }
+    )
+    # Bars 6 and 7: flat price, neutral imbalance (no stop/target/flip, not EOD) -> Bar 7 exits on max_hold_bars=2!
+    for m in (6, 7):
+        mm_rows.append(
+            {
+                "ts_utc": (open_et + timedelta(minutes=m)).astimezone(timezone.utc),
+                "open": 6.02,
+                "high": 6.03,
+                "low": 6.01,
+                "close": 6.02,
+                "volume": 1000,
+                "bid": 6.02,
+                "ask": 6.03,
+                "bid_size": 400,
+                "ask_size": 400,
+                "venue": "NASDAQ",
+            }
+        )
+    mm_df = pd.DataFrame(mm_rows)
+    monkeypatch.setattr("schwab_bot.cli._load_bars_for_cli", lambda **kwargs: mm_df)
+    assert (
+        main(
+            [
+                "paper",
+                "--strategy",
+                "micro_momentum",
+                "--symbol",
+                "XYZ",
+                "--days",
+                "1",
+                "--params-json",
+                json.dumps({"target_pct": 0.10, "stop_pct": 0.10, "max_hold_bars": 2}),
+                "--data-dir",
+                str(mm_dir),
+            ]
+        )
+        == 0
+    )
+    mm_state = json.loads((mm_dir / "paper_state.json").read_text(encoding="utf-8"))
+    assert mm_state["open_positions"] == {}
+    assert mm_state["scorecard"]["weeks"][0]["trades"] == 1
+
+
+def test_live_reconcile_updates_guard_daily_equity_and_syncs_config_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps({"passed": True, "trading_days_completed": 5, "weekly_net_pnl": 50.0}),
+        encoding="utf-8",
+    )
+
+    class _MockLiveClient:
+        def get_account_balances(self) -> dict[str, float]:
+            return {"settled_cash": 28000.0, "equity": 28000.0}
+
+        def get_open_orders(self) -> list[dict]:
+            return []
+
+        def get_positions(self) -> list[dict]:
+            return []
+
+        def is_margin_approved(self) -> bool:
+            return True
+
+    monkeypatch.setattr(
+        "schwab_bot.cli.create_schwab_client_from_env",
+        lambda env, token_path, account_hash=None, account_number=None: _MockLiveClient(),
+    )
+
+    captured: list[tuple[float, AccountMode, AccountMode]] = []
+    from schwab_bot.adapters.schwab_adapter import SchwabLiveAdapter as _OrigLiveAdapter
+
+    orig_token_status = _OrigLiveAdapter.get_token_status
+
+    def _spy_token_status(self, *args, **kwargs):
+        captured.append(
+            (self.risk_guard.start_of_day_equity, self.risk_guard.mode, self.risk_guard.config.mode)
+        )
+        assert self.config.mode == self.risk_guard.config.mode
+        return orig_token_status(self, *args, **kwargs)
+
+    monkeypatch.setattr(_OrigLiveAdapter, "get_token_status", _spy_token_status)
+
+    # Deliberately omit --equity (defaults to 2000.0) while reconciled broker equity is 28000.0
+    rc = main(
+        [
+            "live",
+            "--stage",
+            "live",
+            "--mode",
+            AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+            "--data-dir",
+            str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    assert captured == [
+        (
+            pytest.approx(28000.0),
+            AccountMode.OPTION_B_HIGH_TURNOVER_1X,
+            AccountMode.OPTION_B_HIGH_TURNOVER_1X,
+        )
+    ]
