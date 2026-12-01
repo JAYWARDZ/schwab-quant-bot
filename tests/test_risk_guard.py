@@ -1,0 +1,135 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from schwab_bot.config import AccountMode, BotConfig, TradingStage
+from schwab_bot.engine.cost_gate import QuoteSnapshot
+from schwab_bot.engine.ledger import SettledCashLedger
+from schwab_bot.engine.risk_guard import (
+    LiveStageLockedError,
+    ModeSwitchDeniedError,
+    OrderIntent,
+    RiskGuard,
+)
+from schwab_bot.explainability.models import DecisionEventType
+
+
+def _intent(
+    symbol="XYZ",
+    strategy="vwap",
+    price=6.80,
+    shares=30,
+    hour_utc=15,
+    minute=0,
+    venue="NASDAQ",
+    target_move_per_share=0.20,
+    now_utc: datetime | None = None,
+):
+    ts = now_utc or datetime(2026, 11, 10, hour_utc, minute, tzinfo=timezone.utc)  # 10:00 ET
+    return OrderIntent(
+        order_id="o1",
+        symbol=symbol,
+        strategy=strategy,
+        side="BUY",
+        shares=shares,
+        limit_price=price,
+        target_move_per_share=target_move_per_share,
+        quote=QuoteSnapshot(
+            symbol=symbol,
+            venue=venue,
+            bid=round(price - 0.01, 4),
+            ask=price,
+            bid_size=500,
+            ask_size=500,
+            ts_utc=ts,
+        ),
+        now_utc=ts,
+    )
+
+
+def test_price_ceiling_rth_window_symbol_lock_and_daily_loss_breaker(tmp_path: Path):
+    cfg = BotConfig()
+    guard = RiskGuard(cfg, SettledCashLedger(tmp_path / "l.db", 2000.0), start_of_day_equity=2000.0)
+    assert guard.mode == AccountMode.OPTION_A_CASH_T1
+    assert guard.evaluate_entry(_intent(price=8.05), 2000.0, 0.0, 0.0).allowed is False
+    assert guard.evaluate_entry(_intent(hour_utc=13, minute=0), 2000.0, 0.0, 0.0).allowed is False  # 08:00 ET pre-market
+    assert guard.acquire_symbol_lock("XYZ", "vwap") is True
+    res_lock = guard.evaluate_entry(_intent(strategy="orb"), 2000.0, 0.0, 0.0)
+    assert res_lock.allowed is False and res_lock.event_type == DecisionEventType.SKIPPED_SYMBOL_LOCK
+    res_loss = guard.evaluate_entry(_intent(symbol="AAA"), 1955.0, 0.0, 0.0)  # -2.25% > 2.0% breaker
+    assert res_loss.allowed is False and res_loss.event_type == DecisionEventType.SKIPPED_RISK_LIMIT
+
+
+def test_option_b_pdt_floor_1x_cap_and_intraday_dip_block(tmp_path: Path):  # Review Focus #3
+    cfg = BotConfig()
+    guard = RiskGuard(cfg, SettledCashLedger(tmp_path / "l2.db", 26000.0), start_of_day_equity=26000.0)
+    with pytest.raises(ModeSwitchDeniedError):
+        guard.set_mode(AccountMode.OPTION_B_HIGH_TURNOVER_1X, verified_equity=25100.0, is_margin_approved=True)
+    assert guard.mode == AccountMode.OPTION_A_CASH_T1
+    with pytest.raises(ModeSwitchDeniedError):
+        guard.set_mode(AccountMode.OPTION_B_HIGH_TURNOVER_1X, verified_equity=26000.0, is_margin_approved=False)
+    guard.set_mode(AccountMode.OPTION_B_HIGH_TURNOVER_1X, verified_equity=26000.0, is_margin_approved=True)
+    assert guard.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X
+    # 1.0x leverage cap: 25900 open + 204 new > 26000 equity
+    assert guard.evaluate_entry(_intent(shares=30, price=6.80), 26000.0, 25900.0, 0.0).allowed is False
+    # Intraday dip below $25,000 hard PDT floor blocks Option B immediately
+    res_pdt = guard.evaluate_entry(_intent(shares=10, price=6.80), 24950.0, 0.0, 0.0)
+    assert res_pdt.allowed is False and "25,000" in res_pdt.reason
+
+
+def test_live_stage_double_opt_in_gate(tmp_path: Path):
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    guard = RiskGuard(cfg, SettledCashLedger(tmp_path / "l3.db", 2000.0), start_of_day_equity=2000.0)
+    with pytest.raises(LiveStageLockedError):
+        guard.assert_live_stage_allowed({"LIVE_TRADING_CONFIRMED": "false"}, paper_graduated=True)
+    with pytest.raises(LiveStageLockedError):
+        guard.assert_live_stage_allowed({"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=False)
+    guard.assert_live_stage_allowed({"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True)
+
+    paper_guard = RiskGuard(
+        BotConfig(stage=TradingStage.PAPER),
+        SettledCashLedger(tmp_path / "l4.db", 2000.0),
+        start_of_day_equity=2000.0,
+    )
+    with pytest.raises(LiveStageLockedError):
+        paper_guard.assert_live_stage_allowed({"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True)
+
+
+def test_option_a_cash_gate_cost_gate_lock_release_and_runaway_cap(tmp_path: Path):
+    cfg = BotConfig()
+    ledger = SettledCashLedger(tmp_path / "l5.db", 250.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=250.0, max_orders_per_symbol_per_min=2)
+
+    # EOD flat boundary at 15:55 ET (20:55 UTC in Nov EST) blocked; 15:54 ET allowed
+    assert guard.evaluate_entry(_intent(hour_utc=20, minute=55), 250.0, 0.0, 0.0).allowed is False
+    res_ok = guard.evaluate_entry(_intent(hour_utc=20, minute=54, shares=30, price=6.80), 250.0, 0.0, 0.0)
+    assert res_ok.allowed is True and res_ok.event_type is None
+
+    # Same symbol second order in same minute passes (cap=2); third trips runaway cap
+    res_ok2 = guard.evaluate_entry(_intent(hour_utc=20, minute=54, shares=30, price=6.80), 250.0, 0.0, 0.0)
+    assert res_ok2.allowed is True
+    res_runaway = guard.evaluate_entry(_intent(hour_utc=20, minute=54, shares=30, price=6.80), 250.0, 0.0, 0.0)
+    assert res_runaway.allowed is False and res_runaway.event_type == DecisionEventType.SKIPPED_RISK_LIMIT
+
+    # Advancing >60s resets the per-symbol window, and insufficient settled cash triggers SKIPPED_T1_CASH
+    t_later = datetime(2026, 11, 10, 15, 2, tzinfo=timezone.utc)
+    res_cash = guard.evaluate_entry(_intent(now_utc=t_later, shares=50, price=6.80), 250.0, 0.0, 0.0)
+    assert res_cash.allowed is False and res_cash.event_type == DecisionEventType.SKIPPED_T1_CASH
+
+    # Cost gate rejection (OTC fee crushes small target move) propagates SKIPPED_COST_GATE
+    res_cost = guard.evaluate_entry(
+        _intent(symbol="OTCX", venue="OTC", now_utc=t_later, shares=30, price=6.80, target_move_per_share=0.20),
+        250.0,
+        0.0,
+        0.0,
+    )
+    assert res_cost.allowed is False and res_cost.event_type == DecisionEventType.SKIPPED_COST_GATE
+
+    # Lock ownership: other strategy cannot acquire or release; owner release unblocks
+    assert guard.acquire_symbol_lock("LOCKED", "vwap") is True
+    assert guard.acquire_symbol_lock("LOCKED", "orb") is False
+    guard.release_symbol_lock("LOCKED", "orb")
+    assert guard.evaluate_entry(_intent(symbol="LOCKED", strategy="orb", now_utc=t_later + timedelta(minutes=2)), 250.0, 0.0, 0.0).event_type == DecisionEventType.SKIPPED_SYMBOL_LOCK
+    guard.release_symbol_lock("LOCKED", "vwap")
+    assert guard.acquire_symbol_lock("LOCKED", "orb") is True
