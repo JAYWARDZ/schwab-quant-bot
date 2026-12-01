@@ -337,7 +337,9 @@ def test_submit_limit_order_reconcile_and_kill_switch_cancels_disaster_stops(tmp
     assert stop_id in out["canceled_orders"]
     assert order2["order_id"] in out["canceled_orders"]
     assert out["flattened_symbols"] == ["XYZ"]
-    assert ledger.available_settled_cash(date(2026, 11, 10)) == pytest.approx(1800.0)
+    # 40 shares filled @ 6.80 ($272.00 debited); remaining $68 reservation released; exit proceeds settle T+1
+    assert ledger.available_settled_cash(date(2026, 11, 10)) == pytest.approx(1800.0 - 272.0)
+    assert ledger.available_settled_cash(date(2026, 11, 11)) == pytest.approx(1800.0 - 272.0 + 40 * 6.72)
 
     # Failed place_order rolls back T+1 cash reservation and symbol lock cleanly
     failing_fake = FakeSchwabClient(fail_place=True)
@@ -563,3 +565,446 @@ def test_schwab_token_status_and_client_bridge_factory(tmp_path: Path, monkeypat
     )
     margin_bridge = SchwabPyClientBridge(raw_client=margin_raw, account_hash="HASH_MARGIN")
     assert margin_bridge.get_account_balances() == {"settled_cash": 26000.0, "equity": 26500.0}
+
+
+def test_working_buy_fills_clear_reservations_on_entry_fill_and_reconcile(tmp_path: Path):
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    q = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=500, ask_size=500, ts_utc=t0
+    )
+
+    # Path A: Working BUY order transitions via partial then full on_entry_partial_or_full_fill
+    ledger_a = SettledCashLedger(tmp_path / "f1a.db", 1800.0)
+    guard_a = RiskGuard(cfg, ledger_a, 1800.0)
+    fake_a = FakeSchwabClient(fill_on_attempt=99)
+    fake_a.open_orders = []
+    fake_a.positions = []
+    fake_a.balances = {"settled_cash": 1800.0, "equity": 1800.0}
+    adapter_a = SchwabLiveAdapter(
+        cfg, ledger_a, guard_a, client=fake_a, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+
+    order_a = adapter_a.submit_limit_order(
+        OrderIntent(
+            order_id="buy-a",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=50,
+            limit_price=6.80,
+            target_move_per_share=0.20,
+            quote=q,
+            now_utc=t0,
+        )
+    )
+    assert order_a["status"] == "WORKING"
+    assert ledger_a.available_settled_cash(t0.date()) == pytest.approx(1460.0)
+
+    # Partial fill of 20 shares (is_final=False): $136 debited, $204 still reserved
+    adapter_a.on_entry_partial_or_full_fill(
+        "buy-a", "XYZ", "NASDAQ", filled_qty=20, avg_price=6.80, is_final=False
+    )
+    assert ledger_a.available_settled_cash(t0.date()) == pytest.approx(1460.0)
+
+    # Final fill brings cumulative to 50 shares: reservation fully cleared, broker settled cash is $1460
+    adapter_a.on_entry_partial_or_full_fill("buy-a", "XYZ", "NASDAQ", filled_qty=50, avg_price=6.80)
+    fake_a.balances = {"settled_cash": 1460.0, "equity": 1800.0}
+    fake_a.positions = [{"symbol": "XYZ", "venue": "NASDAQ", "qty": 50, "market_value": 340.0}]
+    adapter_a.reconcile_account(t0.date())
+    assert ledger_a.available_settled_cash(t0.date()) == pytest.approx(1460.0)
+
+    # Path B: Working BUY fills asynchronously on broker without on_entry_partial_or_full_fill -> reconcile_account clears stale reservation
+    ledger_b = SettledCashLedger(tmp_path / "f1b.db", 1800.0)
+    guard_b = RiskGuard(cfg, ledger_b, 1800.0)
+    fake_b = FakeSchwabClient(fill_on_attempt=99)
+    fake_b.open_orders = []
+    fake_b.positions = []
+    fake_b.balances = {"settled_cash": 1800.0, "equity": 1800.0}
+    adapter_b = SchwabLiveAdapter(
+        cfg, ledger_b, guard_b, client=fake_b, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    adapter_b.submit_limit_order(
+        OrderIntent(
+            order_id="buy-b",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=50,
+            limit_price=6.80,
+            target_move_per_share=0.20,
+            quote=q,
+            now_utc=t0,
+        )
+    )
+    assert ledger_b.available_settled_cash(t0.date()) == pytest.approx(1460.0)
+
+    # Simulate broker fill before reconcile_account
+    fake_b.balances = {"settled_cash": 1460.0, "equity": 1800.0}
+    fake_b.positions = [{"symbol": "XYZ", "venue": "NASDAQ", "qty": 50, "market_value": 340.0}]
+    adapter_b.reconcile_account(t0.date())
+    assert ledger_b.available_settled_cash(t0.date()) == pytest.approx(1460.0)
+    assert guard_b.acquire_symbol_lock("XYZ", "orb_breakout") is False
+
+
+def test_schwab_bridge_get_order_prevents_repricing_oversell_loop(tmp_path: Path):
+    class MockResponse:
+        def __init__(self, json_data=None, headers=None, status_code=201):
+            self._json = json_data
+            self.headers = headers or {}
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            if self._json is None:
+                raise ValueError("empty body")
+            return self._json
+
+    class RawClientWithGetOrder:
+        def __init__(self, order_statuses: list[str], fail_cancel: bool = False):
+            self.placed_specs = []
+            self.canceled_calls = []
+            self._statuses = iter(order_statuses)
+            self._fail_cancel = fail_cancel
+
+        def place_order(self, account_hash, order_spec):
+            self.placed_specs.append((account_hash, order_spec))
+            return MockResponse(
+                headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/H1/orders/777001"},
+                status_code=201,
+            )
+
+        def get_order(self, order_id, account_hash):
+            status = next(self._statuses)
+            return MockResponse(
+                {
+                    "orderId": order_id,
+                    "status": status,
+                    "filledQuantity": 40.0 if status == "FILLED" else 0.0,
+                    "remainingQuantity": 0.0 if status == "FILLED" else 40.0,
+                    "quantity": 40.0,
+                    "orderActivityCollection": [
+                        {"executionLegs": [{"quantity": 40.0, "price": 6.75}]}
+                    ]
+                    if status == "FILLED"
+                    else [],
+                },
+                status_code=200,
+            )
+
+        def cancel_order(self, order_id, account_hash):
+            self.canceled_calls.append((order_id, account_hash))
+            if self._fail_cancel:
+                raise RuntimeError("Order already filled; cannot cancel")
+            return MockResponse({}, status_code=200)
+
+    cfg = BotConfig(stage=TradingStage.LIVE, max_exit_slippage_pct=0.005)
+    now = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    quote = QuoteSnapshot(symbol="XYZ", venue="NASDAQ", bid=6.78, ask=6.80, bid_size=500, ask_size=500, ts_utc=now)
+
+    # Case 1: 201 Created returns "WORKING", get_order confirms "FILLED" on attempt 1 -> zero cancels, zero extra sells
+    raw1 = RawClientWithGetOrder(order_statuses=["FILLED"])
+    bridge1 = SchwabPyClientBridge(raw_client=raw1, account_hash="H1")
+    ledger1 = SettledCashLedger(tmp_path / "f2a.db", 2000.0)
+    adapter1 = SchwabLiveAdapter(
+        cfg, ledger1, RiskGuard(cfg, ledger1, 2000.0), client=bridge1, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    res1 = adapter1.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote, max_retries=3)
+    assert res1["status"] == "FILLED"
+    assert res1["attempts"] == 1
+    assert res1["limit_price"] == pytest.approx(6.75)
+    assert len(raw1.placed_specs) == 1
+    assert len(raw1.canceled_calls) == 0
+
+    # Case 2: Race where get_order initially says WORKING, cancel fails because order just filled, re-check sees FILLED
+    raw2 = RawClientWithGetOrder(order_statuses=["WORKING", "FILLED"], fail_cancel=True)
+    bridge2 = SchwabPyClientBridge(raw_client=raw2, account_hash="H1")
+    ledger2 = SettledCashLedger(tmp_path / "f2b.db", 2000.0)
+    adapter2 = SchwabLiveAdapter(
+        cfg, ledger2, RiskGuard(cfg, ledger2, 2000.0), client=bridge2, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    res2 = adapter2.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: quote, max_retries=3)
+    assert res2["status"] == "FILLED"
+    assert res2["attempts"] == 1
+    assert len(raw2.placed_specs) == 1
+
+
+def test_kill_switch_continues_canceling_and_flattening_when_cancel_fails(tmp_path: Path):
+    class PartialFailCancelClient(FakeSchwabClient):
+        def cancel_order(self, order_id: str) -> None:
+            if order_id == "open-bad":
+                raise RuntimeError("404 order already closed")
+            super().cancel_order(order_id)
+
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "f3.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, 2000.0)
+    fake = PartialFailCancelClient(fill_on_attempt=1)
+    fake.open_orders = [
+        {"order_id": "open-bad", "symbol": "XYZ"},
+        {"order_id": "open-good", "symbol": "XYZ"},
+    ]
+    fake.positions = [
+        {"symbol": "XYZ", "venue": "NASDAQ", "qty": 40},
+        {"symbol": "AAA", "venue": "NASDAQ", "qty": 25},
+    ]
+    adapter = SchwabLiveAdapter(
+        cfg, ledger, guard, client=fake, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+    now = datetime(2026, 11, 10, 15, 45, tzinfo=timezone.utc)
+    out = adapter.cancel_all_and_flatten(
+        lambda s: QuoteSnapshot(symbol=s, venue="NASDAQ", bid=6.75, ask=6.77, bid_size=500, ask_size=500, ts_utc=now)
+    )
+    assert out["canceled_orders"] == ["open-good"]
+    assert len(out["cancel_errors"]) == 1 and out["cancel_errors"][0]["order_id"] == "open-bad"
+    assert out["flattened_symbols"] == ["XYZ", "AAA"]
+
+
+def test_schwab_bridge_balances_cash_unsettled_priority_and_margin_isolation():
+    class Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    # CASH account with settledFunds explicitly set < cashAvailableForTrading
+    cash_settled_client = SimpleNamespace(
+        get_account=lambda h: Resp(
+            {
+                "securitiesAccount": {
+                    "type": "CASH",
+                    "currentBalances": {
+                        "settledFunds": 1200.0,
+                        "cashAvailableForTrading": 1800.0,
+                        "cashBalance": 1800.0,
+                        "liquidationValue": 2050.0,
+                    },
+                }
+            }
+        )
+    )
+    assert SchwabPyClientBridge(cash_settled_client, account_hash="H").get_account_balances() == {
+        "settled_cash": 1200.0,
+        "equity": 2050.0,
+    }
+
+    # CASH account without settledFunds uses cashBalance - unsettledCash before cashAvailableForTrading
+    cash_unsettled_client = SimpleNamespace(
+        get_account=lambda h: Resp(
+            {
+                "securitiesAccount": {
+                    "type": "CASH",
+                    "currentBalances": {
+                        "cashBalance": 1800.0,
+                        "unsettledCash": 600.0,
+                        "cashAvailableForTrading": 1800.0,
+                        "liquidationValue": 2050.0,
+                    },
+                }
+            }
+        )
+    )
+    assert SchwabPyClientBridge(cash_unsettled_client, account_hash="H").get_account_balances() == {
+        "settled_cash": 1200.0,
+        "equity": 2050.0,
+    }
+
+    # MARGIN account never falls back to availableFunds when cashBalance is absent
+    margin_no_cash_client = SimpleNamespace(
+        get_account=lambda h: Resp(
+            {
+                "securitiesAccount": {
+                    "type": "MARGIN",
+                    "currentBalances": {
+                        "availableFunds": 50000.0,
+                        "liquidationValue": 26500.0,
+                    },
+                }
+            }
+        )
+    )
+    assert SchwabPyClientBridge(margin_no_cash_client, account_hash="H").get_account_balances() == {
+        "settled_cash": 0.0,
+        "equity": 26500.0,
+    }
+
+
+def test_submit_limit_order_sell_cancels_stop_tracks_t1_proceeds_and_releases_lock(tmp_path: Path):
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "f5.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, 2000.0)
+    fake = FakeSchwabClient(fill_on_attempt=1)
+    adapter = SchwabLiveAdapter(
+        cfg, ledger, guard, client=fake, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    q = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=500, ask_size=500, ts_utc=t0
+    )
+    adapter.submit_limit_order(
+        OrderIntent(
+            order_id="buy-1",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=40,
+            limit_price=6.80,
+            target_move_per_share=0.20,
+            quote=q,
+            now_utc=t0,
+        )
+    )
+    stop_id = adapter.on_entry_partial_or_full_fill("buy-1", "XYZ", "NASDAQ", filled_qty=40, avg_price=6.80)
+    assert stop_id is not None
+
+    # Partial SELL of 20 shares via submit_limit_order: cancels disaster stop first, keeps lock while 20 remain
+    q_exit = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=7.00, ask=7.02, bid_size=500, ask_size=500, ts_utc=t0
+    )
+    sell1 = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="sell-1",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="SELL",
+            shares=20,
+            limit_price=7.00,
+            target_move_per_share=0.0,
+            quote=q_exit,
+            now_utc=t0,
+        )
+    )
+    assert sell1["status"] == "FILLED"
+    assert stop_id in fake.canceled
+    assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is False  # Still holds 20 shares
+    assert adapter._last_open_long_mv == pytest.approx(20 * 6.80)
+
+    # Final SELL of remaining 20 shares releases lock, zeros exposure, and settles proceeds at T+1
+    sell2 = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="sell-2",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="SELL",
+            shares=20,
+            limit_price=7.00,
+            target_move_per_share=0.0,
+            quote=q_exit,
+            now_utc=t0,
+        )
+    )
+    assert sell2["status"] == "FILLED"
+    assert adapter._last_open_long_mv == pytest.approx(0.0)
+    assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is True
+    assert ledger.available_settled_cash(date(2026, 11, 10)) == pytest.approx(2000.0 - 40 * 6.80)
+    assert ledger.available_settled_cash(date(2026, 11, 11)) == pytest.approx(2000.0 - 40 * 6.80 + 40 * 7.00)
+
+
+def test_cancel_working_buy_preserves_symbol_lock_while_position_or_stop_open(tmp_path: Path):
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "f6.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, 2000.0)
+    fake = FakeSchwabClient(fill_on_attempt=1)
+    adapter = SchwabLiveAdapter(
+        cfg, ledger, guard, client=fake, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    q = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=500, ask_size=500, ts_utc=t0
+    )
+    # Initial filled BUY of 40 shares + active disaster stop
+    adapter.submit_limit_order(
+        OrderIntent(
+            order_id="buy-1",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=40,
+            limit_price=6.80,
+            target_move_per_share=0.20,
+            quote=q,
+            now_utc=t0,
+        )
+    )
+    adapter.on_entry_partial_or_full_fill("buy-1", "XYZ", "NASDAQ", filled_qty=40, avg_price=6.80)
+
+    # Submit a second WORKING BUY and then cancel it -> lock MUST stay held because 40 sh position + stop exist
+    fake._fill_on = 99
+    scale_in = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="buy-2",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=20,
+            limit_price=6.75,
+            target_move_per_share=0.20,
+            quote=q,
+            now_utc=t0,
+        )
+    )
+    assert scale_in["status"] == "WORKING"
+    adapter.cancel_order(scale_in["order_id"])
+    assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is False
+
+    # Exiting the 40 shares clears both stop & position -> lock released
+    fake._fill_on = 1
+    res = adapter.execute_exit_with_repricing("XYZ", "NASDAQ", qty=40, quote_fn=lambda: q)
+    assert res["status"] == "FILLED"
+    assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is True
+
+
+def test_disaster_stop_preserves_state_on_cancel_failure_and_ignores_rejected_stop(tmp_path: Path):
+    class StopFailCancelAndRejectClient(FakeSchwabClient):
+        def __init__(self):
+            super().__init__(fill_on_attempt=1)
+            self.reject_stop = False
+            self.fail_cancel = False
+
+        def place_order(self, payload: dict) -> dict:
+            if self.reject_stop and payload.get("orderType") == "STOP_LIMIT":
+                oid = f"ord-{len(self.placed) + 1}"
+                self.placed.append({"order_id": oid, **payload})
+                return {"order_id": oid, "status": "REJECTED"}
+            return super().place_order(payload)
+
+        def cancel_order(self, order_id: str) -> None:
+            if self.fail_cancel:
+                raise RuntimeError("Cancel rejected by broker")
+            super().cancel_order(order_id)
+
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "f7.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, 2000.0)
+    fake = StopFailCancelAndRejectClient()
+    adapter = SchwabLiveAdapter(
+        cfg, ledger, guard, client=fake, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+
+    stop1 = adapter.on_entry_partial_or_full_fill("b1", "XYZ", "NASDAQ", filled_qty=40, avg_price=6.80)
+    assert stop1 is not None
+    assert adapter._active_disaster_stops["XYZ"] == stop1
+
+    # If cancel_order raises when replacing prior stop, _active_disaster_stops["XYZ"] stays intact
+    fake.fail_cancel = True
+    with pytest.raises(RuntimeError):
+        adapter.on_entry_partial_or_full_fill("b1", "XYZ", "NASDAQ", filled_qty=60, avg_price=6.80)
+    assert adapter._active_disaster_stops["XYZ"] == stop1
+
+    # If cancel succeeds but new STOP_LIMIT returns REJECTED, return None and do NOT record stop
+    fake.fail_cancel = False
+    fake.reject_stop = True
+    stop_rej = adapter.on_entry_partial_or_full_fill("b1", "XYZ", "NASDAQ", filled_qty=60, avg_price=6.80)
+    assert stop_rej is None
+    assert "XYZ" not in adapter._active_disaster_stops
+    assert all(o.get("status") != "WORKING" for o in adapter._working_orders.values())
+

@@ -316,6 +316,40 @@ class SchwabPyClientBridge:
         resp = self.raw_client.cancel_order(oid, self.account_hash)
         resp.raise_for_status()
 
+    def get_order(self, order_id: str) -> dict[str, Any]:
+        """Fetch current broker order state and execution fill details for order_id."""
+        oid: int | str = int(order_id) if str(order_id).isdigit() else order_id
+        resp = self.raw_client.get_order(oid, self.account_hash)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        legs = data.get("orderLegCollection") or [{}]
+        first_leg = legs[0] if legs else {}
+        filled_qty = int(round(float(data.get("filledQuantity", 0.0))))
+        remaining_qty = int(round(float(data.get("remainingQuantity", 0.0))))
+        quantity = int(round(float(data.get("quantity", first_leg.get("quantity", 0)))))
+
+        total_exec_qty = 0.0
+        total_exec_notional = 0.0
+        for activity in data.get("orderActivityCollection") or []:
+            for leg in activity.get("executionLegs") or []:
+                leg_qty = float(leg.get("quantity", 0.0))
+                leg_px = float(leg.get("price", 0.0))
+                if leg_qty > 0.0 and leg_px > 0.0:
+                    total_exec_qty += leg_qty
+                    total_exec_notional += leg_qty * leg_px
+        avg_fill_price = (
+            total_exec_notional / total_exec_qty if total_exec_qty > 0.0 else None
+        )
+
+        return {
+            "order_id": str(data.get("orderId", data.get("order_id", order_id))),
+            "status": str(data.get("status", "UNKNOWN")).upper(),
+            "filled_qty": filled_qty,
+            "remaining_qty": remaining_qty,
+            "quantity": quantity,
+            "avg_fill_price": avg_fill_price,
+        }
+
     def get_open_orders(self) -> list[dict[str, Any]]:
         """Fetch account orders from Schwab and return normalized open/working orders."""
         resp = self.raw_client.get_orders_for_account(self.account_hash)
@@ -375,16 +409,24 @@ class SchwabPyClientBridge:
         account_type = str(sa.get("type", "CASH")).upper()
 
         if account_type == "CASH":
-            settled_raw = (
-                balances.get("cashAvailableForTrading")
-                if balances.get("cashAvailableForTrading") is not None
-                else balances.get("settledFunds", balances.get("cashBalance", 0.0))
-            )
+            if balances.get("settledFunds") is not None:
+                settled_raw = balances["settledFunds"]
+            elif (
+                balances.get("cashBalance") is not None
+                and balances.get("unsettledCash") is not None
+            ):
+                settled_raw = max(
+                    0.0, float(balances["cashBalance"]) - float(balances["unsettledCash"])
+                )
+            elif balances.get("cashAvailableForTrading") is not None:
+                settled_raw = balances["cashAvailableForTrading"]
+            else:
+                settled_raw = balances.get("cashBalance", 0.0)
         else:
             settled_raw = (
                 balances.get("cashBalance")
                 if balances.get("cashBalance") is not None
-                else balances.get("availableFunds", 0.0)
+                else 0.0
             )
 
         equity_raw = (
@@ -462,6 +504,11 @@ class SchwabLiveAdapter:
         self._working_orders: dict[str, dict[str, Any]] = {}
         self._active_disaster_stops: dict[str, str] = {}
         self._reserved_orders: dict[str, str] = {}
+        self._client_to_broker_id: dict[str, str] = {}
+        self._order_filled_qty: dict[str, int] = {}
+        self._positions: dict[str, int] = {}
+        self._position_venues: dict[str, str] = {}
+        self._position_avg_prices: dict[str, float] = {}
         self._symbol_strategies: dict[str, str] = {}
         self._last_balances: dict[str, float] | None = None
         self._last_equity: float | None = None
@@ -474,6 +521,79 @@ class SchwabLiveAdapter:
             )
         return getattr(self.client, method_name)(*args, **kwargs)
 
+    def _sync_positions_from_broker(self, positions: list[dict[str, Any]]) -> float:
+        new_positions: dict[str, int] = {}
+        total_mv = 0.0
+        for pos in positions:
+            sym = str(pos.get("symbol", "")).strip().upper()
+            qty = int(pos.get("qty", pos.get("longQuantity", 0)))
+            if not sym or qty <= 0:
+                continue
+            new_positions[sym] = new_positions.get(sym, 0) + qty
+            raw_venue = pos.get("venue")
+            if raw_venue:
+                self._position_venues[sym] = str(raw_venue)
+            avg_px = pos.get("averagePrice", pos.get("price"))
+            if avg_px is not None and float(avg_px) > 0.0:
+                self._position_avg_prices[sym] = float(avg_px)
+            if pos.get("market_value") is not None:
+                total_mv += float(pos["market_value"])
+            else:
+                ref_px = float(pos.get("price", pos.get("averagePrice", self._position_avg_prices.get(sym, 0.0))))
+                total_mv += qty * ref_px
+
+        self._positions = new_positions
+        for stale_sym in list(self._position_avg_prices):
+            if stale_sym not in new_positions:
+                self._position_avg_prices.pop(stale_sym, None)
+                self._position_venues.pop(stale_sym, None)
+        self._last_open_long_mv = float(total_mv)
+        return float(total_mv)
+
+    def _cancel_active_disaster_stop(self, symbol: str) -> str | None:
+        prior_stop_id = self._active_disaster_stops.get(symbol)
+        if prior_stop_id is None:
+            return None
+        self.cancel_order(prior_stop_id)
+        self._active_disaster_stops.pop(symbol, None)
+        return prior_stop_id
+
+    def _apply_sell_fill_tracking(
+        self,
+        order_id: str,
+        symbol: str,
+        venue: str,
+        sold_qty: int,
+        fill_price: float,
+        trade_date: date,
+    ) -> None:
+        if sold_qty <= 0:
+            return
+        prev_qty = self._positions.get(symbol, 0)
+        new_qty = max(0, prev_qty - sold_qty)
+        if new_qty == 0:
+            self._positions.pop(symbol, None)
+            ref_px = self._position_avg_prices.pop(symbol, fill_price)
+            self._position_venues.pop(symbol, None)
+        else:
+            self._positions[symbol] = new_qty
+            ref_px = self._position_avg_prices.get(symbol, fill_price)
+
+        if not self._positions:
+            self._last_open_long_mv = 0.0
+        else:
+            self._last_open_long_mv = max(0.0, self._last_open_long_mv - sold_qty * ref_px)
+
+        if self.risk_guard.mode == AccountMode.OPTION_A_CASH_T1:
+            self.ledger.on_sell_fill(
+                order_id=order_id,
+                gross_proceeds=sold_qty * fill_price,
+                commission=commission_for_venue(venue),
+                trade_date=trade_date,
+            )
+
+        self._maybe_release_symbol_lock(symbol)
+
     def get_token_status(self, now_epoch: float | None = None) -> SchwabTokenStatus | None:
         """Inspect OAuth token health from token_path or underlying client when available."""
         if self.token_path is not None:
@@ -483,10 +603,37 @@ class SchwabLiveAdapter:
         return None
 
     def reconcile_account(self, as_of: date) -> dict[str, float]:
-        """Sync dedicated account settled cash and equity from Schwab into SettledCashLedger."""
+        """Sync settled cash, open orders, positions, and equity from Schwab."""
         balances = self._call_client("get_account_balances")
         settled_cash = float(balances["settled_cash"])
         equity = float(balances["equity"])
+
+        if self._working_orders or self._reserved_orders or self._active_disaster_stops:
+            open_orders = self._call_client("get_open_orders")
+            open_ids = {
+                str(o.get("order_id", "")).strip()
+                for o in open_orders
+                if str(o.get("order_id", "")).strip()
+            }
+            for oid in list(self._working_orders):
+                if oid not in open_ids:
+                    order = self._working_orders.pop(oid)
+                    if order.get("status") not in _TERMINAL_ORDER_STATUSES:
+                        order["status"] = "RECONCILED_CLOSED"
+            for oid in list(self._reserved_orders):
+                if oid not in open_ids:
+                    client_order_id = self._reserved_orders.pop(oid)
+                    self.ledger.on_buy_cancel(client_order_id)
+            for sym, stop_oid in list(self._active_disaster_stops.items()):
+                if stop_oid not in open_ids:
+                    del self._active_disaster_stops[sym]
+
+        if self._positions or self._symbol_strategies or self._working_orders:
+            positions = self._call_client("get_positions")
+            self._sync_positions_from_broker(positions)
+            for sym in list(self._symbol_strategies):
+                self._maybe_release_symbol_lock(sym)
+
         drift = self.ledger.reconcile_broker_settled_cash(settled_cash, as_of)
         self._last_balances = {"settled_cash": settled_cash, "equity": equity}
         self._last_equity = equity
@@ -502,15 +649,7 @@ class SchwabLiveAdapter:
         positions = self._call_client("get_positions")
         settled_cash = float(balances.get("settled_cash", 0.0))
         equity = float(balances.get("equity", settled_cash))
-        open_long_mv = sum(
-            float(
-                pos.get(
-                    "market_value",
-                    int(pos.get("qty", 0)) * float(pos.get("price", pos.get("averagePrice", 0.0))),
-                )
-            )
-            for pos in positions
-        )
+        open_long_mv = self._sync_positions_from_broker(positions)
         open_buy_reserves = sum(
             float(order["quantity"]) * float(order["limit_price"])
             for order in self._working_orders.values()
@@ -518,7 +657,6 @@ class SchwabLiveAdapter:
         )
         self._last_balances = {"settled_cash": settled_cash, "equity": equity}
         self._last_equity = equity
-        self._last_open_long_mv = open_long_mv
         return {
             "settled_cash": settled_cash,
             "equity": equity,
@@ -612,6 +750,9 @@ class SchwabLiveAdapter:
                         et_date,
                     )
 
+        if intent.side == "SELL":
+            self._cancel_active_disaster_stop(symbol)
+
         ts_signal_ns = py_time.monotonic_ns()
         payload = _build_equity_order_payload(
             symbol=symbol,
@@ -627,7 +768,7 @@ class SchwabLiveAdapter:
         except Exception:
             if reserved_buy:
                 self.ledger.on_buy_cancel(intent.order_id)
-            if locked_buy:
+            if locked_buy and self._positions.get(symbol, 0) == 0 and symbol not in self._active_disaster_stops:
                 self.risk_guard.release_symbol_lock(symbol, intent.strategy)
             raise
 
@@ -638,12 +779,17 @@ class SchwabLiveAdapter:
         if status == "REJECTED":
             if reserved_buy:
                 self.ledger.on_buy_cancel(intent.order_id)
-            if locked_buy:
+            if locked_buy and self._positions.get(symbol, 0) == 0 and symbol not in self._active_disaster_stops:
                 self.risk_guard.release_symbol_lock(symbol, intent.strategy)
         elif intent.side == "BUY":
             self._symbol_strategies[symbol] = intent.strategy
+            self._client_to_broker_id[intent.order_id] = broker_order_id
             if status == "FILLED":
+                self._positions[symbol] = self._positions.get(symbol, 0) + intent.shares
+                self._position_venues[symbol] = intent.quote.venue or "UNKNOWN"
+                self._position_avg_prices[symbol] = limit_price
                 self._last_open_long_mv += intent.shares * limit_price
+                self._order_filled_qty[broker_order_id] = intent.shares
             if reserved_buy:
                 if status == "FILLED":
                     self.ledger.on_buy_fill(
@@ -654,6 +800,15 @@ class SchwabLiveAdapter:
                     )
                 else:
                     self._reserved_orders[broker_order_id] = intent.order_id
+        elif status == "FILLED":
+            self._apply_sell_fill_tracking(
+                order_id=broker_order_id,
+                symbol=symbol,
+                venue=intent.quote.venue or "UNKNOWN",
+                sold_qty=intent.shares,
+                fill_price=limit_price,
+                trade_date=et_date,
+            )
 
         self.latency_records.append(
             LatencyRecord(
@@ -697,7 +852,7 @@ class SchwabLiveAdapter:
         if client_order_id is not None:
             self.ledger.on_buy_cancel(client_order_id)
 
-        if order is not None and order.get("side") == "BUY":
+        if order is not None:
             self._maybe_release_symbol_lock(str(order["symbol"]))
 
     def on_entry_partial_or_full_fill(
@@ -708,8 +863,9 @@ class SchwabLiveAdapter:
         filled_qty: int,
         avg_price: float,
         disaster_stop_pct: float = 0.05,
+        is_final: bool | None = None,
     ) -> str | None:
-        """Cancel any prior disaster stop for symbol and place STOP_LIMIT sized strictly to filled_qty."""
+        """Transition filled BUY reservation, cancel prior stop, and place STOP_LIMIT for filled_qty."""
         if filled_qty <= 0:
             raise ValueError(f"filled_qty must be positive (got {filled_qty})")
         if avg_price <= 0.0:
@@ -718,9 +874,43 @@ class SchwabLiveAdapter:
             raise ValueError(f"disaster_stop_pct must be in (0, 1) (got {disaster_stop_pct})")
 
         sym = symbol.strip().upper()
-        prior_stop_id = self._active_disaster_stops.pop(sym, None)
-        if prior_stop_id is not None:
-            self.cancel_order(prior_stop_id)
+        resolved_oid = self._client_to_broker_id.get(order_id, order_id)
+        order_rec = self.orders.get(resolved_oid)
+        prev_filled = self._order_filled_qty.get(resolved_oid, 0)
+        delta_qty = max(0, int(filled_qty) - prev_filled)
+        if delta_qty > 0:
+            self._order_filled_qty[resolved_oid] = int(filled_qty)
+            self._positions[sym] = self._positions.get(sym, 0) + delta_qty
+            self._position_venues[sym] = venue
+            self._position_avg_prices[sym] = float(avg_price)
+            self._last_open_long_mv += delta_qty * float(avg_price)
+
+        if is_final is None:
+            if order_rec is not None and order_rec.get("quantity"):
+                resolved_is_final = int(filled_qty) >= int(order_rec["quantity"])
+            else:
+                resolved_is_final = True
+        else:
+            resolved_is_final = bool(is_final)
+
+        if resolved_oid in self._reserved_orders:
+            client_order_id = self._reserved_orders[resolved_oid]
+            comm_delta = commission_for_venue(venue) if prev_filled == 0 else 0.0
+            self.ledger.on_buy_fill(
+                order_id=client_order_id,
+                filled_notional=delta_qty * float(avg_price),
+                commission=comm_delta,
+                is_final=resolved_is_final,
+            )
+            if resolved_is_final:
+                self._reserved_orders.pop(resolved_oid, None)
+
+        if resolved_is_final:
+            self._working_orders.pop(resolved_oid, None)
+            if order_rec is not None:
+                order_rec["status"] = "FILLED"
+
+        self._cancel_active_disaster_stop(sym)
 
         if classify_venue(venue) != VenueClass.NATIONAL_EXCHANGE:
             return None
@@ -743,7 +933,6 @@ class SchwabLiveAdapter:
         stop_order_id = str(resp.get("order_id") or f"stop-{sym}-{order_id}")
         status = str(resp.get("status", "WORKING")).upper()
 
-        self._active_disaster_stops[sym] = stop_order_id
         record: dict[str, Any] = {
             "order_id": stop_order_id,
             "parent_order_id": order_id,
@@ -757,6 +946,10 @@ class SchwabLiveAdapter:
             "orderType": "STOP_LIMIT",
         }
         self.orders[stop_order_id] = record
+        if status == "REJECTED":
+            return None
+
+        self._active_disaster_stops[sym] = stop_order_id
         if status not in _TERMINAL_ORDER_STATUSES:
             self._working_orders[stop_order_id] = record
         return stop_order_id
@@ -776,15 +969,42 @@ class SchwabLiveAdapter:
             raise ValueError(f"max_retries must be at least 1 (got {max_retries})")
 
         sym = symbol.strip().upper()
-        prior_stop_id = self._active_disaster_stops.pop(sym, None)
-        if prior_stop_id is not None:
-            self.cancel_order(prior_stop_id)
+        self._cancel_active_disaster_stop(sym)
 
+        has_get_order = callable(getattr(self.client, "get_order", None))
         canceled_orders: list[str] = []
         placed_orders: list[str] = []
         last_limit_price = 0.0
         last_order_id: str | None = None
         last_status = "UNFILLED"
+        remaining_qty = int(qty)
+
+        def _finalize_filled_exit(
+            order_id: str,
+            sold_qty: int,
+            fill_px: float,
+            attempt_idx: int,
+            trade_dt: date,
+        ) -> dict[str, Any]:
+            self._apply_sell_fill_tracking(
+                order_id=order_id,
+                symbol=sym,
+                venue=venue,
+                sold_qty=sold_qty,
+                fill_price=fill_px,
+                trade_date=trade_dt,
+            )
+            return {
+                "order_id": order_id,
+                "symbol": sym,
+                "venue": venue,
+                "qty": int(qty),
+                "limit_price": fill_px,
+                "attempts": attempt_idx + 1,
+                "status": "FILLED",
+                "canceled_orders": canceled_orders,
+                "orders": placed_orders,
+            }
 
         for attempt in range(max_retries):
             quote = quote_fn()
@@ -794,17 +1014,28 @@ class SchwabLiveAdapter:
             slip_factor = max(1e-4, 1.0 - self.config.max_exit_slippage_pct * (attempt + 1))
             limit_price = _round_equity_price(max(1e-4, quote.bid * slip_factor))
             last_limit_price = limit_price
+            trade_dt = _ensure_utc(quote.ts_utc).astimezone(_ET_TZ).date()
 
             payload = _build_equity_order_payload(
                 symbol=sym,
                 instruction="SELL",
-                quantity=qty,
+                quantity=remaining_qty,
                 order_type="LIMIT",
                 limit_price=limit_price,
             )
             resp = self._call_client("place_order", payload)
             oid = str(resp.get("order_id") or f"exit-{sym}-{len(self.orders) + 1}")
             status = str(resp.get("status", "WORKING")).upper()
+            avg_fill_price = float(resp.get("avg_fill_price") or limit_price)
+            filled_so_far = 0
+
+            if status in _OPEN_ORDER_STATUSES and has_get_order:
+                order_info = self._call_client("get_order", oid)
+                status = str(order_info.get("status", status)).upper()
+                if order_info.get("avg_fill_price") is not None:
+                    avg_fill_price = float(order_info["avg_fill_price"])
+                filled_so_far = int(order_info.get("filled_qty") or 0)
+
             placed_orders.append(oid)
             last_order_id = oid
 
@@ -813,25 +1044,14 @@ class SchwabLiveAdapter:
                 "symbol": sym,
                 "venue": venue,
                 "side": "SELL",
-                "quantity": int(qty),
+                "quantity": remaining_qty,
                 "limit_price": limit_price,
                 "status": status,
                 "orderType": "LIMIT",
             }
 
             if status == "FILLED":
-                self._maybe_release_symbol_lock(sym, force=True)
-                return {
-                    "order_id": oid,
-                    "symbol": sym,
-                    "venue": venue,
-                    "qty": int(qty),
-                    "limit_price": limit_price,
-                    "attempts": attempt + 1,
-                    "status": "FILLED",
-                    "canceled_orders": canceled_orders,
-                    "orders": placed_orders,
-                }
+                return _finalize_filled_exit(oid, remaining_qty, avg_fill_price, attempt, trade_dt)
 
             if status == "REJECTED":
                 last_status = "REJECTED"
@@ -839,8 +1059,31 @@ class SchwabLiveAdapter:
 
             if status not in _TERMINAL_ORDER_STATUSES:
                 self._working_orders[oid] = self.orders[oid]
-                self.cancel_order(oid)
+                try:
+                    self.cancel_order(oid)
+                except Exception:
+                    if has_get_order:
+                        recheck = self._call_client("get_order", oid)
+                        if str(recheck.get("status", "")).upper() == "FILLED":
+                            self._working_orders.pop(oid, None)
+                            self.orders[oid]["status"] = "FILLED"
+                            recheck_px = float(recheck.get("avg_fill_price") or avg_fill_price)
+                            return _finalize_filled_exit(oid, remaining_qty, recheck_px, attempt, trade_dt)
+                    raise
                 canceled_orders.append(oid)
+                if filled_so_far > 0:
+                    partial_sold = min(remaining_qty, filled_so_far)
+                    if remaining_qty - partial_sold <= 0:
+                        return _finalize_filled_exit(oid, partial_sold, avg_fill_price, attempt, trade_dt)
+                    self._apply_sell_fill_tracking(
+                        order_id=oid,
+                        symbol=sym,
+                        venue=venue,
+                        sold_qty=partial_sold,
+                        fill_price=avg_fill_price,
+                        trade_date=trade_dt,
+                    )
+                    remaining_qty -= partial_sold
 
         return {
             "order_id": last_order_id,
@@ -871,11 +1114,20 @@ class SchwabLiveAdapter:
                 to_cancel.append(oid)
 
         canceled_orders: list[str] = []
+        cancel_errors: list[dict[str, str]] = []
         for oid in to_cancel:
-            self.cancel_order(oid)
-            canceled_orders.append(oid)
+            try:
+                self.cancel_order(oid)
+                canceled_orders.append(oid)
+            except Exception as exc:
+                cancel_errors.append({"order_id": oid, "error": str(exc)})
+                self._working_orders.pop(oid, None)
+                for stop_sym, stop_oid in list(self._active_disaster_stops.items()):
+                    if stop_oid == oid:
+                        del self._active_disaster_stops[stop_sym]
 
         positions = self._call_client("get_positions")
+        self._sync_positions_from_broker(positions)
         flattened_symbols: list[str] = []
         failed_symbols: list[str] = []
         exits: list[dict[str, Any]] = []
@@ -919,6 +1171,7 @@ class SchwabLiveAdapter:
 
         return {
             "canceled_orders": canceled_orders,
+            "cancel_errors": cancel_errors,
             "flattened_symbols": flattened_symbols,
             "failed_symbols": failed_symbols,
             "exits": exits,
@@ -960,14 +1213,15 @@ class SchwabLiveAdapter:
         strategy = self._symbol_strategies.get(symbol)
         if strategy is None:
             return
-        if not force and any(
-            o.get("symbol") == symbol and o.get("side") == "BUY"
-            for o in self._working_orders.values()
-        ):
-            return
+        if not force:
+            if self._positions.get(symbol, 0) > 0:
+                return
+            if symbol in self._active_disaster_stops:
+                return
+            if any(o.get("symbol") == symbol for o in self._working_orders.values()):
+                return
         self.risk_guard.release_symbol_lock(symbol, strategy)
-        if force:
-            self._symbol_strategies.pop(symbol, None)
+        self._symbol_strategies.pop(symbol, None)
 
     def _record_explanation(
         self,
