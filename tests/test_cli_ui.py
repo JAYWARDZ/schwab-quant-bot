@@ -738,3 +738,66 @@ def test_paper_kill_switch_flattens_persisted_state_and_writes_durable_flag(tmp_
     assert updated_state["halted"] is True
     assert updated_state["open_positions"] == {}
     assert updated_state["working_orders"] == {}
+
+
+def test_paper_kill_switch_succeeds_for_option_b_with_default_equity_or_sub_pdt_drawdown(
+    tmp_path: Path,
+):
+    now_utc = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    state_template = {
+        "strategy": "micro_momentum",
+        "symbol": "XYZ",
+        "mode": AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+        "halted": False,
+        "snapshot": {"equity": 24800.0},
+        "open_positions": {
+            "XYZ": {
+                "symbol": "XYZ",
+                "venue": "NASDAQ",
+                "strategy": "micro_momentum",
+                "shares": 100,
+                "avg_entry_price": 6.80,
+                "entry_commission": 0.0,
+                "entry_ts": now_utc.isoformat(),
+                "entry_bid": 6.79,
+                "entry_ask": 6.80,
+                "last_price": 6.75,
+            }
+        },
+        "working_orders": {},
+        "last_quotes": {
+            "XYZ": {
+                "symbol": "XYZ",
+                "venue": "NASDAQ",
+                "bid": 6.75,
+                "ask": 6.77,
+                "bid_size": 500,
+                "ask_size": 500,
+                "ts_utc": now_utc.isoformat(),
+            }
+        },
+    }
+
+    # Case 1: Persisted Option B state with equity < $25,000 (PDT floor) still flattens cleanly
+    dir_sub_pdt = tmp_path / "sub_pdt"
+    dir_sub_pdt.mkdir()
+    (dir_sub_pdt / "paper_state.json").write_text(
+        json.dumps(state_template), encoding="utf-8"
+    )
+    assert main(["kill", "--target", "paper", "--data-dir", str(dir_sub_pdt)]) == 0
+    kill_sub = json.loads((dir_sub_pdt / "kill_switch.json").read_text(encoding="utf-8"))
+    assert kill_sub["active"] is True
+    assert kill_sub["result"]["flattened_symbols"] == ["XYZ"]
+
+    # Case 2: Persisted Option B state without snapshot equity still flattens under default --equity 2000
+    dir_no_snap = tmp_path / "no_snap"
+    dir_no_snap.mkdir()
+    no_snap_state = dict(state_template)
+    no_snap_state.pop("snapshot")
+    (dir_no_snap / "paper_state.json").write_text(
+        json.dumps(no_snap_state), encoding="utf-8"
+    )
+    assert main(["kill", "--target", "paper", "--data-dir", str(dir_no_snap)]) == 0
+    kill_no_snap = json.loads((dir_no_snap / "kill_switch.json").read_text(encoding="utf-8"))
+    assert kill_no_snap["active"] is True
+    assert kill_no_snap["result"]["flattened_symbols"] == ["XYZ"]
