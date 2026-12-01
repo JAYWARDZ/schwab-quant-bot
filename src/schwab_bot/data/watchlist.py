@@ -255,13 +255,15 @@ def _fetch_polygon_snapshots() -> list[dict]:
         volume = int(getattr(day, "volume", None) or 0)
         prev_volume = float(getattr(prev_day, "volume", None) or 0.0)
         rvol = (volume / prev_volume) if prev_volume > 0.0 else 1.0
-        bid = getattr(last_quote, "bid_price", None) or price
-        ask = getattr(last_quote, "ask_price", None) or price
-        if getattr(day, "otc", False):
+        raw_bid = getattr(last_quote, "bid_price", None)
+        raw_ask = getattr(last_quote, "ask_price", None)
+        bid = float(raw_bid) if raw_bid is not None and float(raw_bid) > 0.0 else None
+        ask = float(raw_ask) if raw_ask is not None and float(raw_ask) > 0.0 else None
+        if getattr(snap, "otc", False) or getattr(day, "otc", False):
             venue = "OTC"
         else:
             tape = getattr(last_trade, "tape", None) or getattr(last_quote, "tape", None)
-            venue = _TAPE_TO_VENUE.get(tape, "NASDAQ")
+            venue = _TAPE_TO_VENUE.get(tape, "UNKNOWN")
 
         results.append(
             {
@@ -270,8 +272,8 @@ def _fetch_polygon_snapshots() -> list[dict]:
                 "price": float(price),
                 "volume": volume,
                 "rvol": float(rvol),
-                "bid": float(bid),
-                "ask": float(ask),
+                "bid": bid,
+                "ask": ask,
             }
         )
     return results

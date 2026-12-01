@@ -1,13 +1,15 @@
 from datetime import date, time
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
+from polygon.exceptions import AuthError, BadResponse
 
 from schwab_bot.config import BotConfig
-from schwab_bot.data.feeds import HistoricalDataLoader
+from schwab_bot.data.feeds import HistoricalDataLoader, _enrich_bars_with_quotes
 from schwab_bot.data.watchlist import DailyScanner, ScannerCandidate, WatchlistStore
 
 
@@ -255,3 +257,168 @@ def test_polygon_and_databento_adapters_normalize_and_cache(
     assert len(ticks_df) == 1
     assert ticks_df.iloc[0]["bid"] == pytest.approx(6.91)
     assert ticks_df.iloc[0]["ask"] == pytest.approx(6.93)
+
+
+def test_polygon_snapshots_do_not_default_unknown_venue_to_nasdaq_or_fabricate_quotes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    class FakeSnapClient:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        def get_snapshot_all(self, market_type: str, include_otc: bool = False):
+            return [
+                # Missing tape -> must become UNKNOWN ($6.95), never NASDAQ ($0.00)
+                SimpleNamespace(
+                    ticker="NOTAPE",
+                    otc=False,
+                    day=SimpleNamespace(close=7.10, volume=1_200_000, otc=False),
+                    prev_day=SimpleNamespace(volume=800_000),
+                    last_trade=SimpleNamespace(price=7.10, tape=None),
+                    last_quote=SimpleNamespace(bid_price=7.09, ask_price=7.11, tape=None),
+                    min=None,
+                ),
+                # Top-level snap.otc=True even if day.otc is False
+                SimpleNamespace(
+                    ticker="TOPOTC",
+                    otc=True,
+                    day=SimpleNamespace(close=6.50, volume=1_000_000, otc=False),
+                    prev_day=SimpleNamespace(volume=500_000),
+                    last_trade=SimpleNamespace(price=6.50, tape=None),
+                    last_quote=SimpleNamespace(bid_price=6.49, ask_price=6.51, tape=None),
+                    min=None,
+                ),
+                # Missing/zero last_quote -> must NOT fabricate 0.0 spread; must be skipped
+                SimpleNamespace(
+                    ticker="UNQUOTED",
+                    otc=False,
+                    day=SimpleNamespace(close=6.80, volume=1_500_000, otc=False),
+                    prev_day=SimpleNamespace(volume=600_000),
+                    last_trade=SimpleNamespace(price=6.80, tape=3),
+                    last_quote=SimpleNamespace(bid_price=0.0, ask_price=None, tape=3),
+                    min=None,
+                ),
+            ]
+
+    monkeypatch.setenv("POLYGON_API_KEY", "test-poly-key")
+    monkeypatch.setattr("schwab_bot.data.watchlist.RESTClient", FakeSnapClient)
+    by_sym = {c.symbol: c for c in DailyScanner(BotConfig()).scan()}
+    assert set(by_sym) == {"NOTAPE", "TOPOTC"}
+    assert by_sym["NOTAPE"].venue == "UNKNOWN" and by_sym["NOTAPE"].commission == 6.95
+    assert by_sym["TOPOTC"].venue == "OTC" and by_sym["TOPOTC"].commission == 6.95
+
+
+def test_polygon_quote_enrichment_is_bounded_sanitized_and_narrow_on_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    loader = HistoricalDataLoader(tmp_path / "cache")
+    monkeypatch.setenv("POLYGON_API_KEY", "test-poly-key")
+    monkeypatch.setattr("schwab_bot.data.feeds._MAX_POLYGON_QUOTES", 2)
+
+    consumed = 0
+
+    class BoundedQuoteClient:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def list_aggs(self, ticker, multiplier, timespan, from_, to, **kwargs):
+            return [
+                SimpleNamespace(
+                    timestamp=1788269400000,
+                    open=0.005,
+                    high=0.006,
+                    low=0.004,
+                    close=0.005,
+                    volume=5000,
+                    otc=True,
+                ),
+                SimpleNamespace(
+                    timestamp=1788269460000,
+                    open=6.80,
+                    high=6.85,
+                    low=6.78,
+                    close=6.82,
+                    volume=9000,
+                    otc=False,
+                ),
+            ]
+
+        def list_quotes(self, ticker, **kwargs):
+            nonlocal consumed
+            # 1st quote is crossed (ask < bid); 2nd is valid; 3rd+ must never be consumed
+            items = [
+                SimpleNamespace(
+                    sip_timestamp=1788269460000000000,
+                    bid_price=6.85,
+                    ask_price=6.80,
+                    bid_size=100,
+                    ask_size=100,
+                ),
+                SimpleNamespace(
+                    sip_timestamp=1788269465000000000,
+                    bid_price=6.81,
+                    ask_price=6.83,
+                    bid_size=200,
+                    ask_size=200,
+                ),
+                SimpleNamespace(
+                    sip_timestamp=1788269470000000000,
+                    bid_price=6.82,
+                    ask_price=6.84,
+                    bid_size=200,
+                    ask_size=200,
+                ),
+            ]
+            for item in items:
+                consumed += 1
+                yield item
+
+    monkeypatch.setattr("schwab_bot.data.feeds.RESTClient", BoundedQuoteClient)
+    df = loader.load_bars("SUBP", date(2026, 9, 1), date(2026, 9, 1), source="polygon")
+    assert consumed == 2
+    assert (df["bid"] > 0.0).all()
+    assert (df["ask"] >= df["bid"]).all()
+
+    # Crossed/sub-zero quote enrichment direct sanitization check
+    quotes_bad = pd.DataFrame(
+        {
+            "ts_utc": pd.to_datetime(["2026-09-01T13:30:00Z", "2026-09-01T13:31:00Z"], utc=True),
+            "bid": [0.0, 6.85],
+            "ask": [6.80, 6.80],
+            "bid_size": [100, 100],
+            "ask_size": [100, 100],
+        }
+    )
+    sanitized = _enrich_bars_with_quotes(df, quotes_bad)
+    assert (sanitized["bid"] > 0.0).all()
+    assert (sanitized["ask"] >= sanitized["bid"]).all()
+
+    # Expected BadResponse logs a warning and falls back cleanly
+    class BadRespQuoteClient(BoundedQuoteClient):
+        def list_quotes(self, ticker, **kwargs):
+            raise BadResponse("not entitled to quotes")
+
+    monkeypatch.setattr("schwab_bot.data.feeds.RESTClient", BadRespQuoteClient)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="schwab_bot.data.feeds"):
+        fallback_df = loader.load_bars("FALLB", date(2026, 9, 1), date(2026, 9, 1), source="polygon")
+    assert len(fallback_df) == 2
+    assert (fallback_df["bid"] > 0.0).all()
+    assert "Polygon quote enrichment unavailable" in caplog.text
+
+    # AuthError and programming errors (TypeError) must propagate instead of being swallowed
+    class AuthFailQuoteClient(BoundedQuoteClient):
+        def list_quotes(self, ticker, **kwargs):
+            raise AuthError("invalid API key")
+
+    monkeypatch.setattr("schwab_bot.data.feeds.RESTClient", AuthFailQuoteClient)
+    with pytest.raises(AuthError):
+        loader.load_bars("AUTHFAIL", date(2026, 9, 1), date(2026, 9, 1), source="polygon")
+
+    class BuggyQuoteClient(BoundedQuoteClient):
+        def list_quotes(self, ticker, **kwargs):
+            raise TypeError("bug in client call")
+
+    monkeypatch.setattr("schwab_bot.data.feeds.RESTClient", BuggyQuoteClient)
+    with pytest.raises(TypeError):
+        loader.load_bars("BUGFAIL", date(2026, 9, 1), date(2026, 9, 1), source="polygon")

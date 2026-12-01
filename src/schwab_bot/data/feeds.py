@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+import logging
 import os
 import re
 import zlib
@@ -12,10 +14,14 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-from databento import Historical as DatabentoHistorical
+from databento import BentoError, Historical as DatabentoHistorical
 from polygon import RESTClient
+from polygon.exceptions import BadResponse
 
 from schwab_bot.engine.ledger import UsMarketCalendar
+
+logger = logging.getLogger(__name__)
+_MAX_POLYGON_QUOTES = 50_000
 
 ET_TZ = ZoneInfo("America/New_York")
 
@@ -138,15 +144,21 @@ def _enrich_bars_with_quotes(bars_df: pd.DataFrame, quotes_df: pd.DataFrame) -> 
         return bars_df
     q_df = quotes_df[["ts_utc", "bid", "ask", "bid_size", "ask_size"]].copy()
     q_df["ts_utc"] = _to_utc_ns(q_df["ts_utc"])
-    q_df = q_df.sort_values("ts_utc")
+    q_df["bid"] = q_df["bid"].astype("float64")
+    q_df["ask"] = q_df["ask"].astype("float64")
+    q_df = q_df[(q_df["bid"] > 0.0) & (q_df["ask"] > 0.0)].sort_values("ts_utc")
+    if q_df.empty:
+        return bars_df
     merged = pd.merge_asof(
         bars_df.drop(columns=["bid", "ask", "bid_size", "ask_size"]).sort_values("ts_utc"),
         q_df,
         on="ts_utc",
         direction="backward",
     )
-    merged["bid"] = merged["bid"].fillna(merged["close"] - 0.01)
-    merged["ask"] = merged["ask"].fillna(merged["close"] + 0.01)
+    fallback_bid = np.maximum(1e-4, np.maximum(merged["close"] - 0.01, merged["close"] * 0.99))
+    merged["bid"] = np.maximum(1e-4, merged["bid"].fillna(fallback_bid).astype("float64"))
+    fallback_ask = np.maximum(merged["bid"], merged["close"] + 0.01)
+    merged["ask"] = np.maximum(merged["bid"], merged["ask"].fillna(fallback_ask).astype("float64"))
     merged["bid_size"] = merged["bid_size"].fillna(100).astype("int64")
     merged["ask_size"] = merged["ask_size"].fillna(100).astype("int64")
     return _normalize_bars_df(merged)
@@ -487,6 +499,7 @@ class HistoricalDataLoader:
         for agg in aggs:
             ts = pd.to_datetime(int(agg.timestamp), unit="ms", utc=True)
             close_px = float(agg.close)
+            fallback_bid = round(max(1e-4, max(close_px - 0.01, close_px * 0.99)), 4)
             bar_rows.append(
                 {
                     "ts_utc": ts,
@@ -495,8 +508,8 @@ class HistoricalDataLoader:
                     "low": float(agg.low),
                     "close": close_px,
                     "volume": int(agg.volume or 0),
-                    "bid": round(max(0.01, close_px - 0.01), 4),
-                    "ask": round(close_px + 0.01, 4),
+                    "bid": fallback_bid,
+                    "ask": max(fallback_bid, round(close_px + 0.01, 4)),
                     "bid_size": 100,
                     "ask_size": 100,
                     "venue": "OTC" if getattr(agg, "otc", False) else "NASDAQ",
@@ -504,19 +517,25 @@ class HistoricalDataLoader:
             )
         bars_df = _normalize_bars_df(pd.DataFrame(bar_rows))
 
-        # Enrich bars with NBBO quotes via merge_asof when available.
+        # Enrich bars with bounded NBBO quotes via merge_asof when available.
         try:
-            quotes = list(
-                client.list_quotes(
-                    ticker=symbol,
-                    timestamp_gte=start.isoformat(),
-                    timestamp_lte=end.isoformat(),
-                    sort="timestamp",
-                    order="asc",
-                    limit=50000,
-                )
+            quotes_iter = client.list_quotes(
+                ticker=symbol,
+                timestamp_gte=start.isoformat(),
+                timestamp_lte=end.isoformat(),
+                sort="timestamp",
+                order="asc",
+                limit=_MAX_POLYGON_QUOTES,
             )
-        except Exception:
+            quotes = list(itertools.islice(quotes_iter, _MAX_POLYGON_QUOTES))
+        except (BadResponse, OSError, TimeoutError) as exc:
+            logger.warning(
+                "Polygon quote enrichment unavailable for %s (%s..%s): %s",
+                symbol,
+                start.isoformat(),
+                end.isoformat(),
+                exc,
+            )
             quotes = []
 
         if quotes:
@@ -608,16 +627,18 @@ class HistoricalDataLoader:
 
         raw = raw.reset_index()
         ts_col = "ts_event" if "ts_event" in raw.columns else raw.columns[0]
+        close_series = raw["close"].astype("float64")
+        fallback_bid = np.maximum(1e-4, np.maximum(close_series - 0.01, close_series * 0.99))
         bars_df = pd.DataFrame(
             {
                 "ts_utc": pd.to_datetime(raw[ts_col], utc=True),
                 "open": raw["open"].astype("float64"),
                 "high": raw["high"].astype("float64"),
                 "low": raw["low"].astype("float64"),
-                "close": raw["close"].astype("float64"),
+                "close": close_series,
                 "volume": raw["volume"].astype("int64"),
-                "bid": raw["close"].astype("float64") - 0.01,
-                "ask": raw["close"].astype("float64") + 0.01,
+                "bid": fallback_bid,
+                "ask": np.maximum(fallback_bid, close_series + 0.01),
                 "bid_size": 100,
                 "ask_size": 100,
                 "venue": "NASDAQ",
@@ -625,7 +646,14 @@ class HistoricalDataLoader:
         )
         try:
             l1 = self.load_l1_ticks(symbol, start, end, source="databento")
-        except Exception:
+        except (BentoError, OSError, TimeoutError) as exc:
+            logger.warning(
+                "Databento L1 enrichment unavailable for %s (%s..%s): %s",
+                symbol,
+                start.isoformat(),
+                end.isoformat(),
+                exc,
+            )
             l1 = pd.DataFrame()
         if not l1.empty:
             bars_df = _enrich_bars_with_quotes(bars_df, l1)
