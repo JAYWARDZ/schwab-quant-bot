@@ -353,3 +353,136 @@ def test_paper_adapter_price_improvement_rejections_and_option_b_recycling(tmp_p
     with pytest.raises(ValueError):
         evaluate_paper_graduation(adapter.compute_scorecard(), trading_days_completed=5, violation_count=-1)
 
+
+def test_paper_adapter_prevents_overselling_across_working_sells_and_preserves_order_on_fill_error(
+    tmp_path: Path,
+):
+    cfg = BotConfig()
+    ledger = SettledCashLedger(tmp_path / "oversell.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=2000.0)
+    adapter = SimulatedPaperAdapter(cfg, ledger, guard)
+
+    t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+    q_entry = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=300, ask_size=300, ts_utc=t0
+    )
+    buy_order = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="b1",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=30,
+            limit_price=6.80,
+            target_move_per_share=0.20,
+            quote=q_entry,
+            now_utc=t0,
+        )
+    )
+    assert buy_order.status == "FILLED"
+
+    t1 = t0 + timedelta(minutes=5)
+    q_rest = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=6.85, ask=6.87, bid_size=300, ask_size=300, ts_utc=t1
+    )
+    # First resting SELL commits 20 of 30 shares
+    s1 = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="s1",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="SELL",
+            shares=20,
+            limit_price=7.00,
+            target_move_per_share=0.0,
+            quote=q_rest,
+            now_utc=t1,
+        )
+    )
+    assert s1.status == "WORKING"
+
+    # Second resting SELL asking for 15 shares (> 10 remaining) must be rejected cleanly
+    s_over = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="s_over",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="SELL",
+            shares=15,
+            limit_price=6.95,
+            target_move_per_share=0.0,
+            quote=q_rest,
+            now_utc=t1,
+        )
+    )
+    assert s_over.status == "REJECTED"
+    assert "s_over" not in adapter.working_orders
+
+    # A second resting SELL for the remaining 10 shares is allowed; both fill when bid >= 7.00
+    s2 = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="s2",
+            symbol="XYZ",
+            strategy="vwap_pullback",
+            side="SELL",
+            shares=10,
+            limit_price=6.95,
+            target_move_per_share=0.0,
+            quote=q_rest,
+            now_utc=t1,
+        )
+    )
+    assert s2.status == "WORKING"
+
+    t2 = t1 + timedelta(minutes=5)
+    q_fill = QuoteSnapshot(
+        symbol="XYZ", venue="NASDAQ", bid=7.02, ask=7.04, bid_size=300, ask_size=300, ts_utc=t2
+    )
+    fills = adapter.on_quote(q_fill)
+    assert len(fills) == 2
+    assert adapter.positions == {}
+    assert adapter.working_orders == {}
+
+    # Defensive check: if _try_fill_order encounters an unbacked SELL, raise without corrupting order state
+    q_buy2 = QuoteSnapshot(
+        symbol="ABC", venue="NASDAQ", bid=6.49, ask=6.50, bid_size=200, ask_size=200, ts_utc=t2
+    )
+    adapter.submit_limit_order(
+        OrderIntent(
+            order_id="b2",
+            symbol="ABC",
+            strategy="vwap_pullback",
+            side="BUY",
+            shares=20,
+            limit_price=6.50,
+            target_move_per_share=0.20,
+            quote=q_buy2,
+            now_utc=t2,
+        )
+    )
+    s_guard = adapter.submit_limit_order(
+        OrderIntent(
+            order_id="s_guard",
+            symbol="ABC",
+            strategy="vwap_pullback",
+            side="SELL",
+            shares=20,
+            limit_price=6.80,
+            target_move_per_share=0.0,
+            quote=q_buy2,
+            now_utc=t2,
+        )
+    )
+    assert s_guard.status == "WORKING"
+    adapter.positions.pop("ABC")
+    q_trigger = QuoteSnapshot(
+        symbol="ABC", venue="NASDAQ", bid=6.82, ask=6.84, bid_size=200, ask_size=200, ts_utc=t2
+    )
+    with pytest.raises(ValueError):
+        adapter.on_quote(q_trigger)
+    assert s_guard.status == "WORKING"
+    assert s_guard.filled_shares == 0
+    assert s_guard.fill_price is None
+    assert "s_guard" in adapter.working_orders
+
+

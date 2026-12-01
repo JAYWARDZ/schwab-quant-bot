@@ -217,11 +217,16 @@ class SimulatedPaperAdapter:
         else:
             ts_signal_ns = py_time.monotonic_ns()
             pos = self.positions.get(symbol)
+            committed_sell_shares = sum(
+                o.shares
+                for o in self.working_orders.values()
+                if o.symbol == symbol and o.side == "SELL"
+            )
+            available_to_sell = (pos.shares - committed_sell_shares) if pos is not None else 0
             if (
                 intent.shares <= 0
                 or intent.limit_price <= 0.0
-                or pos is None
-                or pos.shares < intent.shares
+                or available_to_sell < intent.shares
             ):
                 rejected = PaperOrder(
                     order_id=intent.order_id,
@@ -518,9 +523,14 @@ class SimulatedPaperAdapter:
             if quote.ask > order.limit_price:
                 return None
             fill_price = float(quote.ask)
+            pos = None
         else:
             if quote.bid < order.limit_price:
                 return None
+            pos = self.positions.get(order.symbol)
+            if pos is None or pos.shares < order.shares:
+                self.violation_count += 1
+                raise ValueError(f"Cannot settle sell fill for {order.symbol}: missing open position")
             fill_price = float(quote.bid)
 
         self.working_orders.pop(order.order_id, None)
@@ -536,7 +546,8 @@ class SimulatedPaperAdapter:
 
         if order.side == "BUY":
             return self._apply_buy_fill(order, quote, venue, fill_price, commission, fill_utc, et_date)
-        return self._apply_sell_fill(order, quote, venue, fill_price, commission, fill_utc, et_date)
+        assert pos is not None
+        return self._apply_sell_fill(order, pos, quote, venue, fill_price, commission, fill_utc, et_date)
 
     def _apply_buy_fill(
         self,
@@ -614,6 +625,7 @@ class SimulatedPaperAdapter:
     def _apply_sell_fill(
         self,
         order: PaperOrder,
+        pos: PaperPosition,
         quote: QuoteSnapshot,
         venue: str | None,
         fill_price: float,
@@ -621,11 +633,6 @@ class SimulatedPaperAdapter:
         fill_utc: datetime,
         et_date: date,
     ) -> PaperFill:
-        pos = self.positions.get(order.symbol)
-        if pos is None or pos.shares < order.shares:
-            self.violation_count += 1
-            raise ValueError(f"Cannot settle sell fill for {order.symbol}: missing open position")
-
         gross_proceeds = fill_price * order.shares
         if self.risk_guard.mode == AccountMode.OPTION_A_CASH_T1:
             settle_date = self.ledger.on_sell_fill(
