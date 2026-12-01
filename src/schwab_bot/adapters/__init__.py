@@ -10,6 +10,16 @@ from schwab_bot.adapters.paper_adapter import (
     SimulatedPaperAdapter,
     evaluate_paper_graduation,
 )
+from schwab_bot.adapters.schwab_adapter import (
+    SchwabClientProtocol,
+    SchwabLiveAdapter,
+    SchwabPyClientBridge,
+    SchwabRateLimitError,
+    SchwabTokenStatus,
+    TokenBucketLimiter,
+    create_schwab_client_from_env,
+    inspect_schwab_token,
+)
 
 __all__ = [
     "CompletedPaperTrade",
@@ -19,6 +29,14 @@ __all__ = [
     "PaperFill",
     "PaperOrder",
     "PaperPosition",
+    "SchwabClientProtocol",
+    "SchwabLiveAdapter",
+    "SchwabPyClientBridge",
+    "SchwabRateLimitError",
+    "SchwabTokenStatus",
     "SimulatedPaperAdapter",
+    "TokenBucketLimiter",
+    "create_schwab_client_from_env",
     "evaluate_paper_graduation",
+    "inspect_schwab_token",
 ]
