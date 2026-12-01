@@ -7,6 +7,7 @@ import json
 import math
 import time as py_time
 from collections import deque
+from collections.abc import Iterable
 from datetime import date, datetime, time, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -20,6 +21,7 @@ from nautilus_trader.model.enums import OrderSide, TimeInForce
 from nautilus_trader.model.events import (
     OrderAccepted,
     OrderCanceled,
+    OrderDenied,
     OrderExpired,
     OrderFilled,
     OrderRejected,
@@ -59,6 +61,22 @@ def parse_et_time(hh_mm: str) -> time:
     """Parse an HH:MM Eastern Time string into a datetime.time object."""
     hour_str, minute_str = hh_mm.strip().split(":", maxsplit=1)
     return time(int(hour_str), int(minute_str))
+
+
+def compute_open_buy_reserves(
+    orders_open: Iterable[Any],
+    orders_inflight: Iterable[Any],
+) -> float:
+    """Sum remaining BUY notional across open and inflight orders, deduplicated by order ID."""
+    pending_orders = {
+        order.client_order_id: order
+        for order in (*orders_open, *orders_inflight)
+    }
+    return sum(
+        float(order.leaves_qty) * float(order.price)
+        for order in pending_orders.values()
+        if order.is_buy
+    )
 
 
 def prepare_bar_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -258,6 +276,7 @@ class BaseExplainableStrategy(Strategy):
         self._pending_exit_indicators: dict[str, float] = {}
         self._pending_exit_quote: QuoteSnapshot | None = None
         self._exit_commission_charged: bool = False
+        self._eod_reprice_context: tuple[QuoteSnapshot, datetime, dict[str, float], int] | None = None
 
         self._active_entry_price: float | None = None
         self._active_entry_qty: int = 0
@@ -288,6 +307,7 @@ class BaseExplainableStrategy(Strategy):
 
     def on_stop(self) -> None:
         """Release any dangling symbol lock held by this strategy on stop."""
+        self._eod_reprice_context = None
         if self.risk_guard is not None and self._open_position_qty() == 0:
             self.risk_guard.release_symbol_lock(self.symbol, self.meta().name)
 
@@ -557,7 +577,7 @@ class BaseExplainableStrategy(Strategy):
             self._pending_exit_quote = None
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
-        """Release buy cash reservation and symbol lock when an entry order cancels."""
+        """Release buy cash reservation and symbol lock, and submit pending EOD reprice if queued."""
         self._handle_entry_terminal(str(event.client_order_id), rejected_reason=None)
 
     def on_order_expired(self, event: OrderExpired) -> None:
@@ -566,6 +586,10 @@ class BaseExplainableStrategy(Strategy):
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         """Release reservation/lock and record SKIPPED_RISK_LIMIT on order rejection."""
+        self._handle_entry_terminal(str(event.client_order_id), rejected_reason=str(event.reason))
+
+    def on_order_denied(self, event: OrderDenied) -> None:
+        """Release reservation/lock and record SKIPPED_RISK_LIMIT on Nautilus RiskEngine denial."""
         self._handle_entry_terminal(str(event.client_order_id), rejected_reason=str(event.reason))
 
     def _evaluate_quote_entry(self, quote: QuoteSnapshot) -> SignalDecision | None:
@@ -677,15 +701,54 @@ class BaseExplainableStrategy(Strategy):
     ) -> None:
         if self._pending_entry_order_id is not None:
             pending = self._find_open_order(self._pending_entry_order_id)
-            if pending is not None and pending.is_open:
+            if pending is not None and pending.is_open and not pending.is_pending_cancel:
                 self.cancel_order(pending)
 
         open_qty = self._open_position_qty()
         if open_qty <= 0:
             return
-        if self._pending_exit_order_id is not None or self._has_open_orders():
+
+        eod_limit_px = self._marketable_exit_price(quote.bid)
+        target_limit_val = float(self._make_price(eod_limit_px))
+        open_sells = [
+            order
+            for order in self.cache.orders_open(instrument_id=self.instrument_id)
+            if order.is_sell
+        ]
+        inflight_sells = [
+            order
+            for order in self.cache.orders_inflight(instrument_id=self.instrument_id)
+            if order.is_sell
+        ]
+        if open_sells:
+            stale_orders = [
+                order
+                for order in open_sells
+                if not order.is_pending_cancel
+                and (
+                    self._pending_exit_event_type != DecisionEventType.EXIT_EOD
+                    or float(order.price) > target_limit_val + 1e-9
+                )
+            ]
+            if stale_orders:
+                self._eod_reprice_context = (quote, et_dt, dict(indicators), recv_ns)
+                for order in stale_orders:
+                    self.cancel_order(order)
             return
 
+        if inflight_sells:
+            return
+
+        self._submit_eod_exit(open_qty, quote, et_dt, indicators, recv_ns)
+
+    def _submit_eod_exit(
+        self,
+        open_qty: int,
+        quote: QuoteSnapshot,
+        et_dt: datetime,
+        indicators: dict[str, float],
+        recv_ns: int,
+    ) -> None:
         decision = SignalDecision(
             action="EXIT_EOD",
             limit_price=self._marketable_exit_price(quote.bid),
@@ -956,23 +1019,50 @@ class BaseExplainableStrategy(Strategy):
 
     def _current_equity_and_exposure(self, quote: QuoteSnapshot) -> tuple[float, float, float]:
         open_val = 0.0
-        mark_px = (quote.bid + quote.ask) * 0.5 if quote.bid > 0 and quote.ask > 0 else quote.ask
+        unrealized_pnl = 0.0
+        local_mid = (quote.bid + quote.ask) * 0.5 if quote.bid > 0 and quote.ask > 0 else quote.ask
         for pos in self.cache.positions_open():
             qty = float(pos.quantity)
-            px = mark_px if pos.instrument_id == self.instrument_id else float(pos.avg_px_open)
-            open_val += qty * px
+            if pos.instrument_id == self.instrument_id:
+                px_val = local_mid
+            else:
+                cached_tick = self.cache.quote_tick(pos.instrument_id)
+                if (
+                    cached_tick is not None
+                    and float(cached_tick.bid_price) > 0.0
+                    and float(cached_tick.ask_price) > 0.0
+                ):
+                    px_val = (float(cached_tick.bid_price) + float(cached_tick.ask_price)) * 0.5
+                else:
+                    px_val = float(pos.avg_px_open)
+            inst = self.cache.instrument(pos.instrument_id)
+            mark_price_obj = (
+                inst.make_price(max(0.01, px_val))
+                if inst is not None
+                else Price.from_str(f"{max(0.0001, px_val):.4f}")
+            )
+            open_val += qty * px_val
+            unrealized_pnl += float(pos.unrealized_pnl(mark_price_obj))
 
-        open_reserves = sum(
-            float(order.leaves_qty) * float(order.price)
-            for order in self.cache.orders_open()
-            if order.is_buy
+        open_reserves = compute_open_buy_reserves(
+            self.cache.orders_open(),
+            self.cache.orders_inflight(),
         )
 
         acct = self.portfolio.account(self.instrument_id.venue)
         if acct is not None:
-            currency = self._instrument.quote_currency if self._instrument is not None else acct.base_currency
+            currency = (
+                self._instrument.quote_currency
+                if self._instrument is not None
+                else acct.base_currency
+            )
             cash_total = float(acct.balance_total(currency)) if currency is not None else 0.0
-            return cash_total + open_val, open_val, open_reserves
+            equity = (
+                cash_total + unrealized_pnl
+                if acct.is_margin_account
+                else cash_total + open_val
+            )
+            return equity, open_val, open_reserves
 
         fallback_equity = (
             self.risk_guard.start_of_day_equity + self._realized_weekly_pnl
@@ -1011,9 +1101,31 @@ class BaseExplainableStrategy(Strategy):
             self._pending_entry_decision = None
             self._pending_entry_quote = None
             self._pending_entry_cost_check = None
-        elif order_id == self._pending_exit_order_id:
-            self._pending_exit_order_id = None
-            self._pending_exit_event_type = None
+            return
+
+        if order_id == self._pending_exit_order_id or self._eod_reprice_context is not None:
+            if order_id == self._pending_exit_order_id:
+                self._pending_exit_order_id = None
+                self._pending_exit_event_type = None
+                self._pending_exit_reason = ""
+                self._pending_exit_indicators = {}
+                self._pending_exit_quote = None
+            if rejected_reason is not None:
+                self._eod_reprice_context = None
+                return
+            if self._eod_reprice_context is not None:
+                has_active_sell = any(
+                    o.is_sell
+                    for o in (
+                        *self.cache.orders_open(instrument_id=self.instrument_id),
+                        *self.cache.orders_inflight(instrument_id=self.instrument_id),
+                    )
+                )
+                open_qty = self._open_position_qty()
+                if not has_active_sell and open_qty > 0:
+                    quote, et_dt, indicators, recv_ns = self._eod_reprice_context
+                    self._eod_reprice_context = None
+                    self._submit_eod_exit(open_qty, quote, et_dt, indicators, recv_ns)
 
     def _record_explanation(
         self,
@@ -1180,6 +1292,7 @@ class BaseExplainableStrategy(Strategy):
         self._active_stop_pct = 0.0
         self._active_highest_price = None
         self._active_bars_held = 0
+        self._eod_reprice_context = None
 
     @staticmethod
     def _ns_to_utc(ts_ns: int) -> datetime:

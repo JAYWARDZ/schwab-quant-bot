@@ -76,10 +76,8 @@ class OrbBreakoutStrategy(BaseExplainableStrategy):
         session_date = frame["session_date"]
 
         in_orb = (mins >= 0) & (mins < orb_minutes)
-        orb_candidates = high.where(in_orb)
-        orb_high = orb_candidates.groupby(session_date, sort=False).ffill()
-        orb_high = orb_high.where(~in_orb, high.groupby(session_date, sort=False).cummax())
-        orb_high = orb_high.bfill()
+        orb_cummax = high.where(in_orb).groupby(session_date, sort=False).cummax()
+        orb_high = orb_cummax.groupby(session_date, sort=False).ffill()
 
         rvol = compute_rvol(frame["volume"], window=20, min_periods=5)
         et_time = frame["et_time"]
@@ -87,10 +85,12 @@ class OrbBreakoutStrategy(BaseExplainableStrategy):
         is_eod = et_time >= _EOD_FLAT_ET
 
         prev_close = close.groupby(session_date, sort=False).shift(1)
-        fresh_break = (close > orb_high) & (prev_close <= orb_high)
+        fresh_break = orb_high.notna() & (close > orb_high) & (prev_close <= orb_high)
         enter_long = after_orb & fresh_break & (rvol >= min_rvol)
 
-        failed_retest = after_orb & (close < orb_high * (1.0 - trailing_stop_pct))
+        failed_retest = (
+            after_orb & orb_high.notna() & (close < orb_high * (1.0 - trailing_stop_pct))
+        )
         exit_long = is_eod | failed_retest
 
         target_move = np.maximum(0.06, close * target_pct)
