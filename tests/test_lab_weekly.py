@@ -1,5 +1,6 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -226,3 +227,252 @@ def test_vectorbt_sweeper_supports_all_four_strategies_and_edge_cases(tmp_path: 
 
     with pytest.raises(ValueError, match="starting_equity"):
         sweeper.sweep("vwap_pullback", df, starting_equity=0.0)
+
+
+def test_vectorbt_sweeper_does_not_fallback_to_in_sample_when_oos_has_zero_trades():
+    # Direct _rank_key verification: 0 OOS trades must NOT fall back to in-sample scorecard.
+    empty_oos = WeeklyScorecard(
+        weeks=[],
+        total_net_pnl=0.0,
+        weekly_win_rate=0.0,
+        worst_week_return_pct=0.0,
+        gross_pnl=0.0,
+        total_spread_cost=0.0,
+        total_commission_cost=0.0,
+    )
+    overfit_zero_oos = SweepCandidate(
+        strategy="vwap_pullback",
+        params={"min_rvol": 1.8},
+        spread_multiplier=1.0,
+        scorecard=WeeklyScorecard(
+            weeks=[
+                WeeklyWindowResult(
+                    week_start=date(2026, 10, 5),
+                    week_end=date(2026, 10, 9),
+                    trades=3,
+                    gross_pnl=100.0,
+                    spread_cost=1.0,
+                    commission_cost=0.0,
+                    net_pnl=99.0,
+                    net_return_pct=4.95,
+                    max_intraday_drawdown_pct=0.0,
+                    net_positive=True,
+                )
+            ],
+            total_net_pnl=99.0,
+            weekly_win_rate=1.0,
+            worst_week_return_pct=4.95,
+            gross_pnl=100.0,
+            total_spread_cost=1.0,
+            total_commission_cost=0.0,
+        ),
+        out_of_sample_scorecard=empty_oos,
+    )
+    oos_profitable = SweepCandidate(
+        strategy="vwap_pullback",
+        params={"min_rvol": 1.1},
+        spread_multiplier=1.0,
+        scorecard=WeeklyScorecard(
+            weeks=[
+                WeeklyWindowResult(
+                    week_start=date(2026, 10, 5),
+                    week_end=date(2026, 10, 9),
+                    trades=2,
+                    gross_pnl=6.0,
+                    spread_cost=1.0,
+                    commission_cost=0.0,
+                    net_pnl=5.0,
+                    net_return_pct=0.25,
+                    max_intraday_drawdown_pct=0.0,
+                    net_positive=True,
+                )
+            ],
+            total_net_pnl=5.0,
+            weekly_win_rate=1.0,
+            worst_week_return_pct=0.25,
+            gross_pnl=6.0,
+            total_spread_cost=1.0,
+            total_commission_cost=0.0,
+        ),
+        out_of_sample_scorecard=WeeklyScorecard(
+            weeks=[
+                WeeklyWindowResult(
+                    week_start=date(2026, 10, 26),
+                    week_end=date(2026, 10, 30),
+                    trades=1,
+                    gross_pnl=12.5,
+                    spread_cost=0.5,
+                    commission_cost=0.0,
+                    net_pnl=12.0,
+                    net_return_pct=0.60,
+                    max_intraday_drawdown_pct=0.0,
+                    net_positive=True,
+                )
+            ],
+            total_net_pnl=12.0,
+            weekly_win_rate=1.0,
+            worst_week_return_pct=0.60,
+            gross_pnl=12.5,
+            total_spread_cost=0.5,
+            total_commission_cost=0.0,
+        ),
+    )
+    ranked = sorted([overfit_zero_oos, oos_profitable], key=VectorBTSweeper._rank_key)
+    assert ranked[0].params["min_rvol"] == pytest.approx(1.1)
+
+    # When out_of_sample_scorecard is None (insufficient weeks for splits), ranking falls back to scorecard.
+    no_oos_high = overfit_zero_oos.model_copy(update={"out_of_sample_scorecard": None})
+    no_oos_low = oos_profitable.model_copy(update={"out_of_sample_scorecard": None})
+    assert sorted([no_oos_low, no_oos_high], key=VectorBTSweeper._rank_key)[0].params[
+        "min_rvol"
+    ] == pytest.approx(1.8)
+
+    # End-to-end sweep verification across 4 weeks:
+    # Weeks 1-3 reward min_rvol=1.8 (high-RVOL gain + low-RVOL loss);
+    # Week 4 (OOS) only triggers moderate-RVOL (~1.45x) gain, giving min_rvol=1.8 zero OOS trades.
+    et_tz = ZoneInfo("America/New_York")
+    mondays = [date(2026, 10, 5) + timedelta(days=7 * w) for w in range(4)]
+    bar_rows: list[dict] = []
+    for w_idx, day in enumerate(mondays):
+        open_et = datetime(day.year, day.month, day.day, 9, 30, tzinfo=et_tz)
+        # 25 bars establishing an uptrend (ema_fast > ema_slow) with baseline volume=1000
+        for m in range(25):
+            px = round(6.50 + 0.02 * m, 2)
+            bar_rows.append(
+                {
+                    "ts_utc": (open_et + timedelta(minutes=m)).astimezone(timezone.utc),
+                    "open": px - 0.01,
+                    "high": px + 0.01,
+                    "low": px - 0.01,
+                    "close": px,
+                    "volume": 1000,
+                    "bid": px - 0.01,
+                    "ask": px + 0.01,
+                    "bid_size": 500,
+                    "ask_size": 500,
+                    "venue": "NASDAQ",
+                }
+            )
+        # Bar 25: pullback to VWAP with moderate RVOL (~1.45x)
+        # In Weeks 1-3 this loses money; in Week 4 (OOS) it wins.
+        vwap_est = 6.74
+        bar_rows.append(
+            {
+                "ts_utc": (open_et + timedelta(minutes=25)).astimezone(timezone.utc),
+                "open": 6.95,
+                "high": 6.95,
+                "low": vwap_est - 0.01,
+                "close": vwap_est + 0.01,
+                "volume": 1500,
+                "bid": vwap_est,
+                "ask": vwap_est + 0.02,
+                "bid_size": 500,
+                "ask_size": 500,
+                "venue": "NASDAQ",
+            }
+        )
+        next_close = 6.92 if w_idx == 3 else 6.60
+        bar_rows.append(
+            {
+                "ts_utc": (open_et + timedelta(minutes=26)).astimezone(timezone.utc),
+                "open": vwap_est + 0.01,
+                "high": max(vwap_est + 0.02, next_close + 0.02),
+                "low": min(vwap_est, next_close - 0.01),
+                "close": next_close,
+                "volume": 1000,
+                "bid": next_close - 0.01,
+                "ask": next_close + 0.01,
+                "bid_size": 500,
+                "ask_size": 500,
+                "venue": "NASDAQ",
+            }
+        )
+        if w_idx < 3:
+            # Recover uptrend and produce a high-RVOL (>= 3x) profitable VWAP pullback in-sample
+            for m in range(27, 36):
+                px = round(6.85 + 0.02 * (m - 27), 2)
+                bar_rows.append(
+                    {
+                        "ts_utc": (open_et + timedelta(minutes=m)).astimezone(timezone.utc),
+                        "open": px - 0.01,
+                        "high": px + 0.01,
+                        "low": px - 0.01,
+                        "close": px,
+                        "volume": 1000,
+                        "bid": px - 0.01,
+                        "ask": px + 0.01,
+                        "bid_size": 500,
+                        "ask_size": 500,
+                        "venue": "NASDAQ",
+                    }
+                )
+            bar_rows.append(
+                {
+                    "ts_utc": (open_et + timedelta(minutes=36)).astimezone(timezone.utc),
+                    "open": 7.00,
+                    "high": 7.01,
+                    "low": 6.76,
+                    "close": 6.80,
+                    "volume": 5000,
+                    "bid": 6.79,
+                    "ask": 6.81,
+                    "bid_size": 500,
+                    "ask_size": 500,
+                    "venue": "NASDAQ",
+                }
+            )
+            bar_rows.append(
+                {
+                    "ts_utc": (open_et + timedelta(minutes=37)).astimezone(timezone.utc),
+                    "open": 6.81,
+                    "high": 7.05,
+                    "low": 6.81,
+                    "close": 7.03,
+                    "volume": 1000,
+                    "bid": 7.02,
+                    "ask": 7.04,
+                    "bid_size": 500,
+                    "ask_size": 500,
+                    "venue": "NASDAQ",
+                }
+            )
+        # 15:55 ET EOD flat bar closes any remaining position cleanly
+        eod_et = datetime(day.year, day.month, day.day, 15, 55, tzinfo=et_tz)
+        bar_rows.append(
+            {
+                "ts_utc": eod_et.astimezone(timezone.utc),
+                "open": 6.90,
+                "high": 6.91,
+                "low": 6.89,
+                "close": 6.90,
+                "volume": 1000,
+                "bid": 6.89,
+                "ask": 6.91,
+                "bid_size": 500,
+                "ask_size": 500,
+                "venue": "NASDAQ",
+            }
+        )
+
+    df_4w = pd.DataFrame(bar_rows)
+    results = VectorBTSweeper(BotConfig()).sweep(
+        "vwap_pullback", df_4w, starting_equity=2000.0, spread_multipliers=(1.0,)
+    )
+    high_rvol_cands = [r for r in results if r.params["min_rvol"] == 1.8]
+    oos_active_cands = [
+        r
+        for r in results
+        if r.out_of_sample_scorecard is not None and r.out_of_sample_scorecard.weeks
+    ]
+    assert high_rvol_cands and oos_active_cands
+    assert all(
+        r.out_of_sample_scorecard is not None and not r.out_of_sample_scorecard.weeks
+        for r in high_rvol_cands
+    )
+    assert max(r.scorecard.total_net_pnl for r in high_rvol_cands) > max(
+        r.scorecard.total_net_pnl for r in oos_active_cands
+    )
+    assert results[0].out_of_sample_scorecard is not None
+    assert len(results[0].out_of_sample_scorecard.weeks) >= 1
+    assert results[0].out_of_sample_scorecard.total_net_pnl > 0.0
+    assert results[0].params["min_rvol"] < 1.8

@@ -332,7 +332,7 @@ class VectorBTSweeper:
     def _rank_key(cand: SweepCandidate) -> tuple[float, float, float, float, float]:
         primary = (
             cand.out_of_sample_scorecard
-            if cand.out_of_sample_scorecard is not None and cand.out_of_sample_scorecard.weeks
+            if cand.out_of_sample_scorecard is not None
             else cand.scorecard
         )
         return (
