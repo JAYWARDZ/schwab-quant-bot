@@ -10,9 +10,9 @@ import pytest
 from schwab_bot.adapters.paper_adapter import evaluate_paper_graduation
 from schwab_bot.adapters.schwab_adapter import SchwabTokenStatus
 from schwab_bot.cli import build_parser, main
-from schwab_bot.config import AccountMode
+from schwab_bot.config import AccountMode, BotConfig
 from schwab_bot.data.feeds import HistoricalDataLoader
-from schwab_bot.data.watchlist import WatchlistStore
+from schwab_bot.data.watchlist import ScannerCandidate, WatchlistEntry, WatchlistStore
 from schwab_bot.explainability.models import (
     CostCheckSnapshot,
     DecisionEventType,
@@ -20,10 +20,15 @@ from schwab_bot.explainability.models import (
     TradeExplanation,
     format_plain_english_narrative,
 )
+from schwab_bot.lab.sweeper import SweepCandidate
 from schwab_bot.lab.weekly_metrics import WeeklyScorecard, WeeklyWindowResult
 from schwab_bot.ui.viewmodels import (
     build_graduation_checklist,
+    build_paper_ops_snapshot,
+    build_scanner_rows,
     build_strategy_chart_figure,
+    build_sweep_comparison_rows,
+    build_watchlist_rows,
     build_weekly_return_figure,
 )
 
@@ -324,6 +329,7 @@ def test_cli_subcommands_scan_verify_paper_kill_and_pyproject_script(tmp_path: P
     assert "passed" in grad_payload and grad_payload["trading_days_completed"] >= 1
 
     assert main(["kill", "--target", "paper", "--data-dir", str(tmp_path)]) == 0
+    assert (tmp_path / "kill_switch.json").exists()
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
@@ -338,3 +344,397 @@ def test_cli_subcommands_scan_verify_paper_kill_and_pyproject_script(tmp_path: P
         "Paper & Live Operations Monitor",
         "Graduation Gate & Kill Switch",
     )
+
+
+def test_cli_scan_auto_offline_price_guard_live_option_b_guard_and_table_viewmodels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("POLYGON_API_KEY", raising=False)
+    assert main(["scan", "--data-dir", str(tmp_path)]) == 0
+    assert main(["scan", "--add", "OVER8", "--price", "8.00", "--data-dir", str(tmp_path)]) != 0
+
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps({"passed": True, "trading_days_completed": 5, "weekly_net_pnl": 50.0}),
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "live",
+                "--mode",
+                AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+                "--equity",
+                "2000",
+                "--data-dir",
+                str(tmp_path),
+            ]
+        )
+        != 0
+    )
+
+    scanner_rows = build_scanner_rows(
+        [
+            ScannerCandidate(
+                symbol="XYZ",
+                venue="NASDAQ",
+                price=6.85,
+                volume=1_000_000,
+                rvol=2.1,
+                spread_pct=0.002,
+                tier="PRIMARY_6_8",
+                commission=0.0,
+            ),
+            ScannerCandidate(
+                symbol="OTCX",
+                venue="OTC",
+                price=2.40,
+                volume=600_000,
+                rvol=2.5,
+                spread_pct=0.01,
+                tier="PENNY_UNDER_6",
+                commission=6.95,
+            ),
+        ]
+    )
+    assert scanner_rows[0]["Schwab Fee"] == "$0.00"
+    assert scanner_rows[1]["Schwab Fee"] == "$6.95 OTC"
+
+    wl_rows = build_watchlist_rows(
+        [WatchlistEntry(symbol="XYZ", venue="NASDAQ", source="MANUAL", pinned=True, blacklisted=False, last_price=6.85)]
+    )
+    assert wl_rows[0]["Pinned"] is True
+
+    card = WeeklyScorecard(
+        weeks=[
+            WeeklyWindowResult(
+                week_start=datetime(2026, 9, 1, tzinfo=timezone.utc).date(),
+                week_end=datetime(2026, 9, 4, tzinfo=timezone.utc).date(),
+                trades=3,
+                gross_pnl=20.0,
+                spread_cost=2.0,
+                commission_cost=0.0,
+                net_pnl=18.0,
+                net_return_pct=0.9,
+                max_intraday_drawdown_pct=0.3,
+                net_positive=True,
+            )
+        ],
+        total_net_pnl=18.0,
+        weekly_win_rate=1.0,
+        worst_week_return_pct=0.9,
+        gross_pnl=20.0,
+        total_spread_cost=2.0,
+        total_commission_cost=0.0,
+    )
+    sweep_rows = build_sweep_comparison_rows(
+        [
+            SweepCandidate(
+                strategy="vwap_pullback",
+                params={"ema_fast": 9.0},
+                spread_multiplier=1.0,
+                scorecard=card,
+                out_of_sample_scorecard=card,
+            )
+        ]
+    )
+    assert sweep_rows[0]["Rank"] == 1
+    assert sweep_rows[0]["OOS Net P&L ($)"] == 18.0
+
+    ops = build_paper_ops_snapshot(
+        equity=2000.0,
+        settled_cash=1800.0,
+        unsettled_cash=200.0,
+        open_long_mv=500.0,
+        mode=AccountMode.OPTION_A_CASH_T1,
+        config=BotConfig(),
+        weekly_net_pnl=18.0,
+    )
+    assert ops["active_slots"] == 9
+    assert ops["utilization_pct"] == 25.0
+
+
+def test_live_gate_requires_stage_live_and_validates_option_b_pdt_and_margin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps({"passed": True, "trading_days_completed": 5, "weekly_net_pnl": 50.0}),
+        encoding="utf-8",
+    )
+
+    class _MockLiveClient:
+        def __init__(self, equity: float, margin_approved: bool) -> None:
+            self._equity = equity
+            self._margin_approved = margin_approved
+
+        def get_account_balances(self) -> dict[str, float]:
+            return {"settled_cash": self._equity, "equity": self._equity}
+
+        def get_open_orders(self) -> list[dict]:
+            return []
+
+        def get_positions(self) -> list[dict]:
+            return []
+
+        def is_margin_approved(self) -> bool:
+            return self._margin_approved
+
+    created_clients: list[_MockLiveClient] = []
+
+    def _fake_factory(env, token_path, account_hash=None, account_number=None):
+        return created_clients[-1]
+
+    monkeypatch.setattr("schwab_bot.cli.create_schwab_client_from_env", _fake_factory)
+
+    # Without --stage live, even with LIVE_TRADING_CONFIRMED=true + graduation, live must refuse
+    created_clients.append(_MockLiveClient(equity=26000.0, margin_approved=True))
+    assert main(["live", "--data-dir", str(tmp_path)]) != 0
+    assert main(["live", "--stage", "paper", "--data-dir", str(tmp_path)]) != 0
+
+    # Option B with --stage live still blocks equity < $25,500
+    created_clients.append(_MockLiveClient(equity=20000.0, margin_approved=True))
+    assert (
+        main(
+            [
+                "live",
+                "--stage",
+                "live",
+                "--mode",
+                AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+                "--equity",
+                "20000",
+                "--data-dir",
+                str(tmp_path),
+            ]
+        )
+        != 0
+    )
+
+    # Option B with --stage live blocks unapproved CASH account even at >= $25,500
+    created_clients.append(_MockLiveClient(equity=26000.0, margin_approved=False))
+    assert (
+        main(
+            [
+                "live",
+                "--stage",
+                "live",
+                "--mode",
+                AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+                "--equity",
+                "26000",
+                "--data-dir",
+                str(tmp_path),
+            ]
+        )
+        != 0
+    )
+
+    # Option B with --stage live + verified equity >= $25,500 + approved margin succeeds
+    import time as py_time
+
+    now_epoch = py_time.time()
+    (tmp_path / "schwab_token.json").write_text(
+        json.dumps(
+            {
+                "creation_timestamp": now_epoch - 3600.0,
+                "token": {"expires_at": now_epoch + 1500.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    created_clients.append(_MockLiveClient(equity=26000.0, margin_approved=True))
+    assert (
+        main(
+            [
+                "live",
+                "--stage",
+                "live",
+                "--mode",
+                AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+                "--equity",
+                "26000",
+                "--data-dir",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+
+
+def test_live_kill_switch_uses_real_l1_quotes_and_fails_without_valid_quote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from schwab_bot.adapters.schwab_adapter import SchwabPyClientBridge
+    from schwab_bot.engine.cost_gate import QuoteSnapshot
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeRawClient:
+        def get_account_numbers(self) -> _FakeResp:
+            return _FakeResp([{"accountNumber": "123", "hashValue": "H1"}])
+
+        def get_quote(self, symbol: str) -> _FakeResp:
+            return _FakeResp(
+                {
+                    symbol: {
+                        "quote": {
+                            "bidPrice": 6.84,
+                            "askPrice": 6.86,
+                            "bidSize": 400,
+                            "askSize": 300,
+                        },
+                        "reference": {"exchange": "U"},
+                    }
+                }
+            )
+
+    bridge = SchwabPyClientBridge(_FakeRawClient())
+    q = bridge.get_quote("OTCX")
+    assert q.bid == pytest.approx(6.84)
+    assert q.ask == pytest.approx(6.86)
+    assert q.venue == "OTC"
+
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps({"passed": True, "trading_days_completed": 5, "weekly_net_pnl": 50.0}),
+        encoding="utf-8",
+    )
+
+    class _MockKillClient:
+        def __init__(self, quote_fn) -> None:
+            self._quote_fn = quote_fn
+            self.placed: list[dict] = []
+            self.canceled: list[str] = []
+
+        def get_open_orders(self) -> list[dict]:
+            return [{"order_id": "ord-1", "symbol": "XYZ"}]
+
+        def cancel_order(self, order_id: str) -> None:
+            self.canceled.append(order_id)
+
+        def get_positions(self) -> list[dict]:
+            return [{"symbol": "XYZ", "venue": "OTC", "qty": 25}]
+
+        def get_account_balances(self) -> dict[str, float]:
+            return {"settled_cash": 2000.0, "equity": 2000.0}
+
+        def get_quote(self, symbol: str) -> QuoteSnapshot:
+            return self._quote_fn(symbol)
+
+        def place_order(self, payload: dict) -> dict:
+            self.placed.append(payload)
+            return {"order_id": "sell-1", "status": "FILLED", "avg_fill_price": payload["price"]}
+
+    live_client = _MockKillClient(
+        lambda sym: QuoteSnapshot(
+            symbol=sym,
+            venue="OTC",
+            bid=7.20,
+            ask=7.22,
+            bid_size=300,
+            ask_size=300,
+            ts_utc=datetime.now(timezone.utc),
+        )
+    )
+    monkeypatch.setattr(
+        "schwab_bot.cli.create_schwab_client_from_env",
+        lambda env, token_path, account_hash=None, account_number=None: live_client,
+    )
+
+    rc = main(["kill", "--target", "live", "--data-dir", str(tmp_path)])
+    assert rc == 0
+    assert live_client.canceled == ["ord-1"]
+    assert len(live_client.placed) == 1
+    # Must price from real 7.20 bid (7.20 * 0.995 = 7.16), never hardcoded 1.00
+    assert live_client.placed[0]["price"] == pytest.approx(7.16)
+
+    # Missing/invalid quote must fail non-zero and NEVER submit a $1.00 order
+    failing_client = _MockKillClient(
+        lambda sym: (_ for _ in ()).throw(ValueError(f"No live quote for {sym}"))
+    )
+    monkeypatch.setattr(
+        "schwab_bot.cli.create_schwab_client_from_env",
+        lambda env, token_path, account_hash=None, account_number=None: failing_client,
+    )
+    rc_fail = main(["kill", "--target", "live", "--data-dir", str(tmp_path)])
+    assert rc_fail != 0
+    assert failing_client.placed == []
+
+
+def test_paper_kill_switch_flattens_persisted_state_and_writes_durable_flag(tmp_path: Path):
+    now_utc = datetime(2026, 11, 10, 15, 30, tzinfo=timezone.utc)
+    (tmp_path / "paper_state.json").write_text(
+        json.dumps(
+            {
+                "strategy": "vwap_pullback",
+                "symbol": "XYZ",
+                "mode": AccountMode.OPTION_A_CASH_T1.value,
+                "halted": False,
+                "open_positions": {
+                    "XYZ": {
+                        "symbol": "XYZ",
+                        "venue": "NASDAQ",
+                        "strategy": "vwap_pullback",
+                        "shares": 30,
+                        "avg_entry_price": 6.80,
+                        "entry_commission": 0.0,
+                        "entry_ts": now_utc.isoformat(),
+                        "entry_bid": 6.79,
+                        "entry_ask": 6.80,
+                        "last_price": 6.90,
+                    }
+                },
+                "working_orders": {
+                    "work-1": {
+                        "order_id": "work-1",
+                        "symbol": "LMN",
+                        "venue": "NASDAQ",
+                        "strategy": "orb_breakout",
+                        "side": "BUY",
+                        "shares": 25,
+                        "filled_shares": 0,
+                        "limit_price": 7.10,
+                        "target_move_per_share": 0.20,
+                        "status": "WORKING",
+                        "reason": "ok",
+                        "submitted_at": now_utc.isoformat(),
+                    }
+                },
+                "last_quotes": {
+                    "XYZ": {
+                        "symbol": "XYZ",
+                        "venue": "NASDAQ",
+                        "bid": 6.92,
+                        "ask": 6.94,
+                        "bid_size": 200,
+                        "ask_size": 200,
+                        "ts_utc": now_utc.isoformat(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = main(["kill", "--target", "paper", "--data-dir", str(tmp_path)])
+    assert rc == 0
+
+    kill_payload = json.loads((tmp_path / "kill_switch.json").read_text(encoding="utf-8"))
+    assert kill_payload["active"] is True
+    assert kill_payload["target"] == "paper"
+    assert kill_payload["result"]["canceled_orders"] == ["work-1"]
+    assert kill_payload["result"]["flattened_symbols"] == ["XYZ"]
+
+    updated_state = json.loads((tmp_path / "paper_state.json").read_text(encoding="utf-8"))
+    assert updated_state["halted"] is True
+    assert updated_state["open_positions"] == {}
+    assert updated_state["working_orders"] == {}

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -12,17 +11,13 @@ import streamlit as st
 
 from schwab_bot.adapters.paper_adapter import (
     GraduationReport,
-    SimulatedPaperAdapter,
     evaluate_paper_graduation,
 )
 from schwab_bot.adapters.schwab_adapter import SchwabTokenStatus, inspect_schwab_token
-from schwab_bot.cli import default_synthetic_snapshots
-from schwab_bot.config import AccountMode, BotConfig, TradingStage
+from schwab_bot.cli import default_synthetic_snapshots, execute_kill_switch
+from schwab_bot.config import AccountMode, BotConfig
 from schwab_bot.data.feeds import HistoricalDataLoader
 from schwab_bot.data.watchlist import DailyScanner, WatchlistStore
-from schwab_bot.engine.cost_gate import QuoteSnapshot
-from schwab_bot.engine.ledger import SettledCashLedger
-from schwab_bot.engine.risk_guard import RiskGuard
 from schwab_bot.explainability.models import ExplanationStore
 from schwab_bot.lab.sweeper import NautilusVerifier, VectorBTSweeper
 from schwab_bot.lab.weekly_metrics import WeeklyScorecard
@@ -114,7 +109,7 @@ def _render_scanner_tab(data_dir: Path, config: BotConfig) -> None:
         st.info("Watchlist is empty. Run a scan or add a manual symbol above.")
 
 
-def _render_explorer_tab(data_dir: Path, config: BotConfig) -> None:
+def _render_explorer_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Strategy Explorer & Plain-English Trade Rationales")
     strat_name = st.selectbox("Strategy", options=sorted(STRATEGY_REGISTRY), key="exp_strategy")
     strategy_cls = STRATEGY_REGISTRY[strat_name]
@@ -127,20 +122,23 @@ def _render_explorer_tab(data_dir: Path, config: BotConfig) -> None:
     weeks = int(c3.slider("Weeks (Synthetic Demo)", min_value=1, max_value=6, value=2, key="exp_weeks"))
 
     if st.button("Replay Strategy & Generate Trade Narratives", key="btn_exp_replay"):
-        loader = HistoricalDataLoader(data_dir / "cache")
-        bars_df = loader.generate_synthetic_fixture(symbol, venue, weeks=weeks)
-        store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
-        scorecard, explanations = NautilusVerifier(config).verify(
-            strategy_name=strat_name,
-            params=dict(meta.default_params),
-            bars_df=bars_df,
-            starting_equity=2000.0,
-            explanation_store=store,
-            symbol=symbol,
-        )
-        st.session_state["exp_bars"] = bars_df
-        st.session_state["exp_events"] = explanations
-        st.session_state["exp_scorecard"] = scorecard
+        try:
+            loader = HistoricalDataLoader(data_dir / "cache")
+            bars_df = loader.generate_synthetic_fixture(symbol, venue, weeks=weeks)
+            store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+            scorecard, explanations = NautilusVerifier(config).verify(
+                strategy_name=strat_name,
+                params=dict(meta.default_params),
+                bars_df=bars_df,
+                starting_equity=float(starting_equity),
+                explanation_store=store,
+                symbol=symbol,
+            )
+            st.session_state["exp_bars"] = bars_df
+            st.session_state["exp_events"] = explanations
+            st.session_state["exp_scorecard"] = scorecard
+        except Exception as exc:
+            st.error(f"Strategy replay failed: {exc}")
 
     bars_df = st.session_state.get("exp_bars")
     events = st.session_state.get("exp_events")
@@ -165,7 +163,7 @@ def _render_explorer_tab(data_dir: Path, config: BotConfig) -> None:
             )
 
 
-def _render_tuner_tab(data_dir: Path, config: BotConfig) -> None:
+def _render_tuner_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Weekly Tuner & Walk-Forward Comparison Lab")
     strat_name = st.selectbox("Strategy to Tune", options=sorted(STRATEGY_REGISTRY), key="tune_strategy")
     meta = STRATEGY_REGISTRY[strat_name].meta()
@@ -179,36 +177,41 @@ def _render_tuner_tab(data_dir: Path, config: BotConfig) -> None:
     if meta.param_grid:
         cols = st.columns(len(meta.param_grid))
         for col, (param_name, grid_vals) in zip(cols, meta.param_grid.items()):
+            default_val = meta.default_params.get(param_name, grid_vals[0])
+            options = sorted({*grid_vals, default_val})
             slider_params[param_name] = float(
                 col.select_slider(
                     param_name,
-                    options=sorted(grid_vals),
-                    value=meta.default_params.get(param_name, grid_vals[0]),
+                    options=options,
+                    value=default_val,
                     key=f"tune_p_{strat_name}_{param_name}",
                 )
             )
 
     if st.button("Run VectorBT Sweep & Nautilus Parity Check", key="btn_tune_run"):
-        loader = HistoricalDataLoader(data_dir / "cache")
-        bars_df = loader.generate_synthetic_fixture(symbol, "NASDAQ", weeks=weeks)
-        mults = (1.0, 2.0) if stress_2x else (1.0,)
-        cands = VectorBTSweeper(config).sweep(
-            strategy_name=strat_name,
-            bars_df=bars_df,
-            starting_equity=2000.0,
-            spread_multipliers=mults,
-        )
-        store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
-        verified_card, _ = NautilusVerifier(config).verify(
-            strategy_name=strat_name,
-            params=slider_params or (cands[0].params if cands else {}),
-            bars_df=bars_df,
-            starting_equity=2000.0,
-            explanation_store=store,
-            symbol=symbol,
-        )
-        st.session_state["tune_cands"] = cands
-        st.session_state["tune_card"] = verified_card
+        try:
+            loader = HistoricalDataLoader(data_dir / "cache")
+            bars_df = loader.generate_synthetic_fixture(symbol, "NASDAQ", weeks=weeks)
+            mults = (1.0, 2.0) if stress_2x else (1.0,)
+            cands = VectorBTSweeper(config).sweep(
+                strategy_name=strat_name,
+                bars_df=bars_df,
+                starting_equity=float(starting_equity),
+                spread_multipliers=mults,
+            )
+            store = ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+            verified_card, _ = NautilusVerifier(config).verify(
+                strategy_name=strat_name,
+                params=slider_params or (cands[0].params if cands else {}),
+                bars_df=bars_df,
+                starting_equity=float(starting_equity),
+                explanation_store=store,
+                symbol=symbol,
+            )
+            st.session_state["tune_cands"] = cands
+            st.session_state["tune_card"] = verified_card
+        except Exception as exc:
+            st.error(f"Sweep / verification failed: {exc}")
 
     cands = st.session_state.get("tune_cands")
     card = st.session_state.get("tune_card")
@@ -261,7 +264,7 @@ def _render_ops_tab(data_dir: Path, config: BotConfig) -> None:
         st.info("No trade explanations logged yet. Run `bot verify` or `bot paper`.")
 
 
-def _render_graduation_tab(data_dir: Path, config: BotConfig) -> None:
+def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Graduation Gate & Emergency Kill Switch")
     stage1_data = _read_json(data_dir / "stage1_verified.json") or {}
     stage1_ok = bool(stage1_data.get("net_positive", False))
@@ -296,39 +299,26 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig) -> None:
 
     st.divider()
     st.error("Emergency Kill Switch: cancels all working orders/stops and flattens positions.")
+    kill_target = st.selectbox(
+        "Kill Switch Target",
+        options=["auto", "paper", "live"],
+        index=0,
+        key="kill_target_select",
+    )
     if st.button("TRIGGER EMERGENCY KILL SWITCH", type="primary", key="btn_kill_switch"):
-        ledger = SettledCashLedger(data_dir / "paper_ledger.db", 2000.0)
-        guard = RiskGuard(
-            BotConfig(stage=TradingStage.PAPER, mode=config.mode),
-            ledger,
-            start_of_day_equity=2000.0,
-        )
-        adapter = SimulatedPaperAdapter(
-            config,
-            ledger,
-            guard,
-            explanation_store=ExplanationStore(
-                data_dir / "explanations.db",
-                data_dir / "explanations.jsonl",
-            ),
-        )
-        now_utc = datetime.now(timezone.utc)
-        res = adapter.cancel_all_and_flatten(
-            lambda sym: QuoteSnapshot(
-                symbol=sym,
-                venue="NASDAQ",
-                bid=6.50,
-                ask=6.52,
-                bid_size=100,
-                ask_size=100,
-                ts_utc=now_utc,
+        try:
+            resolved_target, res = execute_kill_switch(
+                data_dir=data_dir,
+                target=kill_target,
+                equity=float(starting_equity),
+                mode=config.mode,
             )
-        )
-        (data_dir / "kill_switch.json").write_text(
-            json.dumps({"triggered_at": now_utc.isoformat(), "target": "paper", "result": res}, indent=2, default=str),
-            encoding="utf-8",
-        )
-        st.warning(f"Kill Switch executed: {res}")
+            if res.get("failed_symbols") or res.get("cancel_errors"):
+                st.error(f"{resolved_target.capitalize()} Kill Switch reported errors: {res}")
+            else:
+                st.warning(f"{resolved_target.capitalize()} Kill Switch executed: {res}")
+        except Exception as exc:
+            st.error(f"Kill Switch failed: {exc}")
 
 
 def run_dashboard() -> None:
@@ -347,20 +337,37 @@ def run_dashboard() -> None:
             index=0,
             key="sidebar_mode",
         )
+        default_eq = 26000.0 if mode_val == AccountMode.OPTION_B_HIGH_TURNOVER_1X.value else 2000.0
+        starting_equity = float(
+            st.number_input(
+                "Starting Equity ($)",
+                min_value=200.0,
+                value=default_eq,
+                step=500.0,
+                key="sidebar_equity",
+            )
+        )
         config = BotConfig(mode=AccountMode(mode_val))
+        if (
+            config.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X
+            and starting_equity < config.pdt_unlock_floor
+        ):
+            st.warning(
+                f"Option B requires >= ${config.pdt_unlock_floor:,.0f} equity (PDT hard floor ${config.pdt_hard_floor:,.0f})."
+            )
         st.caption(f"Data directory: `{data_dir}`")
 
     tabs = st.tabs(list(TAB_TITLES))
     with tabs[0]:
         _render_scanner_tab(data_dir, config)
     with tabs[1]:
-        _render_explorer_tab(data_dir, config)
+        _render_explorer_tab(data_dir, config, starting_equity=starting_equity)
     with tabs[2]:
-        _render_tuner_tab(data_dir, config)
+        _render_tuner_tab(data_dir, config, starting_equity=starting_equity)
     with tabs[3]:
         _render_ops_tab(data_dir, config)
     with tabs[4]:
-        _render_graduation_tab(data_dir, config)
+        _render_graduation_tab(data_dir, config, starting_equity=starting_equity)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ import pandas as pd
 
 from schwab_bot.adapters.paper_adapter import (
     GraduationReport,
+    PaperOrder,
+    PaperPosition,
     SimulatedPaperAdapter,
     evaluate_paper_graduation,
 )
@@ -28,7 +30,12 @@ from schwab_bot.data.feeds import HistoricalDataLoader
 from schwab_bot.data.watchlist import DailyScanner, WatchlistStore
 from schwab_bot.engine.cost_gate import QuoteSnapshot
 from schwab_bot.engine.ledger import SettledCashLedger
-from schwab_bot.engine.risk_guard import LiveStageLockedError, OrderIntent, RiskGuard
+from schwab_bot.engine.risk_guard import (
+    LiveStageLockedError,
+    ModeSwitchDeniedError,
+    OrderIntent,
+    RiskGuard,
+)
 from schwab_bot.explainability.models import ExplanationStore
 from schwab_bot.lab.sweeper import NautilusVerifier, VectorBTSweeper
 from schwab_bot.strategies import STRATEGY_REGISTRY
@@ -119,21 +126,88 @@ def _build_explanation_store(data_dir: Path) -> ExplanationStore:
     return ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
 
 
+def _kill_switch_triggered_since(data_dir: Path, since_utc: datetime) -> bool:
+    payload = _read_json_if_exists(data_dir / "kill_switch.json")
+    if not payload or not payload.get("active"):
+        return False
+    raw_ts = payload.get("triggered_at")
+    if not raw_ts:
+        return True
+    try:
+        triggered = datetime.fromisoformat(str(raw_ts))
+    except ValueError:
+        return True
+    if triggered.tzinfo is None:
+        triggered = triggered.replace(tzinfo=timezone.utc)
+    return triggered.astimezone(timezone.utc) >= since_utc
+
+
+def _serialize_paper_state(
+    strategy: str,
+    symbol: str,
+    mode: AccountMode,
+    adapter: SimulatedPaperAdapter,
+    halted: bool = False,
+) -> dict[str, Any]:
+    scorecard = adapter.compute_scorecard()
+    snap = adapter.get_account_snapshot()
+    return {
+        "strategy": strategy,
+        "symbol": symbol,
+        "mode": mode.value,
+        "halted": halted,
+        "snapshot": snap,
+        "open_positions": {
+            sym: pos.model_dump(mode="json")
+            for sym, pos in adapter.positions.items()
+        },
+        "working_orders": {
+            oid: order.model_dump(mode="json")
+            for oid, order in adapter.working_orders.items()
+        },
+        "last_quotes": {
+            sym: quote.model_dump(mode="json")
+            for sym, quote in adapter.last_quotes.items()
+        },
+        "scorecard": scorecard.model_dump(mode="json"),
+        "latency": [
+            {
+                "order_id": rec.order_id,
+                "internal_engine_us": rec.internal_engine_us,
+                "wire_ack_ms": rec.wire_ack_ms,
+            }
+            for rec in adapter.latency_records[-50:]
+        ],
+    }
+
+
 def _run_scan(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     cfg = BotConfig()
     store = WatchlistStore(data_dir / "watchlist.db", max_active=cfg.max_active_symbols)
 
-    if args.pin:
-        store.pin(args.pin)
-    if args.add:
-        store.add_manual(args.add, args.venue, float(args.price))
-    if args.remove:
-        store.remove(args.remove)
-    if args.blacklist:
-        store.blacklist(args.blacklist)
+    try:
+        if args.pin:
+            store.pin(args.pin)
+        if args.add:
+            price = float(args.price)
+            if price <= 0.0 or price >= cfg.max_price:
+                raise ValueError(
+                    f"Manual watchlist price ${price:.2f} must be strictly in (0, ${cfg.max_price:.2f})"
+                )
+            store.add_manual(args.add, args.venue, price)
+        if args.remove:
+            store.remove(args.remove)
+        if args.blacklist:
+            store.blacklist(args.blacklist)
+    except ValueError as exc:
+        print(f"Watchlist update failed: {exc}", file=sys.stderr)
+        return 1
 
-    provider = default_synthetic_snapshots if args.source == "synthetic" else None
+    use_synthetic = args.source == "synthetic" or (
+        args.source == "auto" and not os.environ.get("POLYGON_API_KEY", "").strip()
+    )
+    provider = default_synthetic_snapshots if use_synthetic else None
     scanner = DailyScanner(cfg, snapshot_provider=provider)
     try:
         candidates = scanner.scan()
@@ -326,8 +400,26 @@ def _run_paper(args: argparse.Namespace) -> int:
     pending_stop_pct: float = 0.0
     order_seq = 0
     seen_days: set[date] = set()
+    session_start_utc = datetime.now(timezone.utc)
+    halted = False
 
     for idx, row in bars_df.iterrows():
+        if _kill_switch_triggered_since(data_dir, session_start_utc):
+            adapter.cancel_all_and_flatten(
+                lambda s: adapter.last_quotes.get(s)
+                or QuoteSnapshot(
+                    symbol=s,
+                    venue=args.venue,
+                    bid=6.50,
+                    ask=6.52,
+                    bid_size=100,
+                    ask_size=100,
+                    ts_utc=datetime.now(timezone.utc),
+                )
+            )
+            halted = True
+            break
+
         bar_ts = row["ts_utc"].to_pydatetime()
         et_dt = bar_ts.astimezone(_ET_TZ)
         seen_days.add(et_dt.date())
@@ -350,6 +442,8 @@ def _run_paper(args: argparse.Namespace) -> int:
                 if pending_stop_pct > 0.0
                 else None
             )
+            pending_target_move = 0.0
+            pending_stop_pct = 0.0
 
         if et_dt.time() >= eod_time and adapter.working_orders:
             for oid in list(adapter.working_orders):
@@ -386,8 +480,19 @@ def _run_paper(args: argparse.Namespace) -> int:
         if pos is None and not adapter.working_orders and et_dt.time() < eod_time:
             sig_row = sig_df.iloc[idx]
             if bool(sig_row["enter_long"]):
-                alloc = ledger.compute_slot_allocation(et_dt.date(), quote.ask, cfg)
-                if alloc.shares >= 1:
+                if cfg.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
+                    equity_now = adapter.get_account_snapshot()["equity"]
+                    if equity_now >= cfg.min_slot_notional and quote.ask > 0.0:
+                        active_slots = max(
+                            1, min(cfg.target_slots, int(equity_now // cfg.min_slot_notional))
+                        )
+                        shares_to_buy = int((equity_now / active_slots) // quote.ask)
+                    else:
+                        shares_to_buy = 0
+                else:
+                    alloc = ledger.compute_slot_allocation(et_dt.date(), quote.ask, cfg)
+                    shares_to_buy = alloc.shares
+                if shares_to_buy >= 1:
                     order_seq += 1
                     pending_target_move = float(sig_row["target_move_per_share"])
                     pending_stop_pct = float(sig_row["stop_pct"])
@@ -397,7 +502,7 @@ def _run_paper(args: argparse.Namespace) -> int:
                             symbol=sym,
                             strategy=args.strategy,
                             side="BUY",
-                            shares=alloc.shares,
+                            shares=shares_to_buy,
                             limit_price=round(quote.ask, 2),
                             target_move_per_share=pending_target_move,
                             quote=quote,
@@ -412,6 +517,8 @@ def _run_paper(args: argparse.Namespace) -> int:
                             if pending_stop_pct > 0.0
                             else None
                         )
+                        pending_target_move = 0.0
+                        pending_stop_pct = 0.0
 
     scorecard = adapter.compute_scorecard()
     days_completed = len(seen_days)
@@ -420,26 +527,16 @@ def _run_paper(args: argparse.Namespace) -> int:
         trading_days_completed=days_completed,
         violation_count=adapter.violation_count,
     )
-    snap = adapter.get_account_snapshot()
-
     _write_json(data_dir / "paper_graduation.json", report.model_dump(mode="json"))
     _write_json(
         data_dir / "paper_state.json",
-        {
-            "strategy": args.strategy,
-            "symbol": sym,
-            "mode": cfg.mode.value,
-            "snapshot": snap,
-            "scorecard": scorecard.model_dump(mode="json"),
-            "latency": [
-                {
-                    "order_id": rec.order_id,
-                    "internal_engine_us": rec.internal_engine_us,
-                    "wire_ack_ms": rec.wire_ack_ms,
-                }
-                for rec in adapter.latency_records[-50:]
-            ],
-        },
+        _serialize_paper_state(
+            strategy=args.strategy,
+            symbol=sym,
+            mode=cfg.mode,
+            adapter=adapter,
+            halted=halted,
+        ),
     )
     print(
         f"Paper simulation complete ({days_completed} day(s), {len(adapter.completed_trades)} trade(s)): "
@@ -449,8 +546,16 @@ def _run_paper(args: argparse.Namespace) -> int:
 
 
 def _run_live(args: argparse.Namespace) -> int:
+    if getattr(args, "stage", "paper") != "live":
+        print(
+            "Live trading blocked: explicit '--stage live' flag is required",
+            file=sys.stderr,
+        )
+        return 1
+
     data_dir = Path(args.data_dir)
-    cfg = BotConfig(stage=TradingStage.LIVE, mode=AccountMode(args.mode))
+    requested_mode = AccountMode(args.mode)
+    cfg = BotConfig(stage=TradingStage.LIVE, mode=AccountMode.OPTION_A_CASH_T1)
     ledger = SettledCashLedger(
         data_dir / "live_ledger.db",
         initial_settled_cash=float(args.equity),
@@ -481,103 +586,190 @@ def _run_live(args: argparse.Namespace) -> int:
             env=os.environ,
             paper_graduated=paper_graduated,
             explanation_store=_build_explanation_store(data_dir),
-            token_path=token_path,
+            token_path=token_path if token_path.exists() else None,
         )
         recon = adapter.reconcile_account(datetime.now(timezone.utc).astimezone(_ET_TZ).date())
+        if requested_mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
+            margin_fn = getattr(client, "is_margin_approved", None)
+            is_margin_approved = (
+                bool(margin_fn())
+                if callable(margin_fn)
+                else bool(recon.get("is_margin_approved", False))
+            )
+            guard.set_mode(
+                AccountMode.OPTION_B_HIGH_TURNOVER_1X,
+                verified_equity=float(recon["equity"]),
+                is_margin_approved=is_margin_approved,
+            )
+            adapter.config = BotConfig(stage=TradingStage.LIVE, mode=requested_mode)
         token_status = adapter.get_token_status()
-    except (LiveStageLockedError, ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+    except (
+        LiveStageLockedError,
+        ModeSwitchDeniedError,
+        ValueError,
+        FileNotFoundError,
+        RuntimeError,
+        OSError,
+    ) as exc:
         print(f"Live trading blocked: {exc}", file=sys.stderr)
         return 1
 
     print(
-        f"Live adapter reconciled: equity=${recon['equity']:,.2f}, "
+        f"Live adapter reconciled ({guard.mode.value}): equity=${recon['equity']:,.2f}, "
         f"settled_cash=${recon['settled_cash']:,.2f}, "
         f"token_refresh_warning={token_status.refresh_warning if token_status else 'unknown'}"
     )
     return 0
 
 
-def _run_kill(args: argparse.Namespace) -> int:
-    data_dir = Path(args.data_dir)
-    target = args.target
+def _rehydrate_paper_adapter(
+    data_dir: Path,
+    equity: float,
+    mode: AccountMode,
+) -> tuple[SimulatedPaperAdapter, dict[str, Any] | None]:
+    paper_state = _read_json_if_exists(data_dir / "paper_state.json")
+    resolved_mode = AccountMode((paper_state or {}).get("mode", mode.value))
+    cfg = BotConfig(stage=TradingStage.PAPER, mode=resolved_mode)
+    ledger = SettledCashLedger(data_dir / "paper_ledger.db", float(equity))
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=float(equity))
+    if resolved_mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
+        guard.set_mode(
+            AccountMode.OPTION_B_HIGH_TURNOVER_1X,
+            verified_equity=float(equity),
+            is_margin_approved=True,
+        )
+    adapter = SimulatedPaperAdapter(
+        cfg,
+        ledger,
+        guard,
+        explanation_store=_build_explanation_store(data_dir),
+        starting_equity=float(equity),
+    )
 
+    if paper_state:
+        for sym, raw_quote in (paper_state.get("last_quotes") or {}).items():
+            adapter.last_quotes[sym] = QuoteSnapshot.model_validate(raw_quote)
+        for sym, raw_pos in (paper_state.get("open_positions") or {}).items():
+            pos = PaperPosition.model_validate(raw_pos)
+            adapter.positions[sym] = pos
+            guard.acquire_symbol_lock(sym, pos.strategy)
+        for oid, raw_order in (paper_state.get("working_orders") or {}).items():
+            order = PaperOrder.model_validate(raw_order)
+            adapter.orders[oid] = order
+            adapter.working_orders[oid] = order
+            if order.side == "BUY":
+                guard.acquire_symbol_lock(order.symbol, order.strategy)
+
+    return adapter, paper_state
+
+
+def execute_kill_switch(
+    data_dir: Path,
+    target: str = "auto",
+    equity: float = 2000.0,
+    token_path: Path | None = None,
+    mode: AccountMode = AccountMode.OPTION_A_CASH_T1,
+) -> tuple[str, dict[str, Any]]:
+    """Execute emergency cancel-all-and-flatten against paper or guarded live adapter."""
+    now_utc = datetime.now(timezone.utc)
     if target == "live" or (
         target == "auto"
         and os.environ.get("LIVE_TRADING_CONFIRMED", "").strip().lower() == "true"
         and os.environ.get("SCHWAB_APP_KEY", "").strip()
     ):
-        cfg = BotConfig(stage=TradingStage.LIVE)
-        ledger = SettledCashLedger(data_dir / "live_ledger.db", float(args.equity))
-        guard = RiskGuard(cfg, ledger, start_of_day_equity=float(args.equity))
+        cfg = BotConfig(stage=TradingStage.LIVE, mode=mode)
+        ledger = SettledCashLedger(data_dir / "live_ledger.db", float(equity))
+        guard = RiskGuard(cfg, ledger, start_of_day_equity=float(equity))
         grad_data = _read_json_if_exists(data_dir / "paper_graduation.json")
         paper_graduated = bool(grad_data and grad_data.get("passed") is True)
-        try:
-            token_path = (
-                Path(args.token_path)
-                if args.token_path
-                else data_dir / "schwab_token.json"
-            )
-            client = create_schwab_client_from_env(os.environ, token_path)
-            adapter = SchwabLiveAdapter(
-                config=cfg,
-                ledger=ledger,
-                risk_guard=guard,
-                client=client,
-                env=os.environ,
-                paper_graduated=paper_graduated,
-                explanation_store=_build_explanation_store(data_dir),
-                token_path=token_path,
-            )
-            now_utc = datetime.now(timezone.utc)
-            res = adapter.cancel_all_and_flatten(
-                lambda sym: QuoteSnapshot(
-                    symbol=sym,
-                    venue="NASDAQ",
-                    bid=1.0,
-                    ask=1.01,
-                    bid_size=100,
-                    ask_size=100,
-                    ts_utc=now_utc,
-                )
-            )
-        except Exception as exc:
-            print(f"Live kill switch failed: {exc}", file=sys.stderr)
-            return 1
-
+        resolved_token = token_path if token_path is not None else data_dir / "schwab_token.json"
+        client = create_schwab_client_from_env(os.environ, resolved_token)
+        adapter = SchwabLiveAdapter(
+            config=cfg,
+            ledger=ledger,
+            risk_guard=guard,
+            client=client,
+            env=os.environ,
+            paper_graduated=paper_graduated,
+            explanation_store=_build_explanation_store(data_dir),
+            token_path=resolved_token,
+        )
+        res = adapter.cancel_all_and_flatten(lambda sym: adapter.get_quote(sym))
         _write_json(
             data_dir / "kill_switch.json",
-            {"triggered_at": now_utc.isoformat(), "target": "live", "result": res},
+            {
+                "triggered_at": now_utc.isoformat(),
+                "active": True,
+                "target": "live",
+                "result": res,
+            },
         )
-        print(f"Live Kill Switch executed: {res}")
-        return 0
+        return "live", res
 
-    cfg = BotConfig(stage=TradingStage.PAPER)
-    ledger = SettledCashLedger(data_dir / "paper_ledger.db", float(args.equity))
-    guard = RiskGuard(cfg, ledger, start_of_day_equity=float(args.equity))
-    paper_adapter = SimulatedPaperAdapter(
-        cfg,
-        ledger,
-        guard,
-        explanation_store=_build_explanation_store(data_dir),
-        starting_equity=float(args.equity),
-    )
-    now_utc = datetime.now(timezone.utc)
-    res = paper_adapter.cancel_all_and_flatten(
-        lambda sym: QuoteSnapshot(
-            symbol=sym,
-            venue="NASDAQ",
-            bid=6.50,
-            ask=6.52,
-            bid_size=100,
-            ask_size=100,
-            ts_utc=now_utc,
+    paper_adapter, paper_state = _rehydrate_paper_adapter(data_dir, float(equity), mode)
+
+    def _paper_quote_for_symbol(sym: str) -> QuoteSnapshot:
+        quote = paper_adapter.last_quotes.get(sym)
+        if quote is not None and quote.bid > 0.0:
+            return quote
+        pos = paper_adapter.positions.get(sym)
+        if pos is not None and pos.last_price > 0.0:
+            return QuoteSnapshot(
+                symbol=sym,
+                venue=pos.venue or "UNKNOWN",
+                bid=pos.last_price,
+                ask=pos.last_price,
+                bid_size=100,
+                ask_size=100,
+                ts_utc=now_utc,
+            )
+        raise ValueError(f"Missing persisted L1 quote for open paper position {sym}")
+
+    res = paper_adapter.cancel_all_and_flatten(_paper_quote_for_symbol)
+    if paper_state is not None:
+        _write_json(
+            data_dir / "paper_state.json",
+            _serialize_paper_state(
+                strategy=str(paper_state.get("strategy", "unknown")),
+                symbol=str(paper_state.get("symbol", "")),
+                mode=paper_adapter.risk_guard.mode,
+                adapter=paper_adapter,
+                halted=True,
+            ),
         )
-    )
     _write_json(
         data_dir / "kill_switch.json",
-        {"triggered_at": now_utc.isoformat(), "target": "paper", "result": res},
+        {
+            "triggered_at": now_utc.isoformat(),
+            "active": True,
+            "target": "paper",
+            "result": res,
+        },
     )
-    print(f"Paper Kill Switch executed: {res}")
+    return "paper", res
+
+
+def _run_kill(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir)
+    token_path = Path(args.token_path) if args.token_path else None
+    try:
+        resolved_target, res = execute_kill_switch(
+            data_dir=data_dir,
+            target=args.target,
+            equity=float(args.equity),
+            token_path=token_path,
+        )
+    except Exception as exc:
+        print(f"Kill switch failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"{resolved_target.capitalize()} Kill Switch executed: {res}")
+    if res.get("failed_symbols") or res.get("cancel_errors"):
+        print(
+            f"Kill switch reported errors/unflattened symbols: {res}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -660,6 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_paper.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
     p_live = sub.add_parser("live", help="Start guarded Stage 3 Charles Schwab live session")
+    p_live.add_argument("--stage", choices=["paper", "live"], default="paper")
     p_live.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
     p_live.add_argument("--equity", type=float, default=2000.0)
     p_live.add_argument("--mode", choices=[m.value for m in AccountMode], default=AccountMode.OPTION_A_CASH_T1.value)

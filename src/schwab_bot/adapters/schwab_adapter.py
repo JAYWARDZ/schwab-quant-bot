@@ -239,6 +239,36 @@ def inspect_schwab_token(
     )
 
 
+_EXCHANGE_CODE_MAP: dict[str, str] = {
+    "Q": "NASDAQ",
+    "NASD": "NASDAQ",
+    "NASDAQ": "NASDAQ",
+    "N": "NYSE",
+    "NYSE": "NYSE",
+    "P": "ARCA",
+    "ARCX": "ARCA",
+    "ARCA": "ARCA",
+    "A": "AMEX",
+    "ASE": "AMEX",
+    "AMEX": "AMEX",
+    "Z": "BATS",
+    "BATS": "BATS",
+    "V": "IEX",
+    "IEX": "IEX",
+    "U": "OTC",
+    "OTCM": "OTC",
+    "OTC": "OTC",
+    "PINX": "OTC",
+}
+
+
+def _normalize_schwab_venue(raw_venue: Any) -> str:
+    cleaned = str(raw_venue or "").strip().upper()
+    if not cleaned:
+        return "UNKNOWN"
+    return _EXCHANGE_CODE_MAP.get(cleaned, cleaned)
+
+
 class SchwabPyClientBridge:
     """Adapts a live schwab-py Client (httpx responses & account hashes) to SchwabClientProtocol."""
 
@@ -250,6 +280,7 @@ class SchwabPyClientBridge:
     ) -> None:
         self.raw_client = raw_client
         self.account_hash = account_hash or self._resolve_account_hash(account_number)
+        self._last_account_type: str | None = None
 
     @property
     def token_metadata(self) -> Any:
@@ -407,6 +438,7 @@ class SchwabPyClientBridge:
         sa = data.get("securitiesAccount", data)
         balances = sa.get("currentBalances", sa.get("initialBalances", {})) or {}
         account_type = str(sa.get("type", "CASH")).upper()
+        self._last_account_type = account_type
 
         if account_type == "CASH":
             if balances.get("settledFunds") is not None:
@@ -438,6 +470,63 @@ class SchwabPyClientBridge:
             "settled_cash": float(settled_raw or 0.0),
             "equity": float(equity_raw or 0.0),
         }
+
+    def is_margin_approved(self) -> bool:
+        """Return True when the linked Schwab account is verified as MARGIN."""
+        if self._last_account_type is None:
+            self.get_account_balances()
+        return self._last_account_type == "MARGIN"
+
+    def get_quote(self, symbol: str) -> QuoteSnapshot:
+        """Fetch live L1 NBBO quote for ``symbol`` from Schwab market data endpoint."""
+        sym = symbol.strip().upper()
+        if not sym:
+            raise ValueError("symbol cannot be empty")
+        resp = self.raw_client.get_quote(sym)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        entry = data.get(sym, data) if isinstance(data, Mapping) else {}
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"Malformed Schwab quote response for {sym}")
+        quote_block = entry.get("quote", entry)
+        ref_block = entry.get("reference", {})
+        if not isinstance(quote_block, Mapping):
+            raise ValueError(f"Malformed quote payload for {sym}")
+
+        bid = float(quote_block.get("bidPrice") or quote_block.get("bid") or 0.0)
+        ask = float(quote_block.get("askPrice") or quote_block.get("ask") or 0.0)
+        if bid <= 0.0 or ask <= 0.0 or ask < bid:
+            raise ValueError(
+                f"Invalid or missing live L1 quote for {sym}: bid={bid}, ask={ask}"
+            )
+        bid_size = max(1, int(quote_block.get("bidSize") or quote_block.get("bid_size") or 100))
+        ask_size = max(1, int(quote_block.get("askSize") or quote_block.get("ask_size") or 100))
+
+        raw_venue = None
+        if isinstance(ref_block, Mapping):
+            raw_venue = ref_block.get("exchangeName") or ref_block.get("exchange")
+        if not raw_venue:
+            raw_venue = quote_block.get("exchange") or entry.get("exchange")
+        venue = _normalize_schwab_venue(raw_venue)
+
+        raw_ts = quote_block.get("quoteTime")
+        if raw_ts is not None:
+            ts_val = float(raw_ts)
+            if ts_val > 1e12:
+                ts_val /= 1000.0
+            ts_utc = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+        else:
+            ts_utc = datetime.now(timezone.utc)
+
+        return QuoteSnapshot(
+            symbol=sym,
+            venue=venue,
+            bid=bid,
+            ask=ask,
+            bid_size=bid_size,
+            ask_size=ask_size,
+            ts_utc=ts_utc,
+        )
 
 
 def create_schwab_client_from_env(
@@ -601,6 +690,22 @@ class SchwabLiveAdapter:
         if hasattr(self.client, "token_metadata") or hasattr(self.client, "token_age"):
             return inspect_schwab_token(self.client, now_epoch=now_epoch)
         return None
+
+    def get_quote(self, symbol: str) -> QuoteSnapshot:
+        """Fetch and validate a live L1 QuoteSnapshot via the rate-paced Schwab client."""
+        sym = symbol.strip().upper()
+        raw = self._call_client("get_quote", sym)
+        if isinstance(raw, QuoteSnapshot):
+            quote = raw
+        elif isinstance(raw, Mapping):
+            quote = QuoteSnapshot.model_validate(raw)
+        else:
+            raise ValueError(f"Unsupported quote payload for {sym}: {type(raw).__name__}")
+        if quote.bid <= 0.0 or quote.ask <= 0.0 or quote.ask < quote.bid:
+            raise ValueError(
+                f"Invalid live L1 quote for {sym}: bid={quote.bid}, ask={quote.ask}"
+            )
+        return quote
 
     def reconcile_account(self, as_of: date) -> dict[str, float]:
         """Sync settled cash, open orders, positions, and equity from Schwab."""
