@@ -14,7 +14,7 @@ from schwab_bot.adapters.paper_adapter import (
     evaluate_paper_graduation,
 )
 from schwab_bot.adapters.schwab_adapter import SchwabTokenStatus, inspect_schwab_token
-from schwab_bot.cli import default_synthetic_snapshots, execute_kill_switch
+from schwab_bot.cli import clear_kill_switch, default_synthetic_snapshots, execute_kill_switch
 from schwab_bot.config import AccountMode, BotConfig
 from schwab_bot.data.feeds import HistoricalDataLoader
 from schwab_bot.data.watchlist import DailyScanner, WatchlistStore
@@ -299,12 +299,23 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
 
     st.divider()
     st.error("Emergency Kill Switch: cancels all working orders/stops and flattens positions.")
-    kill_target = st.selectbox(
+    kill_col1, kill_col2, kill_col3 = st.columns(3)
+    kill_target = kill_col1.selectbox(
         "Kill Switch Target",
         options=["auto", "paper", "live"],
         index=0,
         key="kill_target_select",
     )
+    kill_account_hash = kill_col2.text_input(
+        "Schwab Account Hash (optional)",
+        value=os.environ.get("SCHWAB_ACCOUNT_HASH", ""),
+        key="kill_account_hash",
+    ).strip() or None
+    kill_account_number = kill_col3.text_input(
+        "Schwab Account Number (optional)",
+        value=os.environ.get("SCHWAB_ACCOUNT_NUMBER", ""),
+        key="kill_account_number",
+    ).strip() or None
     if st.button("TRIGGER EMERGENCY KILL SWITCH", type="primary", key="btn_kill_switch"):
         try:
             resolved_target, res = execute_kill_switch(
@@ -312,6 +323,8 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
                 target=kill_target,
                 equity=float(starting_equity),
                 mode=config.mode,
+                account_hash=kill_account_hash,
+                account_number=kill_account_number,
             )
             if res.get("failed_symbols") or res.get("cancel_errors"):
                 st.error(f"{resolved_target.capitalize()} Kill Switch reported errors: {res}")
@@ -319,6 +332,13 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
                 st.warning(f"{resolved_target.capitalize()} Kill Switch executed: {res}")
         except Exception as exc:
             st.error(f"Kill Switch failed: {exc}")
+
+    kill_state = _read_json(data_dir / "kill_switch.json")
+    if kill_state and kill_state.get("active") is True:
+        st.warning("Kill Switch is currently ACTIVE. Clear/acknowledge below before resuming.")
+        if st.button("Acknowledge & Reset Kill Switch", key="btn_reset_kill_switch"):
+            clear_kill_switch(data_dir)
+            st.success("Kill Switch / paper halt state cleared.")
 
 
 def run_dashboard() -> None:

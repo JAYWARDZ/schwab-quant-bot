@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -124,6 +125,54 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _build_explanation_store(data_dir: Path) -> ExplanationStore:
     return ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
+
+
+def _active_halt_reason(data_dir: Path, include_paper_state: bool = False) -> str | None:
+    kill_payload = _read_json_if_exists(data_dir / "kill_switch.json")
+    if kill_payload and kill_payload.get("active") is True:
+        return (
+            "Emergency kill switch is active in kill_switch.json "
+            "(run 'bot kill --reset' or pass '--reset-kill-switch' to resume)"
+        )
+    if include_paper_state:
+        paper_state = _read_json_if_exists(data_dir / "paper_state.json")
+        if paper_state and paper_state.get("halted") is True:
+            return (
+                "Paper session is halted in paper_state.json "
+                "(run 'bot kill --reset' or pass '--reset-kill-switch' to resume)"
+            )
+    return None
+
+
+def clear_kill_switch(data_dir: Path) -> None:
+    """Acknowledge and clear active emergency kill-switch / paper halt state."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    kill_path = data_dir / "kill_switch.json"
+    kill_payload = _read_json_if_exists(kill_path)
+    if kill_payload is not None and kill_payload.get("active") is True:
+        kill_payload["active"] = False
+        kill_payload["cleared_at"] = now_iso
+        _write_json(kill_path, kill_payload)
+
+    state_path = data_dir / "paper_state.json"
+    paper_state = _read_json_if_exists(state_path)
+    if paper_state is not None and paper_state.get("halted") is True:
+        paper_state["halted"] = False
+        paper_state["resumed_at"] = now_iso
+        _write_json(state_path, paper_state)
+
+
+def _marketable_buy_limit(ask: float) -> float:
+    """Round an ask price up to the valid tick (>=1.00: $0.01, <1.00: $0.0001)."""
+    if ask <= 0.0:
+        raise ValueError(f"ask price must be positive (got {ask})")
+    if ask >= 1.0:
+        tick = 0.01
+        decimals = 2
+    else:
+        tick = 0.0001
+        decimals = 4
+    return round(math.ceil((ask - 1e-12) / tick) * tick, decimals)
 
 
 def _kill_switch_triggered_since(data_dir: Path, since_utc: datetime) -> bool:
@@ -334,6 +383,13 @@ def _run_verify(args: argparse.Namespace) -> int:
 
 def _run_paper(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
+    if getattr(args, "reset_kill_switch", False):
+        clear_kill_switch(data_dir)
+    halt_reason = _active_halt_reason(data_dir, include_paper_state=True)
+    if halt_reason is not None:
+        print(f"Paper trading blocked: {halt_reason}", file=sys.stderr)
+        return 1
+
     days_req = max(1, int(args.days))
     cfg = BotConfig(stage=TradingStage.PAPER, mode=AccountMode(args.mode))
     strategy_cls = STRATEGY_REGISTRY.get(args.strategy)
@@ -422,7 +478,7 @@ def _run_paper(args: argparse.Namespace) -> int:
 
         bar_ts = row["ts_utc"].to_pydatetime()
         et_dt = bar_ts.astimezone(_ET_TZ)
-        seen_days.add(et_dt.date())
+        et_date = et_dt.date()
         quote = QuoteSnapshot(
             symbol=sym,
             venue=str(row.get("venue") or args.venue),
@@ -433,6 +489,12 @@ def _run_paper(args: argparse.Namespace) -> int:
             ts_utc=bar_ts,
         )
         adapter.on_quote(quote)
+        if et_date not in seen_days:
+            if seen_days:
+                guard.start_of_day_equity = max(
+                    1e-6, float(adapter.get_account_snapshot()["equity"])
+                )
+            seen_days.add(et_date)
         pos = adapter.positions.get(sym)
 
         if pos is not None and active_target_px is None and pending_target_move > 0.0:
@@ -480,17 +542,18 @@ def _run_paper(args: argparse.Namespace) -> int:
         if pos is None and not adapter.working_orders and et_dt.time() < eod_time:
             sig_row = sig_df.iloc[idx]
             if bool(sig_row["enter_long"]):
+                buy_limit = _marketable_buy_limit(quote.ask)
                 if cfg.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
                     equity_now = adapter.get_account_snapshot()["equity"]
-                    if equity_now >= cfg.min_slot_notional and quote.ask > 0.0:
+                    if equity_now >= cfg.min_slot_notional and buy_limit > 0.0:
                         active_slots = max(
                             1, min(cfg.target_slots, int(equity_now // cfg.min_slot_notional))
                         )
-                        shares_to_buy = int((equity_now / active_slots) // quote.ask)
+                        shares_to_buy = int((equity_now / active_slots) // buy_limit)
                     else:
                         shares_to_buy = 0
                 else:
-                    alloc = ledger.compute_slot_allocation(et_dt.date(), quote.ask, cfg)
+                    alloc = ledger.compute_slot_allocation(et_dt.date(), buy_limit, cfg)
                     shares_to_buy = alloc.shares
                 if shares_to_buy >= 1:
                     order_seq += 1
@@ -503,7 +566,7 @@ def _run_paper(args: argparse.Namespace) -> int:
                             strategy=args.strategy,
                             side="BUY",
                             shares=shares_to_buy,
-                            limit_price=round(quote.ask, 2),
+                            limit_price=buy_limit,
                             target_move_per_share=pending_target_move,
                             quote=quote,
                             now_utc=bar_ts,
@@ -538,6 +601,9 @@ def _run_paper(args: argparse.Namespace) -> int:
             halted=halted,
         ),
     )
+    if halted:
+        print("Paper simulation halted by emergency kill switch.", file=sys.stderr)
+        return 1
     print(
         f"Paper simulation complete ({days_completed} day(s), {len(adapter.completed_trades)} trade(s)): "
         f"{report.summary}"
@@ -554,6 +620,12 @@ def _run_live(args: argparse.Namespace) -> int:
         return 1
 
     data_dir = Path(args.data_dir)
+    if getattr(args, "reset_kill_switch", False):
+        clear_kill_switch(data_dir)
+    halt_reason = _active_halt_reason(data_dir, include_paper_state=False)
+    if halt_reason is not None:
+        print(f"Live trading blocked: {halt_reason}", file=sys.stderr)
+        return 1
     requested_mode = AccountMode(args.mode)
     cfg = BotConfig(stage=TradingStage.LIVE, mode=AccountMode.OPTION_A_CASH_T1)
     ledger = SettledCashLedger(
@@ -666,6 +738,8 @@ def execute_kill_switch(
     equity: float = 2000.0,
     token_path: Path | None = None,
     mode: AccountMode = AccountMode.OPTION_A_CASH_T1,
+    account_hash: str | None = None,
+    account_number: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Execute emergency cancel-all-and-flatten against paper or guarded live adapter."""
     now_utc = datetime.now(timezone.utc)
@@ -680,7 +754,22 @@ def execute_kill_switch(
         grad_data = _read_json_if_exists(data_dir / "paper_graduation.json")
         paper_graduated = bool(grad_data and grad_data.get("passed") is True)
         resolved_token = token_path if token_path is not None else data_dir / "schwab_token.json"
-        client = create_schwab_client_from_env(os.environ, resolved_token)
+        resolved_hash = (
+            account_hash
+            if account_hash is not None
+            else (os.environ.get("SCHWAB_ACCOUNT_HASH", "").strip() or None)
+        )
+        resolved_number = (
+            account_number
+            if account_number is not None
+            else (os.environ.get("SCHWAB_ACCOUNT_NUMBER", "").strip() or None)
+        )
+        client = create_schwab_client_from_env(
+            os.environ,
+            resolved_token,
+            account_hash=resolved_hash,
+            account_number=resolved_number,
+        )
         adapter = SchwabLiveAdapter(
             config=cfg,
             ledger=ledger,
@@ -689,7 +778,7 @@ def execute_kill_switch(
             env=os.environ,
             paper_graduated=paper_graduated,
             explanation_store=_build_explanation_store(data_dir),
-            token_path=resolved_token,
+            token_path=resolved_token if resolved_token.exists() else None,
         )
         res = adapter.cancel_all_and_flatten(lambda sym: adapter.get_quote(sym))
         _write_json(
@@ -748,6 +837,10 @@ def execute_kill_switch(
 
 def _run_kill(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
+    if getattr(args, "reset", False):
+        clear_kill_switch(data_dir)
+        print("Emergency kill switch / paper halt cleared.")
+        return 0
     token_path = Path(args.token_path) if args.token_path else None
     try:
         resolved_target, res = execute_kill_switch(
@@ -755,6 +848,8 @@ def _run_kill(args: argparse.Namespace) -> int:
             target=args.target,
             equity=float(args.equity),
             token_path=token_path,
+            account_hash=getattr(args, "account_hash", None),
+            account_number=getattr(args, "account_number", None),
         )
     except Exception as exc:
         print(f"Kill switch failed: {exc}", file=sys.stderr)
@@ -847,6 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_paper.add_argument("--equity", type=float, default=2000.0)
     p_paper.add_argument("--mode", choices=[m.value for m in AccountMode], default=AccountMode.OPTION_A_CASH_T1.value)
     p_paper.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+    p_paper.add_argument("--reset-kill-switch", action="store_true")
 
     p_live = sub.add_parser("live", help="Start guarded Stage 3 Charles Schwab live session")
     p_live.add_argument("--stage", choices=["paper", "live"], default="paper")
@@ -856,12 +952,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--token-path", default=None)
     p_live.add_argument("--account-hash", default=None)
     p_live.add_argument("--account-number", default=None)
+    p_live.add_argument("--reset-kill-switch", action="store_true")
 
     p_kill = sub.add_parser("kill", help="Emergency Kill Switch: cancel all orders and flatten")
     p_kill.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
     p_kill.add_argument("--target", choices=["auto", "paper", "live"], default="auto")
     p_kill.add_argument("--token-path", default=None)
     p_kill.add_argument("--equity", type=float, default=2000.0)
+    p_kill.add_argument("--account-hash", default=None)
+    p_kill.add_argument("--account-number", default=None)
+    p_kill.add_argument("--reset", action="store_true")
 
     p_ui = sub.add_parser("ui", help="Launch 5-view local Streamlit explainer dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")

@@ -801,3 +801,352 @@ def test_paper_kill_switch_succeeds_for_option_b_with_default_equity_or_sub_pdt_
     kill_no_snap = json.loads((dir_no_snap / "kill_switch.json").read_text(encoding="utf-8"))
     assert kill_no_snap["active"] is True
     assert kill_no_snap["result"]["flattened_symbols"] == ["XYZ"]
+
+
+def test_active_kill_switch_blocks_paper_and_live_until_explicit_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps({"passed": True, "trading_days_completed": 5, "weekly_net_pnl": 50.0}),
+        encoding="utf-8",
+    )
+
+    class _MockLiveClient:
+        def get_account_balances(self) -> dict[str, float]:
+            return {"settled_cash": 2000.0, "equity": 2000.0}
+
+        def get_open_orders(self) -> list[dict]:
+            return []
+
+        def get_positions(self) -> list[dict]:
+            return []
+
+    monkeypatch.setattr(
+        "schwab_bot.cli.create_schwab_client_from_env",
+        lambda env, token_path, account_hash=None, account_number=None: _MockLiveClient(),
+    )
+
+    assert main(["kill", "--target", "paper", "--data-dir", str(tmp_path)]) == 0
+    assert (
+        main(["paper", "--symbol", "XYZ", "--source", "synthetic", "--days", "1", "--data-dir", str(tmp_path)])
+        != 0
+    )
+    assert main(["live", "--stage", "live", "--data-dir", str(tmp_path)]) != 0
+
+    # Explicit reset clears kill_switch.json and allows both live and paper again
+    assert main(["kill", "--reset", "--data-dir", str(tmp_path)]) == 0
+    kill_data = json.loads((tmp_path / "kill_switch.json").read_text(encoding="utf-8"))
+    assert kill_data["active"] is False
+
+    assert main(["live", "--stage", "live", "--data-dir", str(tmp_path)]) == 0
+    assert (
+        main(["paper", "--symbol", "XYZ", "--source", "synthetic", "--days", "1", "--data-dir", str(tmp_path)])
+        == 0
+    )
+
+    # Re-trigger kill_switch.json and verify --reset-kill-switch on live also resumes
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps({"passed": True, "trading_days_completed": 5, "weekly_net_pnl": 50.0}),
+        encoding="utf-8",
+    )
+    assert main(["kill", "--target", "paper", "--data-dir", str(tmp_path)]) == 0
+    assert main(["live", "--stage", "live", "--data-dir", str(tmp_path)]) != 0
+    assert main(["live", "--stage", "live", "--reset-kill-switch", "--data-dir", str(tmp_path)]) == 0
+
+    # Halted paper_state.json alone must also block paper until reset
+    state_path = tmp_path / "paper_state.json"
+    state_obj = json.loads(state_path.read_text(encoding="utf-8"))
+    state_obj["halted"] = True
+    state_path.write_text(json.dumps(state_obj), encoding="utf-8")
+    assert (
+        main(["paper", "--symbol", "XYZ", "--source", "synthetic", "--days", "1", "--data-dir", str(tmp_path)])
+        != 0
+    )
+    assert (
+        main(
+            [
+                "paper",
+                "--symbol",
+                "XYZ",
+                "--source",
+                "synthetic",
+                "--days",
+                "1",
+                "--reset-kill-switch",
+                "--data-dir",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+
+
+def test_kill_forwards_account_hash_and_account_number_for_multi_account_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    (tmp_path / "paper_graduation.json").write_text(
+        json.dumps({"passed": True, "trading_days_completed": 5, "weekly_net_pnl": 50.0}),
+        encoding="utf-8",
+    )
+    captured_kwargs: list[dict[str, object]] = []
+
+    class _MockClient:
+        def get_open_orders(self) -> list[dict]:
+            return []
+
+        def get_positions(self) -> list[dict]:
+            return []
+
+        def get_account_balances(self) -> dict[str, float]:
+            return {"settled_cash": 2000.0, "equity": 2000.0}
+
+    def _capturing_factory(env, token_path, account_hash=None, account_number=None):
+        captured_kwargs.append({"account_hash": account_hash, "account_number": account_number})
+        return _MockClient()
+
+    monkeypatch.setattr("schwab_bot.cli.create_schwab_client_from_env", _capturing_factory)
+
+    rc = main(
+        [
+            "kill",
+            "--target",
+            "live",
+            "--account-hash",
+            "HASH-2",
+            "--account-number",
+            "9990002",
+            "--data-dir",
+            str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    assert captured_kwargs == [{"account_hash": "HASH-2", "account_number": "9990002"}]
+
+
+def test_paper_entry_limit_preserves_subdollar_4dp_and_rounds_up_subpenny_within_1x_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import pandas as pd
+    from schwab_bot.strategies import STRATEGY_REGISTRY, StrategyMeta
+
+    class _OneShotStrategy:
+        @classmethod
+        def meta(cls) -> StrategyMeta:
+            return StrategyMeta(
+                name="_oneshot",
+                display_name="OneShot",
+                archetype="test",
+                plain_english_guide="test",
+                default_params={},
+                param_grid={},
+            )
+
+        @classmethod
+        def evaluate_signals_df(cls, df: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:
+            n = len(df)
+            return pd.DataFrame(
+                {
+                    "enter_long": [i == 0 for i in range(n)],
+                    "exit_long": [False] * n,
+                    "reason": ["entry" if i == 0 else "" for i in range(n)],
+                    "target_move_per_share": [0.10] * n,
+                    "stop_pct": [0.0] * n,
+                },
+                index=df.index,
+            )
+
+    monkeypatch.setitem(STRATEGY_REGISTRY, "vwap_pullback", _OneShotStrategy)
+
+    def _make_bars(bid: float, ask: float) -> pd.DataFrame:
+        t0 = datetime(2026, 9, 1, 14, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 9, 1, 19, 56, tzinfo=timezone.utc)
+        return pd.DataFrame(
+            [
+                {
+                    "ts_utc": t0,
+                    "open": bid,
+                    "high": ask,
+                    "low": bid,
+                    "close": ask,
+                    "volume": 100_000,
+                    "bid": bid,
+                    "ask": ask,
+                    "bid_size": 1000,
+                    "ask_size": 1000,
+                    "venue": "NASDAQ",
+                },
+                {
+                    "ts_utc": t1,
+                    "open": bid + 0.02,
+                    "high": ask + 0.02,
+                    "low": bid + 0.02,
+                    "close": bid + 0.02,
+                    "volume": 100_000,
+                    "bid": bid + 0.02,
+                    "ask": ask + 0.02,
+                    "bid_size": 1000,
+                    "ask_size": 1000,
+                    "venue": "NASDAQ",
+                },
+            ]
+        )
+
+    # Case 1: Sub-dollar ask 0.4532 must keep 4 decimals and fill immediately (not round down to 0.45)
+    d1 = tmp_path / "subdollar"
+    monkeypatch.setattr(
+        "schwab_bot.cli._load_bars_for_cli",
+        lambda **kwargs: _make_bars(0.4530, 0.4532),
+    )
+    assert main(["paper", "--symbol", "SUB", "--days", "1", "--equity", "2000", "--data-dir", str(d1)]) == 0
+    state1 = json.loads((d1 / "paper_state.json").read_text(encoding="utf-8"))
+    assert state1["scorecard"]["weeks"][0]["trades"] == 1
+    ev1 = ExplanationStore(d1 / "explanations.db", d1 / "explanations.jsonl").query(symbol="SUB", limit=10)
+    entry1 = [e for e in ev1 if e.event_type == DecisionEventType.ENTRY_FILLED]
+    assert len(entry1) == 1
+    assert entry1[0].limit_price == pytest.approx(0.4532)
+
+    # Case 2: Sub-penny >= $1.00 ask 6.804 must round up to 6.81 so it crosses immediately
+    d2 = tmp_path / "subpenny"
+    monkeypatch.setattr(
+        "schwab_bot.cli._load_bars_for_cli",
+        lambda **kwargs: _make_bars(6.800, 6.804),
+    )
+    assert main(["paper", "--symbol", "PEN", "--days", "1", "--equity", "2000", "--data-dir", str(d2)]) == 0
+    state2 = json.loads((d2 / "paper_state.json").read_text(encoding="utf-8"))
+    assert state2["scorecard"]["weeks"][0]["trades"] == 1
+
+    # Case 3: Sub-dollar 0.506 under Option B ($26,000) and tight single-slot $200 equity stays at 0.5060 (within 1.0x cap)
+    d3 = tmp_path / "optb_sub"
+    monkeypatch.setattr(
+        "schwab_bot.cli._load_bars_for_cli",
+        lambda **kwargs: _make_bars(0.5055, 0.5060),
+    )
+    assert (
+        main(
+            [
+                "paper",
+                "--symbol",
+                "SUBB",
+                "--days",
+                "1",
+                "--equity",
+                "26000",
+                "--mode",
+                AccountMode.OPTION_B_HIGH_TURNOVER_1X.value,
+                "--data-dir",
+                str(d3),
+            ]
+        )
+        == 0
+    )
+    ev3 = ExplanationStore(d3 / "explanations.db", d3 / "explanations.jsonl").query(symbol="SUBB", limit=10)
+    entry3 = [e for e in ev3 if e.event_type == DecisionEventType.ENTRY_FILLED]
+    assert len(entry3) == 1
+    assert entry3[0].limit_price == pytest.approx(0.5060)
+
+    d4 = tmp_path / "tight_200"
+    assert main(["paper", "--symbol", "TIGHT", "--days", "1", "--equity", "200", "--data-dir", str(d4)]) == 0
+    state4 = json.loads((d4 / "paper_state.json").read_text(encoding="utf-8"))
+    assert state4["scorecard"]["weeks"][0]["trades"] == 1
+
+
+def test_paper_resets_start_of_day_equity_across_trading_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import pandas as pd
+    from schwab_bot.strategies import STRATEGY_REGISTRY, StrategyMeta
+
+    class _TwoDayStrategy:
+        @classmethod
+        def meta(cls) -> StrategyMeta:
+            return StrategyMeta(
+                name="_twoday",
+                display_name="TwoDay",
+                archetype="test",
+                plain_english_guide="test",
+                default_params={},
+                param_grid={},
+            )
+
+        @classmethod
+        def evaluate_signals_df(cls, df: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:
+            n = len(df)
+            # Enter on bar 0 (Day 1) and bar 2 (Day 2)
+            return pd.DataFrame(
+                {
+                    "enter_long": [i in (0, 2) for i in range(n)],
+                    "exit_long": [False] * n,
+                    "reason": ["entry"] * n,
+                    "target_move_per_share": [0.10] * n,
+                    "stop_pct": [0.0] * n,
+                },
+                index=df.index,
+            )
+
+    monkeypatch.setitem(STRATEGY_REGISTRY, "vwap_pullback", _TwoDayStrategy)
+
+    # Day 1: Buy @ 5.00, EOD sell @ 6.00 (+$40 profit on $200 slot -> equity grows to $2040)
+    # Day 2: Open bar drops equity? Wait: simulate Day 2 entry + check RiskGuard.start_of_day_equity updated!
+    bars = pd.DataFrame(
+        [
+            {
+                "ts_utc": datetime(2026, 9, 1, 14, 0, tzinfo=timezone.utc),
+                "open": 5.00,
+                "high": 5.02,
+                "low": 4.99,
+                "close": 5.00,
+                "volume": 100_000,
+                "bid": 4.99,
+                "ask": 5.00,
+                "bid_size": 500,
+                "ask_size": 500,
+                "venue": "NASDAQ",
+            },
+            {
+                "ts_utc": datetime(2026, 9, 1, 19, 56, tzinfo=timezone.utc),
+                "open": 6.00,
+                "high": 6.02,
+                "low": 5.99,
+                "close": 6.00,
+                "volume": 100_000,
+                "bid": 6.00,
+                "ask": 6.01,
+                "bid_size": 500,
+                "ask_size": 500,
+                "venue": "NASDAQ",
+            },
+            {
+                "ts_utc": datetime(2026, 9, 2, 14, 0, tzinfo=timezone.utc),
+                "open": 6.00,
+                "high": 6.02,
+                "low": 5.99,
+                "close": 6.00,
+                "volume": 100_000,
+                "bid": 5.99,
+                "ask": 6.00,
+                "bid_size": 500,
+                "ask_size": 500,
+                "venue": "NASDAQ",
+            },
+        ]
+    )
+    monkeypatch.setattr("schwab_bot.cli._load_bars_for_cli", lambda **kwargs: bars)
+
+    observed_sod: list[float] = []
+    from schwab_bot.engine.risk_guard import RiskGuard as _OrigRiskGuard
+
+    orig_eval = _OrigRiskGuard.evaluate_entry
+
+    def _spy_eval(self, *args, **kwargs):
+        observed_sod.append(self.start_of_day_equity)
+        return orig_eval(self, *args, **kwargs)
+
+    monkeypatch.setattr(_OrigRiskGuard, "evaluate_entry", _spy_eval)
+
+    rc = main(["paper", "--symbol", "XYZ", "--days", "2", "--equity", "2000", "--data-dir", str(tmp_path)])
+    assert rc == 0
+    assert len(observed_sod) == 2
+    assert observed_sod[0] == pytest.approx(2000.0)
+    assert observed_sod[1] > 2000.0  # Updated to Day 2 start-of-day equity (~2040.0)
