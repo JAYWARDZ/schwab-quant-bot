@@ -629,21 +629,18 @@ def _rehydrate_paper_adapter(
 ) -> tuple[SimulatedPaperAdapter, dict[str, Any] | None]:
     paper_state = _read_json_if_exists(data_dir / "paper_state.json")
     resolved_mode = AccountMode((paper_state or {}).get("mode", mode.value))
+    persisted_snap = (paper_state or {}).get("snapshot") or {}
+    raw_equity = persisted_snap.get("equity") or (paper_state or {}).get("equity") or equity
+    resolved_equity = float(raw_equity) if float(raw_equity) > 0.0 else float(equity)
     cfg = BotConfig(stage=TradingStage.PAPER, mode=resolved_mode)
-    ledger = SettledCashLedger(data_dir / "paper_ledger.db", float(equity))
-    guard = RiskGuard(cfg, ledger, start_of_day_equity=float(equity))
-    if resolved_mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
-        guard.set_mode(
-            AccountMode.OPTION_B_HIGH_TURNOVER_1X,
-            verified_equity=float(equity),
-            is_margin_approved=True,
-        )
+    ledger = SettledCashLedger(data_dir / "paper_ledger.db", resolved_equity)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=resolved_equity)
     adapter = SimulatedPaperAdapter(
         cfg,
         ledger,
         guard,
         explanation_store=_build_explanation_store(data_dir),
-        starting_equity=float(equity),
+        starting_equity=resolved_equity,
     )
 
     if paper_state:
