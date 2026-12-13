@@ -481,6 +481,8 @@ class StrategyCore:
         ts_utc: datetime,
         recv_ns: int,
     ) -> bool:
+        if not _is_valid_quote(quote):
+            return False
         open_qty = self._open_position_qty()
         et_dt = ts_utc.astimezone(_ET_TZ)
         et_sec = et_dt.hour * 3600 + et_dt.minute * 60 + et_dt.second

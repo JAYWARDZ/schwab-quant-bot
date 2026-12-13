@@ -566,3 +566,67 @@ def test_paper_adapter_scale_in_insufficient_cash_preserves_symbol_lock(tmp_path
     assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is False
 
 
+def test_paper_execution_port_single_owner_accounting_and_kill_switch_override(tmp_path: Path):
+    from datetime import date
+    from schwab_bot.adapters.paper_adapter import PaperExecutionPort
+    from schwab_bot.engine.strategy_core import StrategyCore
+    from schwab_bot.strategies.incremental import BarEvent, create_signal_engine
+
+    cfg = BotConfig(mode=AccountMode.OPTION_A_CASH_T1)
+    ledger = SettledCashLedger(tmp_path / "core_paper.db", initial_settled_cash=2000.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=2000.0)
+    store = ExplanationStore(tmp_path / "exp.db", tmp_path / "exp.jsonl")
+    adapter = SimulatedPaperAdapter(
+        cfg, ledger, guard, explanation_store=store, managed_by_core=True
+    )
+    port = PaperExecutionPort(adapter)
+    params = {"min_imbalance": 0.25, "min_vol_burst": 1.6, "vol_window": 10.0, "target_pct": 0.02, "stop_pct": 0.01, "max_hold_bars": 8.0}
+    core = StrategyCore(
+        symbol="XYZ",
+        venue="NASDAQ",
+        strategy_name="micro_momentum",
+        display_name="Micro-Momentum",
+        params=params,
+        bot_config=cfg,
+        signal_engine=create_signal_engine("micro_momentum", params, cfg.to_session_policy()),
+        execution_port=port,
+        risk_guard=guard,
+        explanation_store=store,
+    )
+    port.register_core(core)
+
+    base_ts = datetime(2026, 1, 5, 14, 35, tzinfo=timezone.utc)
+    for i in range(4):
+        ts = base_ts + timedelta(minutes=i)
+        q = QuoteSnapshot(
+            symbol="XYZ", venue="NASDAQ", bid=5.00, ask=5.01,
+            bid_size=800 if i == 3 else 100, ask_size=100, ts_utc=ts,
+        )
+        port.process_quote(q)
+        core.on_bar(
+            BarEvent.from_utc(
+                ts_utc=ts, open=5.00, high=5.02, low=4.99, close=5.01,
+                volume=1000.0 if i < 3 else 5000.0, bid=5.00, ask=5.01,
+                bid_size=800 if i == 3 else 100, ask_size=100, venue="NASDAQ",
+            )
+        )
+
+    # Filled once -> single ENTRY_FILLED explanation (no double logging, no double cash debit)
+    entries = [e for e in store.query(symbol="XYZ") if e.event_type == DecisionEventType.ENTRY_FILLED]
+    assert len(entries) == 1
+    filled_shares = entries[0].shares
+    assert filled_shares > 0
+    assert ledger.available_settled_cash(date(2026, 1, 5)) == pytest.approx(2000.0 - filled_shares * 5.01)
+
+    # Out-of-band kill switch flattens position, updates ledger, releases lock, and logs EXIT_EOD
+    res = adapter.cancel_all_and_flatten(
+        lambda s: QuoteSnapshot(symbol=s, venue="NASDAQ", bid=5.02, ask=5.03, bid_size=200, ask_size=200, ts_utc=base_ts + timedelta(minutes=10))
+    )
+    assert res["flattened_symbols"] == ["XYZ"]
+    assert guard.symbol_lock_owner("XYZ") is None
+    assert any(e.event_type == DecisionEventType.EXIT_EOD for e in store.query(symbol="XYZ"))
+    ledger.close()
+    store.close()
+
+
+

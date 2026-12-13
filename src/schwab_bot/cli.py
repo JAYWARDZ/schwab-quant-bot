@@ -18,6 +18,7 @@ import pandas as pd
 from schwab_bot.adapters.paper_adapter import (
     CompletedPaperTrade,
     GraduationReport,
+    PaperExecutionPort,
     PaperOrder,
     PaperPosition,
     SimulatedPaperAdapter,
@@ -38,9 +39,11 @@ from schwab_bot.engine.risk_guard import (
     OrderIntent,
     RiskGuard,
 )
+from schwab_bot.engine.strategy_core import StrategyCore
 from schwab_bot.explainability.models import ExplanationStore
 from schwab_bot.lab.sweeper import NautilusVerifier, VectorBTSweeper
 from schwab_bot.strategies import STRATEGY_REGISTRY
+from schwab_bot.strategies.incremental import BarEvent
 
 _ET_TZ = ZoneInfo("America/New_York")
 _DEFAULT_DATA_DIR = Path("data")
@@ -451,7 +454,9 @@ def _run_paper(args: argparse.Namespace) -> int:
         guard,
         explanation_store=store,
         starting_equity=float(args.equity),
+        managed_by_core=True,
     )
+    port = PaperExecutionPort(adapter)
 
     sym = args.symbol.strip().upper()
     params = dict(strategy_cls.meta().default_params)
@@ -470,25 +475,35 @@ def _run_paper(args: argparse.Namespace) -> int:
         if saved_best and isinstance(saved_best.get("params"), dict):
             params.update({str(k): float(v) for k, v in saved_best["params"].items()})
 
-    sig_df = strategy_cls.evaluate_signals_df(bars_df, params)
-    eod_time = time.fromisoformat(cfg.eod_flat_et)
-    max_hold_bars = int(params.get("max_hold_bars", 0))
-    use_trailing_stop = bool(getattr(strategy_cls, "trailing_stop", False))
+    if hasattr(strategy_cls, "create_signal_engine"):
+        signal_engine = strategy_cls.create_signal_engine(
+            params,
+            session_policy=cfg.to_session_policy(),
+        )
+    else:
+        from schwab_bot.strategies.base import _DataFrameFallbackSignalEngine
 
-    active_target_px: float | None = None
-    active_stop_px: float | None = None
-    active_stop_pct: float = 0.0
-    active_highest_px: float | None = None
-    active_bars_held: int = 0
-    has_pending_entry_levels: bool = False
-    pending_target_move: float = 0.0
-    pending_stop_pct: float = 0.0
-    order_seq = 0
+        signal_engine = _DataFrameFallbackSignalEngine(strategy_cls, params)
+    core = StrategyCore(
+        symbol=sym,
+        venue=args.venue,
+        strategy_name=strategy_cls.meta().name,
+        display_name=strategy_cls.meta().display_name,
+        params=params,
+        bot_config=cfg,
+        signal_engine=signal_engine,
+        execution_port=port,
+        risk_guard=guard,
+        explanation_store=store,
+        trailing_stop=bool(getattr(strategy_cls, "trailing_stop", False)),
+    )
+    port.register_core(core)
+
     seen_days: set[date] = set()
     session_start_utc = datetime.now(timezone.utc)
     halted = False
 
-    for idx, row in bars_df.iterrows():
+    for row in bars_df.itertuples(index=False):
         if _kill_switch_triggered_since(data_dir, session_start_utc):
             adapter.cancel_all_and_flatten(
                 lambda s: adapter.last_quotes.get(s)
@@ -505,146 +520,44 @@ def _run_paper(args: argparse.Namespace) -> int:
             halted = True
             break
 
-        bar_ts = row["ts_utc"].to_pydatetime()
-        et_dt = bar_ts.astimezone(_ET_TZ)
-        et_date = et_dt.date()
+        bar_ts = pd.Timestamp(row.ts_utc).to_pydatetime()
+        if bar_ts.tzinfo is None:
+            bar_ts = bar_ts.replace(tzinfo=timezone.utc)
+        et_date = bar_ts.astimezone(_ET_TZ).date()
+        seen_days.add(et_date)
+
+        row_venue = str(getattr(row, "venue", None) or args.venue)
+        bid_px = float(getattr(row, "bid", max(1e-4, float(row.close) - 0.01)))
+        ask_px = float(getattr(row, "ask", max(bid_px, float(row.close) + 0.01)))
+        bid_sz = int(getattr(row, "bid_size", 100))
+        ask_sz = int(getattr(row, "ask_size", 100))
+
         quote = QuoteSnapshot(
             symbol=sym,
-            venue=str(row.get("venue") or args.venue),
-            bid=float(row["bid"]),
-            ask=float(row["ask"]),
-            bid_size=int(row["bid_size"]),
-            ask_size=int(row["ask_size"]),
+            venue=row_venue,
+            bid=bid_px,
+            ask=ask_px,
+            bid_size=bid_sz,
+            ask_size=ask_sz,
             ts_utc=bar_ts,
         )
-        adapter.on_quote(quote)
-        if et_date not in seen_days:
-            if seen_days:
-                guard.reset_daily_equity(float(adapter.get_account_snapshot()["equity"]))
-            seen_days.add(et_date)
-        pos = adapter.positions.get(sym)
-
-        just_filled_entry = False
-        if pos is not None and has_pending_entry_levels:
-            active_target_px = pos.avg_entry_price + pending_target_move
-            active_stop_pct = pending_stop_pct
-            active_stop_px = (
-                round(pos.avg_entry_price * (1.0 - active_stop_pct), 4)
-                if active_stop_pct > 0.0
-                else None
+        port.process_quote(quote)
+        core.on_bar(
+            BarEvent.from_utc(
+                ts_utc=bar_ts,
+                open=float(row.open),
+                high=float(row.high),
+                low=float(row.low),
+                close=float(row.close),
+                volume=float(row.volume),
+                bid=bid_px,
+                ask=ask_px,
+                bid_size=bid_sz,
+                ask_size=ask_sz,
+                venue=row_venue,
             )
-            active_highest_px = pos.avg_entry_price
-            active_bars_held = 0
-            pending_target_move = 0.0
-            pending_stop_pct = 0.0
-            has_pending_entry_levels = False
-            just_filled_entry = True
-
-        if et_dt.time() >= eod_time and adapter.working_orders:
-            for oid in list(adapter.working_orders):
-                adapter.cancel_order(oid)
-            if pos is None:
-                has_pending_entry_levels = False
-                pending_target_move = 0.0
-                pending_stop_pct = 0.0
-
-        if pos is not None and not just_filled_entry:
-            active_bars_held += 1
-            if use_trailing_stop and active_stop_pct > 0.0:
-                active_highest_px = max(active_highest_px or float(row["high"]), float(row["high"]))
-                trail_px = round(active_highest_px * (1.0 - active_stop_pct), 4)
-                active_stop_px = max(active_stop_px or 0.0, trail_px)
-
-        if pos is not None and not adapter.working_orders:
-            should_exit = et_dt.time() >= eod_time
-            if (
-                not should_exit
-                and active_stop_px is not None
-                and (float(row["low"]) <= active_stop_px or float(row["close"]) <= active_stop_px)
-            ):
-                should_exit = True
-            if not should_exit and active_target_px is not None and float(row["close"]) >= active_target_px:
-                should_exit = True
-            if not should_exit and not just_filled_entry and max_hold_bars > 0 and active_bars_held >= max_hold_bars:
-                should_exit = True
-            if not should_exit and not just_filled_entry and bool(sig_df.iloc[idx]["exit_long"]):
-                should_exit = True
-            if should_exit:
-                order_seq += 1
-                exit_limit = round(max(1e-4, quote.bid * (1.0 - cfg.max_exit_slippage_pct)), 4)
-                adapter.submit_limit_order(
-                    OrderIntent(
-                        order_id=f"paper-sell-{order_seq}",
-                        symbol=sym,
-                        strategy=args.strategy,
-                        side="SELL",
-                        shares=pos.shares,
-                        limit_price=exit_limit,
-                        target_move_per_share=0.0,
-                        quote=quote,
-                        now_utc=bar_ts,
-                    )
-                )
-                active_target_px = None
-                active_stop_px = None
-                active_stop_pct = 0.0
-                active_highest_px = None
-                active_bars_held = 0
-            continue
-
-        if pos is None and not adapter.working_orders and et_dt.time() < eod_time:
-            sig_row = sig_df.iloc[idx]
-            if bool(sig_row["enter_long"]):
-                buy_limit = _marketable_buy_limit(quote.ask)
-                if cfg.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
-                    equity_now = adapter.get_account_snapshot()["equity"]
-                    if equity_now >= cfg.min_slot_notional and buy_limit > 0.0:
-                        active_slots = max(
-                            1, min(cfg.target_slots, int(equity_now // cfg.min_slot_notional))
-                        )
-                        shares_to_buy = int((equity_now / active_slots) // buy_limit)
-                    else:
-                        shares_to_buy = 0
-                else:
-                    alloc = ledger.compute_slot_allocation(et_dt.date(), buy_limit, cfg)
-                    shares_to_buy = alloc.shares
-                if shares_to_buy >= 1:
-                    order_seq += 1
-                    pending_target_move = float(sig_row["target_move_per_share"])
-                    pending_stop_pct = float(sig_row["stop_pct"])
-                    order = adapter.submit_limit_order(
-                        OrderIntent(
-                            order_id=f"paper-buy-{order_seq}",
-                            symbol=sym,
-                            strategy=args.strategy,
-                            side="BUY",
-                            shares=shares_to_buy,
-                            limit_price=buy_limit,
-                            target_move_per_share=pending_target_move,
-                            quote=quote,
-                            now_utc=bar_ts,
-                        )
-                    )
-                    if order.status == "FILLED":
-                        fill_px = float(order.fill_price or buy_limit)
-                        active_target_px = fill_px + pending_target_move
-                        active_stop_pct = pending_stop_pct
-                        active_stop_px = (
-                            round(fill_px * (1.0 - active_stop_pct), 4)
-                            if active_stop_pct > 0.0
-                            else None
-                        )
-                        active_highest_px = fill_px
-                        active_bars_held = 0
-                        pending_target_move = 0.0
-                        pending_stop_pct = 0.0
-                        has_pending_entry_levels = False
-                    elif order.status == "WORKING":
-                        has_pending_entry_levels = True
-                    else:
-                        pending_target_move = 0.0
-                        pending_stop_pct = 0.0
-                        has_pending_entry_levels = False
+        )
+    core.on_stop()
 
     scorecard = adapter.compute_scorecard()
     days_completed = len(seen_days)

@@ -15,8 +15,15 @@ from pydantic import BaseModel
 from schwab_bot.adapters.dma_contract import LatencyRecord
 from schwab_bot.config import AccountMode, BotConfig, commission_for_venue
 from schwab_bot.engine.cost_gate import QuoteSnapshot, evaluate_cost_gate
+from schwab_bot.engine.execution_port import (
+    AccountMetrics,
+    FillEvent,
+    OpenOrderView,
+    OrderSubmissionAck,
+)
 from schwab_bot.engine.ledger import InsufficientSettledCashError, SettledCashLedger
 from schwab_bot.engine.risk_guard import OrderIntent, RiskGuard
+from schwab_bot.engine.ticks import price_to_ticks, ticks_to_price
 from schwab_bot.explainability.models import (
     DecisionEventType,
     ExplanationStore,
@@ -178,11 +185,14 @@ class SimulatedPaperAdapter:
         risk_guard: RiskGuard,
         explanation_store: ExplanationStore | None = None,
         starting_equity: float | None = None,
+        managed_by_core: bool = False,
     ) -> None:
         self.config = config
         self.ledger = ledger
         self.risk_guard = risk_guard
         self.explanation_store = explanation_store
+        self.managed_by_core = bool(managed_by_core)
+        self._emergency_flattening: bool = False
         self.starting_equity = float(
             starting_equity if starting_equity is not None else risk_guard.start_of_day_equity
         )
@@ -216,11 +226,30 @@ class SimulatedPaperAdapter:
         self._trading_dates.add(et_date)
 
         if intent.side == "BUY":
-            rejected = self._gate_and_reserve_buy(intent, symbol, now_utc, et_date)
-            ts_signal_ns = py_time.monotonic_ns()
-            if rejected is not None:
-                self.orders[rejected.order_id] = rejected
-                return rejected
+            if self.managed_by_core and not self._emergency_flattening:
+                ts_signal_ns = py_time.monotonic_ns()
+                if intent.shares <= 0 or not math.isfinite(intent.limit_price) or intent.limit_price <= 0.0:
+                    rejected = PaperOrder(
+                        order_id=intent.order_id,
+                        symbol=symbol,
+                        venue=intent.quote.venue,
+                        strategy=intent.strategy,
+                        side="BUY",
+                        shares=intent.shares,
+                        limit_price=intent.limit_price,
+                        target_move_per_share=intent.target_move_per_share,
+                        status="REJECTED",
+                        reason="invalid buy shares or limit price",
+                        submitted_at=now_utc,
+                    )
+                    self.orders[rejected.order_id] = rejected
+                    return rejected
+            else:
+                rejected = self._gate_and_reserve_buy(intent, symbol, now_utc, et_date)
+                ts_signal_ns = py_time.monotonic_ns()
+                if rejected is not None:
+                    self.orders[rejected.order_id] = rejected
+                    return rejected
         else:
             ts_signal_ns = py_time.monotonic_ns()
             pos = self.positions.get(symbol)
@@ -311,10 +340,14 @@ class SimulatedPaperAdapter:
         if order is None:
             return
         order.status = "CANCELED"
+        if self.managed_by_core and not self._emergency_flattening:
+            return
         if order.side == "BUY":
             if order_id in self._reserved_amounts:
                 self.ledger.on_buy_cancel(order_id)
                 del self._reserved_amounts[order_id]
+            elif self._emergency_flattening:
+                self.ledger.on_buy_cancel(order_id)
             self._maybe_release_symbol_lock(order.symbol, order.strategy)
 
     def cancel_all_and_flatten(
@@ -322,42 +355,47 @@ class SimulatedPaperAdapter:
         quote_map: Callable[[str], QuoteSnapshot],
     ) -> dict[str, Any]:
         """Cancel all working orders and submit marketable-limit sells for all positions."""
-        canceled_orders: list[str] = []
-        for order_id in list(self.working_orders):
-            self.cancel_order(order_id)
-            canceled_orders.append(order_id)
+        prev_emergency = self._emergency_flattening
+        self._emergency_flattening = True
+        try:
+            canceled_orders: list[str] = []
+            for order_id in list(self.working_orders):
+                self.cancel_order(order_id)
+                canceled_orders.append(order_id)
 
-        flattened_symbols: list[str] = []
-        flatten_fills: list[dict[str, Any]] = []
-        for symbol, pos in list(self.positions.items()):
-            quote = quote_map(symbol)
-            exit_limit = round(
-                max(1e-4, quote.bid * (1.0 - self.config.max_exit_slippage_pct)),
-                4,
-            )
-            order_id = f"flatten-{symbol}-{len(self.orders) + 1}"
-            self._flatten_orders.add(order_id)
-            intent = OrderIntent(
-                order_id=order_id,
-                symbol=symbol,
-                strategy=pos.strategy,
-                side="SELL",
-                shares=pos.shares,
-                limit_price=exit_limit,
-                target_move_per_share=0.0,
-                quote=quote,
-                now_utc=quote.ts_utc,
-            )
-            sell_order = self.submit_limit_order(intent)
-            if sell_order.status == "FILLED":
-                flattened_symbols.append(symbol)
-                flatten_fills.append(self.fills[-1].model_dump())
+            flattened_symbols: list[str] = []
+            flatten_fills: list[dict[str, Any]] = []
+            for symbol, pos in list(self.positions.items()):
+                quote = quote_map(symbol)
+                exit_limit = round(
+                    max(1e-4, quote.bid * (1.0 - self.config.max_exit_slippage_pct)),
+                    4,
+                )
+                order_id = f"flatten-{symbol}-{len(self.orders) + 1}"
+                self._flatten_orders.add(order_id)
+                intent = OrderIntent(
+                    order_id=order_id,
+                    symbol=symbol,
+                    strategy=pos.strategy,
+                    side="SELL",
+                    shares=pos.shares,
+                    limit_price=exit_limit,
+                    target_move_per_share=0.0,
+                    quote=quote,
+                    now_utc=quote.ts_utc,
+                )
+                sell_order = self.submit_limit_order(intent)
+                if sell_order.status == "FILLED":
+                    flattened_symbols.append(symbol)
+                    flatten_fills.append(self.fills[-1].model_dump())
 
-        return {
-            "canceled_orders": canceled_orders,
-            "flattened_symbols": flattened_symbols,
-            "fills": flatten_fills,
-        }
+            return {
+                "canceled_orders": canceled_orders,
+                "flattened_symbols": flattened_symbols,
+                "fills": flatten_fills,
+            }
+        finally:
+            self._emergency_flattening = prev_emergency
 
     def get_account_snapshot(self) -> dict[str, float]:
         """Return current settled cash, unsettled proceeds, exposure, and total equity."""
@@ -391,7 +429,10 @@ class SimulatedPaperAdapter:
     def _snapshot_for_date(self, as_of: date) -> dict[str, float]:
         available_settled = self.ledger.available_settled_cash(as_of)
         self._prune_settled_buckets(as_of)
-        ledger_reserves = sum(self._reserved_amounts.values())
+        if self.managed_by_core:
+            ledger_reserves = sum(self.ledger.open_reservations().values())
+        else:
+            ledger_reserves = sum(self._reserved_amounts.values())
         total_settled = available_settled + ledger_reserves
         unsettled_cash = sum(
             amt for settle_dt, amt in self._unsettled_by_date.items() if settle_dt > as_of
@@ -567,15 +608,19 @@ class SimulatedPaperAdapter:
         et_date: date,
     ) -> PaperFill:
         notional = fill_price * order.shares
-        if order.order_id in self._reserved_amounts:
-            self.ledger.on_buy_fill(
-                order_id=order.order_id,
-                filled_notional=notional,
-                commission=commission,
-                is_final=True,
-            )
-            del self._reserved_amounts[order.order_id]
-        else:
+        core_owned = self.managed_by_core and not self._emergency_flattening
+        if not core_owned:
+            if order.order_id in self._reserved_amounts:
+                self.ledger.on_buy_fill(
+                    order_id=order.order_id,
+                    filled_notional=notional,
+                    commission=commission,
+                    is_final=True,
+                )
+                del self._reserved_amounts[order.order_id]
+            else:
+                self._option_b_cash_delta -= notional + commission
+        elif self.risk_guard.mode != AccountMode.OPTION_A_CASH_T1:
             self._option_b_cash_delta -= notional + commission
 
         existing = self.positions.get(order.symbol)
@@ -614,19 +659,20 @@ class SimulatedPaperAdapter:
         )
         self.fills.append(fill)
 
-        self._record_explanation(
-            ts_utc=fill_utc,
-            symbol=order.symbol,
-            venue=venue or "UNKNOWN",
-            strategy=order.strategy,
-            event_type=DecisionEventType.ENTRY_FILLED,
-            shares=order.shares,
-            limit_price=fill_price,
-            reason_summary=f"Paper BUY limit filled @ ${fill_price:.2f} (Ask <= ${order.limit_price:.2f})",
-            quote=quote,
-            target_move=order.target_move_per_share or 0.05,
-            settled_cash=self.ledger.available_settled_cash(et_date),
-        )
+        if not core_owned:
+            self._record_explanation(
+                ts_utc=fill_utc,
+                symbol=order.symbol,
+                venue=venue or "UNKNOWN",
+                strategy=order.strategy,
+                event_type=DecisionEventType.ENTRY_FILLED,
+                shares=order.shares,
+                limit_price=fill_price,
+                reason_summary=f"Paper BUY limit filled @ ${fill_price:.2f} (Ask <= ${order.limit_price:.2f})",
+                quote=quote,
+                target_move=order.target_move_per_share or 0.05,
+                settled_cash=self.ledger.available_settled_cash(et_date),
+            )
         return fill
 
     def _apply_sell_fill(
@@ -641,13 +687,17 @@ class SimulatedPaperAdapter:
         et_date: date,
     ) -> PaperFill:
         gross_proceeds = fill_price * order.shares
+        core_owned = self.managed_by_core and not self._emergency_flattening
         if self.risk_guard.mode == AccountMode.OPTION_A_CASH_T1:
-            settle_date = self.ledger.on_sell_fill(
-                order_id=order.order_id,
-                gross_proceeds=gross_proceeds,
-                commission=commission,
-                trade_date=et_date,
-            )
+            if not core_owned:
+                settle_date = self.ledger.on_sell_fill(
+                    order_id=order.order_id,
+                    gross_proceeds=gross_proceeds,
+                    commission=commission,
+                    trade_date=et_date,
+                )
+            else:
+                settle_date = self.ledger.calendar.next_settlement_date(et_date)
             net_proceeds = gross_proceeds - commission
             if net_proceeds >= 0.0:
                 self._unsettled_by_date[settle_date] = (
@@ -688,7 +738,8 @@ class SimulatedPaperAdapter:
 
         if pos.shares == 0:
             del self.positions[order.symbol]
-            self._maybe_release_symbol_lock(order.symbol, pos.strategy)
+            if not core_owned:
+                self._maybe_release_symbol_lock(order.symbol, pos.strategy)
 
         fill = PaperFill(
             order_id=order.order_id,
@@ -713,19 +764,20 @@ class SimulatedPaperAdapter:
         else:
             event_type = DecisionEventType.EXIT_STOP
 
-        self._record_explanation(
-            ts_utc=fill_utc,
-            symbol=order.symbol,
-            venue=venue or "UNKNOWN",
-            strategy=order.strategy,
-            event_type=event_type,
-            shares=order.shares,
-            limit_price=fill_price,
-            reason_summary=f"Paper SELL limit filled @ ${fill_price:.2f} (Bid >= ${order.limit_price:.2f})",
-            quote=quote,
-            target_move=max(0.01, abs(fill_price - pos.avg_entry_price)),
-            settled_cash=self.ledger.available_settled_cash(et_date),
-        )
+        if not core_owned:
+            self._record_explanation(
+                ts_utc=fill_utc,
+                symbol=order.symbol,
+                venue=venue or "UNKNOWN",
+                strategy=order.strategy,
+                event_type=event_type,
+                shares=order.shares,
+                limit_price=fill_price,
+                reason_summary=f"Paper SELL limit filled @ ${fill_price:.2f} (Bid >= ${order.limit_price:.2f})",
+                quote=quote,
+                target_move=max(0.01, abs(fill_price - pos.avg_entry_price)),
+                settled_cash=self.ledger.available_settled_cash(et_date),
+            )
         return fill
 
     def _maybe_release_symbol_lock(self, symbol: str, strategy: str) -> None:
@@ -778,4 +830,147 @@ class SimulatedPaperAdapter:
                 slot_label=f"1/{self.config.target_slots}",
                 weekly_net_pnl=self._realized_net_pnl,
             )
+        )
+
+
+class PaperExecutionPort:
+    """Thin ExecutionPort connecting StrategyCore to SimulatedPaperAdapter (Stage 2)."""
+
+    def __init__(
+        self,
+        adapter: SimulatedPaperAdapter,
+        min_increment_ticks: int | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self._min_increment_ticks = min_increment_ticks
+        self._seq: int = 0
+        self._cores: dict[tuple[str, str], Any] = {}
+        self._order_owners: dict[str, tuple[str, str]] = {}
+
+    def register_core(self, core: Any) -> None:
+        """Register a StrategyCore instance to receive synchronous fill/cancel callbacks."""
+        self._cores[(core.symbol.strip().upper(), core.strategy_name)] = core
+
+    def next_order_id(self, side: Literal["BUY", "SELL"]) -> str:
+        self._seq += 1
+        return f"paper-{side.lower()}-{self._seq:06d}"
+
+    def min_price_increment_ticks(self, symbol: str) -> int | None:
+        return self._min_increment_ticks
+
+    def submit_limit_order(
+        self,
+        order_id: str,
+        side: Literal["BUY", "SELL"],
+        shares: int,
+        limit_price_ticks: int,
+        reduce_only: bool,
+        intent_meta: dict[str, Any],
+    ) -> OrderSubmissionAck:
+        sym = str(intent_meta["symbol"]).strip().upper()
+        strat = str(intent_meta["strategy"])
+        self._order_owners[order_id] = (sym, strat)
+        intent = OrderIntent(
+            order_id=order_id,
+            symbol=sym,
+            strategy=strat,
+            side=side,
+            shares=shares,
+            limit_price=ticks_to_price(limit_price_ticks),
+            target_move_per_share=float(intent_meta.get("target_move_per_share", 0.0)),
+            quote=intent_meta["quote"],
+            now_utc=intent_meta["now_utc"],
+        )
+        order = self.adapter.submit_limit_order(intent)
+        if order.status == "REJECTED":
+            return OrderSubmissionAck(
+                order_id=order_id,
+                accepted=False,
+                exec_limit_price_ticks=limit_price_ticks,
+                reject_reason=order.reason or "rejected",
+            )
+        core = self._cores.get((sym, strat))
+        if core is not None:
+            core.on_order_accepted(order_id)
+            if order.status == "FILLED" and order.fill_price is not None:
+                fill_ts = (
+                    self.adapter.fills[-1].ts_utc
+                    if self.adapter.fills and self.adapter.fills[-1].order_id == order_id
+                    else intent.now_utc
+                )
+                core.on_order_filled(
+                    FillEvent(
+                        order_id=order_id,
+                        side=side,
+                        fill_price_ticks=price_to_ticks(order.fill_price),
+                        fill_qty=order.filled_shares,
+                        ts_utc=fill_ts,
+                        is_final=True,
+                    )
+                )
+        return OrderSubmissionAck(
+            order_id=order_id,
+            accepted=True,
+            exec_limit_price_ticks=limit_price_ticks,
+        )
+
+    def cancel_order(self, order_id: str) -> None:
+        self.adapter.cancel_order(order_id)
+        owner = self._order_owners.get(order_id)
+        if owner is not None:
+            core = self._cores.get(owner)
+            if core is not None:
+                core.on_order_canceled(order_id)
+
+    def process_quote(self, quote: QuoteSnapshot) -> list[PaperFill]:
+        """Deliver L1 quote to SimulatedPaperAdapter, dispatch fills, then notify StrategyCores."""
+        fills = self.adapter.on_quote(quote)
+        sym = quote.symbol.strip().upper()
+        for fill in fills:
+            core = self._cores.get((fill.symbol.strip().upper(), fill.strategy))
+            if core is not None:
+                core.on_order_filled(
+                    FillEvent(
+                        order_id=fill.order_id,
+                        side=fill.side,
+                        fill_price_ticks=price_to_ticks(fill.fill_price),
+                        fill_qty=fill.shares,
+                        ts_utc=fill.ts_utc,
+                        is_final=True,
+                    )
+                )
+        for (core_sym, _), core in list(self._cores.items()):
+            if core_sym == sym:
+                core.on_quote_tick(quote)
+        return fills
+
+    def get_open_position_qty(self, symbol: str, strategy: str) -> int:
+        pos = self.adapter.positions.get(symbol.strip().upper())
+        if pos is None or pos.strategy != strategy:
+            return 0
+        return int(pos.shares)
+
+    def get_open_orders(self, symbol: str, strategy: str) -> list[OpenOrderView]:
+        sym = symbol.strip().upper()
+        out: list[OpenOrderView] = []
+        for order in self.adapter.working_orders.values():
+            if order.symbol == sym and order.strategy == strategy:
+                out.append(
+                    OpenOrderView(
+                        order_id=order.order_id,
+                        side=order.side,
+                        leaves_qty=max(0, order.shares - order.filled_shares),
+                        limit_price_ticks=price_to_ticks(order.limit_price),
+                        is_pending_cancel=False,
+                        is_inflight=False,
+                    )
+                )
+        return out
+
+    def get_account_metrics(self, symbol: str, quote: QuoteSnapshot) -> AccountMetrics:
+        snap = self.adapter.get_account_snapshot()
+        return AccountMetrics(
+            current_equity=float(snap["equity"]),
+            open_long_market_value=float(snap["open_long_market_value"]),
+            open_buy_reserves=float(snap["open_buy_reserves"]),
         )

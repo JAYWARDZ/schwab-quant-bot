@@ -1689,3 +1689,86 @@ def test_schwab_protocol_includes_get_quote_and_margin_and_bridge_handles_quote_
     # Proceeds must NOT be settled in 1970 (or before today)
     assert ledger.available_settled_cash(date(2020, 1, 1)) == pytest.approx(2000.0)
 
+
+def test_schwab_execution_port_zero_rest_hot_path_disaster_stop_and_reconciled_fill(tmp_path: Path):
+    from datetime import timedelta
+    from schwab_bot.adapters.schwab_adapter import SchwabExecutionPort
+    from schwab_bot.engine.strategy_core import StrategyCore
+    from schwab_bot.explainability.models import DecisionEventType, ExplanationStore
+    from schwab_bot.strategies.incremental import BarEvent, create_signal_engine
+
+    cfg = BotConfig(stage=TradingStage.LIVE, disaster_stop_pct=0.05)
+    ledger = SettledCashLedger(tmp_path / "schwab_port.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, 2000.0)
+    store = ExplanationStore(tmp_path / "schwab_exp.db", tmp_path / "schwab_exp.jsonl")
+    fake = FakeSchwabClient(fill_on_attempt=1)
+    adapter = SchwabLiveAdapter(
+        cfg,
+        ledger,
+        guard,
+        client=fake,
+        env={"LIVE_TRADING_CONFIRMED": "true"},
+        paper_graduated=True,
+        explanation_store=store,
+        managed_by_core=True,
+    )
+    port = SchwabExecutionPort(adapter)
+    params = {"min_imbalance": 0.25, "min_vol_burst": 1.6, "vol_window": 10.0, "target_pct": 0.02, "stop_pct": 0.01, "max_hold_bars": 8.0}
+    core = StrategyCore(
+        symbol="XYZ",
+        venue="NASDAQ",
+        strategy_name="micro_momentum",
+        display_name="Micro-Momentum",
+        params=params,
+        bot_config=cfg,
+        signal_engine=create_signal_engine("micro_momentum", params, cfg.to_session_policy()),
+        execution_port=port,
+        risk_guard=guard,
+        explanation_store=store,
+    )
+    port.register_core(core)
+
+    # Hot-path reads must make ZERO REST calls
+    tokens_before = adapter.rate_limiter._tokens
+    assert port.get_open_position_qty("XYZ", "micro_momentum") == 0
+    assert port.get_open_orders("XYZ", "micro_momentum") == []
+    base_ts = datetime(2026, 1, 5, 14, 35, tzinfo=timezone.utc)
+    q0 = QuoteSnapshot(symbol="XYZ", venue="NASDAQ", bid=5.00, ask=5.01, bid_size=100, ask_size=100, ts_utc=base_ts)
+    _ = port.get_account_metrics("XYZ", q0)
+    assert adapter.rate_limiter._tokens == pytest.approx(tokens_before)
+
+    # Trigger entry via StrategyCore -> BUY fills immediately -> disaster STOP_LIMIT placed automatically
+    for i in range(4):
+        ts = base_ts + timedelta(minutes=i)
+        core.on_bar(
+            BarEvent.from_utc(
+                ts_utc=ts, open=5.00, high=5.02, low=4.99, close=5.01,
+                volume=1000.0 if i < 3 else 5000.0, bid=5.00, ask=5.01,
+                bid_size=800 if i == 3 else 100, ask_size=100, venue="NASDAQ",
+            )
+        )
+
+    assert port.get_open_position_qty("XYZ", "micro_momentum") > 0
+    assert "XYZ" in adapter._active_disaster_stops
+    # Disaster STOP_LIMIT must be excluded from get_open_orders so normal exits still run!
+    assert port.get_open_orders("XYZ", "micro_momentum") == []
+    assert any(p.get("orderType") == "STOP_LIMIT" for p in fake.placed)
+    assert all(p.get("orderType") != "MARKET" for p in fake.placed)
+    assert len([e for e in store.query(symbol="XYZ") if e.event_type == DecisionEventType.ENTRY_FILLED]) == 1
+
+    # EOD bar triggers normal SELL -> cancels disaster stop first, places LIMIT SELL, fills & releases lock
+    eod_ts = datetime(2026, 1, 5, 20, 55, tzinfo=timezone.utc)
+    core.on_bar(
+        BarEvent.from_utc(
+            ts_utc=eod_ts, open=5.05, high=5.06, low=5.04, close=5.05,
+            volume=1000.0, bid=5.04, ask=5.05, bid_size=100, ask_size=100, venue="NASDAQ",
+        )
+    )
+    assert port.get_open_position_qty("XYZ", "micro_momentum") == 0
+    assert guard.symbol_lock_owner("XYZ") is None
+    assert "XYZ" not in adapter._active_disaster_stops
+    assert any(e.event_type == DecisionEventType.EXIT_EOD for e in store.query(symbol="XYZ"))
+    ledger.close()
+    store.close()
+
+

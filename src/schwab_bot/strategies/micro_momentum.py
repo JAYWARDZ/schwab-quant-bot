@@ -18,8 +18,9 @@ from schwab_bot.strategies.base import (
     prepare_bar_frame,
 )
 
+from schwab_bot.engine.ticks import TICKS_PER_DOLLAR, price_to_ticks, ticks_to_price
 from schwab_bot.session import SessionPolicy
-from schwab_bot.strategies.incremental import MicroMomentumSignalEngine
+from schwab_bot.strategies.incremental import MicroMomentumSignalEngine, QuoteEvent
 
 _ENTRY_START_ET = time(9, 35)
 _EOD_FLAT_ET = time(15, 55)
@@ -35,11 +36,6 @@ def compute_l1_imbalance(bid_size: float, ask_size: float) -> float:
 
 class MicroMomentumStrategy(BaseExplainableStrategy):
     """Fast-reaction long scalper triggered by L1 bid/ask size imbalance and volume bursts."""
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._recent_vol_burst: float = 0.0
-        self._recent_bar_ts_ns: int = 0
 
     @classmethod
     def meta(cls) -> StrategyMeta:
@@ -149,39 +145,51 @@ class MicroMomentumStrategy(BaseExplainableStrategy):
             vol_burst=vol_burst,
         )
 
-    def on_bar(self, bar) -> None:
-        """Evaluate bar signals and cache recent volume burst for L1 tick reaction."""
-        super().on_bar(bar)
-        self._recent_vol_burst = float(self._last_indicators.get("vol_burst", 0.0))
-        self._recent_bar_ts_ns = int(bar.ts_event)
+    @property
+    def _recent_vol_burst(self) -> float:
+        eng = self._core.signal_engine
+        return float(getattr(eng, "_recent_vol_burst", 0.0))
+
+    @_recent_vol_burst.setter
+    def _recent_vol_burst(self, value: float) -> None:
+        eng = self._core.signal_engine
+        if hasattr(eng, "_recent_vol_burst"):
+            eng._recent_vol_burst = float(value)
+
+    @property
+    def _recent_bar_ts_ns(self) -> int:
+        eng = self._core.signal_engine
+        return int(getattr(eng, "_recent_bar_ts_ns", 0))
+
+    @_recent_bar_ts_ns.setter
+    def _recent_bar_ts_ns(self, value: int) -> None:
+        eng = self._core.signal_engine
+        if hasattr(eng, "_recent_bar_ts_ns"):
+            eng._recent_bar_ts_ns = int(value)
 
     def _evaluate_quote_entry(self, quote: QuoteSnapshot) -> SignalDecision | None:
-        """React to live L1 quote imbalance surges between bars when volume burst is active."""
+        """Delegate live L1 quote-entry check to the O(1) MicroMomentumSignalEngine."""
         if not _is_valid_quote(quote):
             return None
-        if self._recent_vol_burst < float(self.params["min_vol_burst"]):
+        q_event = QuoteEvent(
+            ts_utc_ns=int(round(quote.ts_utc.timestamp() * 1_000_000_000)),
+            bid_ticks=price_to_ticks(quote.bid),
+            ask_ticks=price_to_ticks(quote.ask),
+            bid_size=int(quote.bid_size),
+            ask_size=int(quote.ask_size),
+            venue=quote.venue or self.venue_str,
+        )
+        sig = self._core.signal_engine.evaluate_quote_entry(
+            q_event,
+            min_increment_ticks=self._port.min_price_increment_ticks(self.symbol),
+        )
+        if sig is None:
             return None
-        quote_ts_ns = int(quote.ts_utc.timestamp() * 1_000_000_000)
-        if quote_ts_ns - self._recent_bar_ts_ns > 60_000_000_000:
-            return None
-        imbalance = compute_l1_imbalance(float(quote.bid_size), float(quote.ask_size))
-        min_imb = float(self.params["min_imbalance"])
-        if imbalance < min_imb:
-            return None
-        min_target = 0.001 if quote.ask < 1.0 else 0.04
-        target_move = max(min_target, quote.ask * float(self.params["target_pct"]))
-        stop_pct = float(self.params["stop_pct"])
         return SignalDecision(
             action="ENTER_LONG",
-            limit_price=self._marketable_entry_price(quote.ask),
-            target_move_per_share=target_move,
-            stop_price=round(quote.ask * (1.0 - stop_pct), 4),
-            reason_summary=(
-                f"Live L1 micro-momentum: imbalance {imbalance:+.2f} >= {min_imb:.2f}, "
-                f"vol_burst {self._recent_vol_burst:.2f}x"
-            ),
-            indicators={
-                "imbalance": imbalance,
-                "vol_burst": self._recent_vol_burst,
-            },
+            limit_price=ticks_to_price(sig.limit_price_ticks),
+            target_move_per_share=sig.target_move_ticks / TICKS_PER_DOLLAR,
+            stop_price=ticks_to_price(sig.stop_price_ticks),
+            reason_summary=sig.reason,
+            indicators=dict(sig.indicators),
         )
