@@ -578,3 +578,125 @@ def test_polygon_multiday_quotes_not_starved_asof_tolerance_and_databento_saniti
     assert len(clean_bars) == 1
     assert clean_bars.loc[0, "bid"] == pytest.approx(6.82)
     assert clean_bars.loc[0, "ask"] == pytest.approx(6.84)
+
+
+def test_polygon_scanner_falls_back_to_grouped_daily_on_not_authorized_and_propagates_auth_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    dates_queried: list[str] = []
+
+    class FreeTierPolygonClient:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        def get_snapshot_all(self, market_type: str, include_otc: bool = False):
+            raise BadResponse("NOT_AUTHORIZED: upgrade plan for snapshots")
+
+        def get_grouped_daily_aggs(self, date: str, include_otc: bool = False, **kwargs):
+            assert include_otc is False
+            dates_queried.append(date)
+            if len(dates_queried) == 1:
+                # Latest trading day
+                return [
+                    SimpleNamespace(ticker="GOOD", close=7.10, volume=1_500_000, otc=False),
+                    SimpleNamespace(ticker="PENY", close=3.40, volume=2_400_000, otc=False),
+                    SimpleNamespace(ticker="HIGH", close=12.50, volume=5_000_000, otc=False),
+                    SimpleNamespace(ticker="THIN", close=6.50, volume=100_000, otc=False),
+                    SimpleNamespace(ticker="OTCX", close=6.50, volume=2_000_000, otc=True),
+                    SimpleNamespace(ticker="ABC.W", close=6.50, volume=2_000_000, otc=False),
+                ]
+            # Previous trading day for RVOL
+            return [
+                SimpleNamespace(ticker="GOOD", close=7.00, volume=750_000, otc=False),
+                SimpleNamespace(ticker="PENY", close=3.10, volume=800_000, otc=False),
+            ]
+
+    monkeypatch.setenv("POLYGON_API_KEY", "free-tier-key")
+    monkeypatch.setattr("schwab_bot.data.watchlist.RESTClient", FreeTierPolygonClient)
+
+    candidates = DailyScanner(BotConfig()).scan()
+    assert len(dates_queried) == 2
+    assert [c.symbol for c in candidates] == ["GOOD", "PENY"]
+    assert candidates[0].tier == "PRIMARY_6_8"
+    assert candidates[0].rvol == pytest.approx(2.0)
+    assert candidates[0].commission == 0.0
+    assert candidates[1].tier == "PENNY_UNDER_6"
+    assert candidates[1].rvol == pytest.approx(3.0)
+    assert candidates[1].commission == 0.0
+
+    # AuthError must NOT be swallowed by the free-tier fallback
+    class InvalidKeyPolygonClient:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def get_snapshot_all(self, market_type: str, include_otc: bool = False):
+            raise AuthError("invalid API key")
+
+    monkeypatch.setattr("schwab_bot.data.watchlist.RESTClient", InvalidKeyPolygonClient)
+    with pytest.raises(AuthError):
+        DailyScanner(BotConfig()).scan()
+
+
+def test_databento_bars_prefers_bbo_1m_over_mbp_1_and_caches_parquet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loader = HistoricalDataLoader(tmp_path / "cache")
+    schemas_requested: list[str] = []
+
+    class FakeStore:
+        def __init__(self, df: pd.DataFrame) -> None:
+            self._df = df
+
+        def to_df(self) -> pd.DataFrame:
+            return self._df
+
+    class BboFirstTimeseries:
+        def get_range(self, dataset, start, end, symbols, schema, **kwargs):
+            schemas_requested.append(schema)
+            if schema == "ohlcv-1m":
+                idx = pd.to_datetime(["2026-09-01T13:30:00Z", "2026-09-01T13:31:00Z"], utc=True)
+                return FakeStore(
+                    pd.DataFrame(
+                        {
+                            "open": [6.80, 6.84],
+                            "high": [6.85, 6.88],
+                            "low": [6.79, 6.83],
+                            "close": [6.84, 6.87],
+                            "volume": [10_000, 15_000],
+                        },
+                        index=idx,
+                    )
+                )
+            if schema == "bbo-1m":
+                idx = pd.to_datetime(["2026-09-01T13:30:00Z", "2026-09-01T13:31:00Z"], utc=True)
+                idx.name = "ts_recv"
+                return FakeStore(
+                    pd.DataFrame(
+                        {
+                            "bid_px_00": [6.83, 6.86],
+                            "ask_px_00": [6.85, 6.88],
+                            "bid_sz_00": [400, 700],
+                            "ask_sz_00": [500, 300],
+                        },
+                        index=idx,
+                    )
+                )
+            raise AssertionError(f"Expensive schema {schema!r} must not be requested when bbo-1m succeeds")
+
+    class FakeBboHistorical:
+        def __init__(self, key: str) -> None:
+            self.timeseries = BboFirstTimeseries()
+
+    monkeypatch.setenv("DATABENTO_API_KEY", "test-db-key")
+    monkeypatch.setattr("schwab_bot.data.feeds.DatabentoHistorical", FakeBboHistorical)
+
+    df = loader.load_bars("SOFI", date(2026, 9, 1), date(2026, 9, 1), source="databento")
+    assert schemas_requested == ["ohlcv-1m", "bbo-1m"]
+    assert len(df) == 2
+    assert df.loc[0, "bid"] == pytest.approx(6.83)
+    assert df.loc[0, "ask"] == pytest.approx(6.85)
+    assert int(df.loc[0, "bid_size"]) == 400
+    assert int(df.loc[1, "ask_size"]) == 300
+    assert len(list((tmp_path / "cache").glob("bbo1m_SOFI_*.parquet"))) == 1
+
+

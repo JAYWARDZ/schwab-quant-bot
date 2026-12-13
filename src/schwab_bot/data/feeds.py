@@ -221,6 +221,13 @@ class HistoricalDataLoader:
             / f"l1_{safe}_{start.isoformat()}_{end.isoformat()}_{source}.parquet"
         )
 
+    def _bbo1m_cache_path(self, symbol: str, start: date, end: date, source: str) -> Path:
+        safe = _sanitize_symbol(symbol)
+        return (
+            self.cache_dir
+            / f"bbo1m_{safe}_{start.isoformat()}_{end.isoformat()}_{source}.parquet"
+        )
+
     def load_bars(
         self,
         symbol: str,
@@ -604,29 +611,21 @@ class HistoricalDataLoader:
 
         return bars_df
 
-    def _fetch_databento_l1(
-        self, symbol: str, start: date, end: date, dataset: str = "EQUS.MINI"
-    ) -> pd.DataFrame:
-        api_key = os.environ.get("DATABENTO_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("DATABENTO_API_KEY is required for source='databento'")
-        client = DatabentoHistorical(key=api_key)
-        end_exclusive = (end + timedelta(days=1)).isoformat()
-        store = client.timeseries.get_range(
-            dataset=dataset,
-            start=start.isoformat(),
-            end=end_exclusive,
-            symbols=[symbol],
-            schema="mbp-1",
-        )
-        raw = store.to_df()
+    def _normalize_databento_quotes(self, raw: pd.DataFrame) -> pd.DataFrame:
         if raw.empty:
             return _normalize_l1_df(pd.DataFrame(columns=L1_COLUMNS))
 
         raw = raw.reset_index()
-        ts_col = "ts_event" if "ts_event" in raw.columns else raw.columns[0]
+        if "ts_event" in raw.columns:
+            ts_col = "ts_event"
+        elif "ts_recv" in raw.columns:
+            ts_col = "ts_recv"
+        else:
+            ts_col = raw.columns[0]
         bid_col = "bid_px_00" if "bid_px_00" in raw.columns else "bid"
         ask_col = "ask_px_00" if "ask_px_00" in raw.columns else "ask"
+        if bid_col not in raw.columns or ask_col not in raw.columns:
+            return _normalize_l1_df(pd.DataFrame(columns=L1_COLUMNS))
         bsz_col = "bid_sz_00" if "bid_sz_00" in raw.columns else "bid_size"
         asz_col = "ask_sz_00" if "ask_sz_00" in raw.columns else "ask_size"
 
@@ -658,12 +657,16 @@ class HistoricalDataLoader:
             .fillna(0)
             .clip(lower=0)
             .astype("int64")
+            if bsz_col in raw.columns
+            else 100
         )
         ask_sz = (
             pd.to_numeric(raw.loc[valid_mask, asz_col], errors="coerce")
             .fillna(0)
             .clip(lower=0)
             .astype("int64")
+            if asz_col in raw.columns
+            else 100
         )
         last_sz = (
             pd.to_numeric(raw.loc[valid_mask, "size"], errors="coerce")
@@ -687,6 +690,52 @@ class HistoricalDataLoader:
             }
         )
         return _normalize_l1_df(out)
+
+    def _fetch_databento_l1(
+        self, symbol: str, start: date, end: date, dataset: str = "EQUS.MINI"
+    ) -> pd.DataFrame:
+        api_key = os.environ.get("DATABENTO_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("DATABENTO_API_KEY is required for source='databento'")
+        client = DatabentoHistorical(key=api_key)
+        end_exclusive = (end + timedelta(days=1)).isoformat()
+        store = client.timeseries.get_range(
+            dataset=dataset,
+            start=start.isoformat(),
+            end=end_exclusive,
+            symbols=[symbol],
+            schema="mbp-1",
+        )
+        return self._normalize_databento_quotes(store.to_df())
+
+    def _fetch_databento_bbo_1m(
+        self,
+        symbol: str,
+        start: date,
+        end: date,
+        dataset: str = "EQUS.MINI",
+        client: DatabentoHistorical | None = None,
+    ) -> pd.DataFrame:
+        cache_path = self._bbo1m_cache_path(symbol, start, end, "databento")
+        if cache_path.exists():
+            return _normalize_l1_df(pd.read_parquet(cache_path))
+        if client is None:
+            api_key = os.environ.get("DATABENTO_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError("DATABENTO_API_KEY is required for source='databento'")
+            client = DatabentoHistorical(key=api_key)
+        end_exclusive = (end + timedelta(days=1)).isoformat()
+        store = client.timeseries.get_range(
+            dataset=dataset,
+            start=start.isoformat(),
+            end=end_exclusive,
+            symbols=[symbol],
+            schema="bbo-1m",
+        )
+        quotes = self._normalize_databento_quotes(store.to_df())
+        if not quotes.empty:
+            quotes.to_parquet(cache_path, index=False)
+        return quotes
 
     def _fetch_databento_bars(
         self,
@@ -753,17 +802,31 @@ class HistoricalDataLoader:
                 "venue": "NASDAQ",
             }
         )
+        l1 = pd.DataFrame()
         try:
-            l1 = self.load_l1_ticks(symbol, start, end, source="databento")
+            l1 = self._fetch_databento_bbo_1m(
+                symbol, start, end, dataset=dataset, client=client
+            )
         except (BentoError, OSError, TimeoutError) as exc:
             logger.warning(
-                "Databento L1 enrichment unavailable for %s (%s..%s): %s",
+                "Databento bbo-1m enrichment unavailable for %s (%s..%s): %s",
                 symbol,
                 start.isoformat(),
                 end.isoformat(),
                 exc,
             )
-            l1 = pd.DataFrame()
+        if l1.empty:
+            try:
+                l1 = self.load_l1_ticks(symbol, start, end, source="databento")
+            except (BentoError, OSError, TimeoutError) as exc:
+                logger.warning(
+                    "Databento L1 enrichment unavailable for %s (%s..%s): %s",
+                    symbol,
+                    start.isoformat(),
+                    end.isoformat(),
+                    exc,
+                )
+                l1 = pd.DataFrame()
         if not l1.empty:
             bars_df = _enrich_bars_with_quotes(bars_df, l1)
 

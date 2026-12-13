@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 
 import pytest
@@ -192,3 +193,78 @@ def test_gitignore_excludes_secrets_tokens_databases_and_data_dir():
             )
             ignored = set(check.stdout.splitlines())
             assert set(sample_paths) <= ignored
+
+
+def test_load_dotenv_file_parses_safely_without_clobbering_existing_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from schwab_bot.config import load_dotenv_file
+
+    missing = load_dotenv_file(tmp_path / "does_not_exist.env")
+    assert missing == {}
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "# comment line",
+                "   ",
+                "POLYGON_API_KEY=poly_from_file",
+                "export DATABENTO_API_KEY='db_from_file'",
+                'SCHWAB_CALLBACK_URL="https://127.0.0.1:8182"',
+                "EMPTY_KEY=",
+                "MALFORMED_LINE_WITHOUT_EQUALS",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("POLYGON_API_KEY", "already_in_env")
+    monkeypatch.setenv("DATABENTO_API_KEY", "cleanup_sentinel")
+    monkeypatch.delenv("DATABENTO_API_KEY", raising=False)
+    monkeypatch.setenv("SCHWAB_CALLBACK_URL", "cleanup_sentinel")
+    monkeypatch.delenv("SCHWAB_CALLBACK_URL", raising=False)
+    monkeypatch.setenv("EMPTY_KEY", "cleanup_sentinel")
+    monkeypatch.delenv("EMPTY_KEY", raising=False)
+
+    loaded = load_dotenv_file(env_file)
+    assert loaded["DATABENTO_API_KEY"] == "db_from_file"
+    assert loaded["SCHWAB_CALLBACK_URL"] == "https://127.0.0.1:8182"
+    assert "POLYGON_API_KEY" not in loaded
+    assert os.environ["POLYGON_API_KEY"] == "already_in_env"
+    assert os.environ["DATABENTO_API_KEY"] == "db_from_file"
+    assert os.environ["SCHWAB_CALLBACK_URL"] == "https://127.0.0.1:8182"
+
+    loaded_override = load_dotenv_file(env_file, override=True)
+    assert loaded_override["POLYGON_API_KEY"] == "poly_from_file"
+    assert os.environ["POLYGON_API_KEY"] == "poly_from_file"
+
+
+def test_cli_main_autoloads_dotenv_only_when_invoked_as_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sys
+    from schwab_bot.cli import main
+
+    env_file = tmp_path / "custom.env"
+    env_file.write_text("TEST_DOTENV_MARKER=loaded_by_cli\n", encoding="utf-8")
+    monkeypatch.setenv("SCHWAB_BOT_ENV_FILE", str(env_file))
+    monkeypatch.delenv("SCHWAB_BOT_DISABLE_DOTENV", raising=False)
+    monkeypatch.setenv("TEST_DOTENV_MARKER", "cleanup_sentinel")
+    monkeypatch.delenv("TEST_DOTENV_MARKER", raising=False)
+
+    # Explicit argv (test calls) must NOT auto-load .env
+    rc_explicit = main(["scan", "--source", "synthetic", "--data-dir", str(tmp_path / "d1")])
+    assert rc_explicit == 0
+    assert "TEST_DOTENV_MARKER" not in os.environ
+
+    # Process invocation (argv=None) DOES auto-load SCHWAB_BOT_ENV_FILE
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bot", "scan", "--source", "synthetic", "--data-dir", str(tmp_path / "d2")],
+    )
+    rc_proc = main(None)
+    assert rc_proc == 0
+    assert os.environ.get("TEST_DOTENV_MARKER") == "loaded_by_cli"
+

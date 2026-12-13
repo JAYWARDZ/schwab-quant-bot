@@ -28,7 +28,7 @@ from schwab_bot.adapters.schwab_adapter import (
     SchwabLiveAdapter,
     create_schwab_client_from_env,
 )
-from schwab_bot.config import AccountMode, BotConfig, TradingStage
+from schwab_bot.config import AccountMode, BotConfig, TradingStage, load_dotenv_file
 from schwab_bot.data.feeds import HistoricalDataLoader
 from schwab_bot.data.watchlist import DailyScanner, WatchlistStore
 from schwab_bot.engine.cost_gate import QuoteSnapshot
@@ -978,6 +978,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint dispatching schwab-bot subcommands."""
+    if argv is None and os.environ.get("SCHWAB_BOT_DISABLE_DOTENV") != "1":
+        load_dotenv_file(os.environ.get("SCHWAB_BOT_ENV_FILE", ".env"))
     parser = build_parser()
     args = parser.parse_args(argv)
     dispatch = {

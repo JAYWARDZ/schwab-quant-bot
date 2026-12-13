@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from enum import StrEnum
+import os
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -160,3 +162,41 @@ class BotConfig(BaseModel):
             vwap_reset_sec=parse_hhmm_to_sec(self.vwap_reset_et),
             order_session=self.order_session,
         )
+
+
+def load_dotenv_file(
+    env_path: Path | str = ".env",
+    *,
+    override: bool = False,
+) -> dict[str, str]:
+    """Load KEY=VALUE pairs from a local .env file into os.environ (pure stdlib).
+
+    Existing environment variables are preserved unless ``override=True``.
+    Returns a mapping of keys actually applied to ``os.environ``.
+    """
+    path = Path(env_path)
+    if not path.is_file():
+        return {}
+
+    applied: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if not override and key in os.environ and os.environ[key] != "":
+            continue
+        os.environ[key] = val
+        applied[key] = val
+    return applied
+

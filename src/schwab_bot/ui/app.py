@@ -15,7 +15,7 @@ from schwab_bot.adapters.paper_adapter import (
 )
 from schwab_bot.adapters.schwab_adapter import SchwabTokenStatus, inspect_schwab_token
 from schwab_bot.cli import clear_kill_switch, default_synthetic_snapshots, execute_kill_switch
-from schwab_bot.config import AccountMode, BotConfig
+from schwab_bot.config import AccountMode, BotConfig, load_dotenv_file
 from schwab_bot.data.feeds import HistoricalDataLoader
 from schwab_bot.data.watchlist import DailyScanner, WatchlistStore
 from schwab_bot.explainability.models import ExplanationStore
@@ -367,6 +367,12 @@ def run_dashboard() -> None:
     """Render the 5-tab Streamlit explainer dashboard."""
     st.set_page_config(page_title="Schwab Quant Bot Lab", layout="wide")
     st.title("Schwab Quant Bot — Local Interactive Explainer Dashboard")
+
+    if (
+        "PYTEST_CURRENT_TEST" not in os.environ
+        and os.environ.get("SCHWAB_BOT_DISABLE_DOTENV") != "1"
+    ):
+        load_dotenv_file(os.environ.get("SCHWAB_BOT_ENV_FILE", ".env"))
 
     data_dir = _data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)

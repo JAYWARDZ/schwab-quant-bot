@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from polygon import RESTClient
+from polygon.exceptions import BadResponse
 from pydantic import BaseModel
 
 from schwab_bot.config import BotConfig, commission_for_venue
+from schwab_bot.engine.ledger import UsMarketCalendar
+
+logger = logging.getLogger(__name__)
+_ET_TZ = ZoneInfo("America/New_York")
 
 PRIMARY_MIN_VOLUME = 500_000
 PENNY_MIN_VOLUME = 500_000
@@ -227,6 +235,75 @@ def _extract_spread_pct(item: dict) -> float | None:
     return None
 
 
+def _recent_us_trading_days(count: int = 4) -> list[date]:
+    cal = UsMarketCalendar()
+    cursor = datetime.now(_ET_TZ).date() - timedelta(days=1)
+    days: list[date] = []
+    for _ in range(21):
+        if cal.is_trading_day(cursor):
+            days.append(cursor)
+            if len(days) >= count:
+                break
+        cursor -= timedelta(days=1)
+    return days
+
+
+def _fetch_polygon_grouped_daily(client: RESTClient) -> list[dict]:
+    """Free-tier Polygon fallback using national-exchange grouped daily aggs."""
+    trading_days = _recent_us_trading_days(count=5)
+    latest_rows: list = []
+    latest_idx = -1
+    for idx, day in enumerate(trading_days):
+        rows = list(
+            client.get_grouped_daily_aggs(date=day.isoformat(), include_otc=False) or []
+        )
+        if rows:
+            latest_rows = rows
+            latest_idx = idx
+            break
+    if not latest_rows:
+        return []
+
+    prev_vol_by_ticker: dict[str, float] = {}
+    if latest_idx + 1 < len(trading_days):
+        prev_day = trading_days[latest_idx + 1]
+        prev_rows = list(
+            client.get_grouped_daily_aggs(date=prev_day.isoformat(), include_otc=False)
+            or []
+        )
+        for agg in prev_rows:
+            sym = str(getattr(agg, "ticker", "") or "").strip().upper()
+            vol = float(getattr(agg, "volume", 0) or 0.0)
+            if sym and vol > 0.0:
+                prev_vol_by_ticker[sym] = vol
+
+    results: list[dict] = []
+    for agg in latest_rows:
+        symbol = str(getattr(agg, "ticker", "") or "").strip().upper()
+        if not symbol or not symbol.isalpha() or len(symbol) > 5:
+            continue
+        if getattr(agg, "otc", False):
+            continue
+        price = float(getattr(agg, "close", 0.0) or 0.0)
+        if price <= 0.0:
+            continue
+        volume = int(getattr(agg, "volume", 0) or 0)
+        prev_vol = prev_vol_by_ticker.get(symbol, 0.0)
+        rvol = (volume / prev_vol) if prev_vol > 0.0 else 1.0
+        spread_pct = (0.01 / price) if price >= 1.0 else max(0.0001, price * 0.005) / price
+        results.append(
+            {
+                "symbol": symbol,
+                "venue": "NASDAQ",
+                "price": price,
+                "volume": volume,
+                "rvol": float(rvol),
+                "spread_pct": float(spread_pct),
+            }
+        )
+    return results
+
+
 def _fetch_polygon_snapshots() -> list[dict]:
     api_key = os.environ.get("POLYGON_API_KEY", "").strip()
     if not api_key:
@@ -234,7 +311,14 @@ def _fetch_polygon_snapshots() -> list[dict]:
             "POLYGON_API_KEY is not set and no snapshot_provider was supplied"
         )
     client = RESTClient(api_key=api_key)
-    snapshots = client.get_snapshot_all("stocks", include_otc=True)
+    try:
+        snapshots = client.get_snapshot_all("stocks", include_otc=True)
+    except BadResponse as exc:
+        logger.warning(
+            "Polygon snapshot endpoint unavailable (%s); falling back to grouped daily aggs",
+            exc,
+        )
+        return _fetch_polygon_grouped_daily(client)
     results: list[dict] = []
     for snap in snapshots:
         symbol = getattr(snap, "ticker", None)
