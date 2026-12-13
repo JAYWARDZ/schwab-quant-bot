@@ -1,0 +1,2414 @@
+{
+  "bars": [
+    {
+      "ts_utc_ns": 1788269400000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34200,
+      "et_weekday": 1,
+      "open": 6.78,
+      "high": 6.79,
+      "low": 6.76,
+      "close": 6.77,
+      "volume": 6713.0,
+      "bid": 6.76,
+      "ask": 6.78,
+      "bid_size": 1500,
+      "ask_size": 1200,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269460000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34260,
+      "et_weekday": 1,
+      "open": 6.77,
+      "high": 6.8,
+      "low": 6.75,
+      "close": 6.77,
+      "volume": 4372.0,
+      "bid": 6.76,
+      "ask": 6.78,
+      "bid_size": 1400,
+      "ask_size": 2400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269520000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34320,
+      "et_weekday": 1,
+      "open": 6.77,
+      "high": 6.79,
+      "low": 6.76,
+      "close": 6.77,
+      "volume": 4929.0,
+      "bid": 6.76,
+      "ask": 6.78,
+      "bid_size": 1900,
+      "ask_size": 300,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269580000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34380,
+      "et_weekday": 1,
+      "open": 6.77,
+      "high": 6.8,
+      "low": 6.76,
+      "close": 6.78,
+      "volume": 3743.0,
+      "bid": 6.77,
+      "ask": 6.79,
+      "bid_size": 2100,
+      "ask_size": 2000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269640000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34440,
+      "et_weekday": 1,
+      "open": 6.78,
+      "high": 6.8,
+      "low": 6.76,
+      "close": 6.79,
+      "volume": 4695.0,
+      "bid": 6.78,
+      "ask": 6.79,
+      "bid_size": 200,
+      "ask_size": 1700,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269700000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34500,
+      "et_weekday": 1,
+      "open": 6.79,
+      "high": 6.81,
+      "low": 6.75,
+      "close": 6.78,
+      "volume": 4756.0,
+      "bid": 6.78,
+      "ask": 6.79,
+      "bid_size": 2000,
+      "ask_size": 1300,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269760000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34560,
+      "et_weekday": 1,
+      "open": 6.78,
+      "high": 6.8,
+      "low": 6.77,
+      "close": 6.79,
+      "volume": 4532.0,
+      "bid": 6.78,
+      "ask": 6.8,
+      "bid_size": 1300,
+      "ask_size": 2100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269820000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34620,
+      "et_weekday": 1,
+      "open": 6.79,
+      "high": 6.81,
+      "low": 6.77,
+      "close": 6.8,
+      "volume": 3816.0,
+      "bid": 6.8,
+      "ask": 6.81,
+      "bid_size": 1200,
+      "ask_size": 700,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269880000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34680,
+      "et_weekday": 1,
+      "open": 6.8,
+      "high": 6.8,
+      "low": 6.77,
+      "close": 6.79,
+      "volume": 4598.0,
+      "bid": 6.78,
+      "ask": 6.79,
+      "bid_size": 1600,
+      "ask_size": 1500,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788269940000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34740,
+      "et_weekday": 1,
+      "open": 6.79,
+      "high": 6.83,
+      "low": 6.77,
+      "close": 6.8,
+      "volume": 3860.0,
+      "bid": 6.79,
+      "ask": 6.81,
+      "bid_size": 200,
+      "ask_size": 1600,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270000000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34800,
+      "et_weekday": 1,
+      "open": 6.8,
+      "high": 6.81,
+      "low": 6.78,
+      "close": 6.8,
+      "volume": 3539.0,
+      "bid": 6.8,
+      "ask": 6.81,
+      "bid_size": 1800,
+      "ask_size": 1400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270060000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34860,
+      "et_weekday": 1,
+      "open": 6.8,
+      "high": 6.82,
+      "low": 6.79,
+      "close": 6.82,
+      "volume": 4068.0,
+      "bid": 6.81,
+      "ask": 6.83,
+      "bid_size": 1500,
+      "ask_size": 1600,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270120000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34920,
+      "et_weekday": 1,
+      "open": 6.82,
+      "high": 6.84,
+      "low": 6.8,
+      "close": 6.83,
+      "volume": 3565.0,
+      "bid": 6.82,
+      "ask": 6.83,
+      "bid_size": 1000,
+      "ask_size": 1000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270180000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 34980,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.84,
+      "low": 6.79,
+      "close": 6.82,
+      "volume": 4087.0,
+      "bid": 6.81,
+      "ask": 6.83,
+      "bid_size": 2000,
+      "ask_size": 1700,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270240000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35040,
+      "et_weekday": 1,
+      "open": 6.82,
+      "high": 6.84,
+      "low": 6.81,
+      "close": 6.83,
+      "volume": 4132.0,
+      "bid": 6.82,
+      "ask": 6.85,
+      "bid_size": 2400,
+      "ask_size": 1000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270300000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35100,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.86,
+      "low": 6.79,
+      "close": 6.81,
+      "volume": 2982.0,
+      "bid": 6.8,
+      "ask": 6.82,
+      "bid_size": 1900,
+      "ask_size": 1700,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270360000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35160,
+      "et_weekday": 1,
+      "open": 6.81,
+      "high": 6.85,
+      "low": 6.8,
+      "close": 6.82,
+      "volume": 3336.0,
+      "bid": 6.82,
+      "ask": 6.83,
+      "bid_size": 1800,
+      "ask_size": 700,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270420000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35220,
+      "et_weekday": 1,
+      "open": 6.82,
+      "high": 6.85,
+      "low": 6.8,
+      "close": 6.83,
+      "volume": 4213.0,
+      "bid": 6.82,
+      "ask": 6.84,
+      "bid_size": 600,
+      "ask_size": 1900,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270480000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35280,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.83,
+      "low": 6.8,
+      "close": 6.83,
+      "volume": 3085.0,
+      "bid": 6.82,
+      "ask": 6.85,
+      "bid_size": 600,
+      "ask_size": 1900,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270540000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35340,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.85,
+      "low": 6.8,
+      "close": 6.83,
+      "volume": 2980.0,
+      "bid": 6.82,
+      "ask": 6.85,
+      "bid_size": 1800,
+      "ask_size": 1400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270600000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35400,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.85,
+      "low": 6.8,
+      "close": 6.83,
+      "volume": 3842.0,
+      "bid": 6.82,
+      "ask": 6.83,
+      "bid_size": 1700,
+      "ask_size": 200,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270660000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35460,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.83,
+      "low": 6.82,
+      "close": 6.83,
+      "volume": 3971.0,
+      "bid": 6.82,
+      "ask": 6.85,
+      "bid_size": 700,
+      "ask_size": 2400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270720000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35520,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.84,
+      "low": 6.83,
+      "close": 6.83,
+      "volume": 3166.0,
+      "bid": 6.82,
+      "ask": 6.83,
+      "bid_size": 700,
+      "ask_size": 2200,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270780000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35580,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.83,
+      "low": 6.81,
+      "close": 6.83,
+      "volume": 4168.0,
+      "bid": 6.82,
+      "ask": 6.84,
+      "bid_size": 1000,
+      "ask_size": 1100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270840000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35640,
+      "et_weekday": 1,
+      "open": 6.83,
+      "high": 6.87,
+      "low": 6.82,
+      "close": 6.84,
+      "volume": 4115.0,
+      "bid": 6.83,
+      "ask": 6.85,
+      "bid_size": 2100,
+      "ask_size": 1100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270900000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35700,
+      "et_weekday": 1,
+      "open": 6.84,
+      "high": 6.87,
+      "low": 6.83,
+      "close": 6.85,
+      "volume": 2846.0,
+      "bid": 6.84,
+      "ask": 6.86,
+      "bid_size": 300,
+      "ask_size": 2100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788270960000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35760,
+      "et_weekday": 1,
+      "open": 6.85,
+      "high": 6.87,
+      "low": 6.83,
+      "close": 6.85,
+      "volume": 2445.0,
+      "bid": 6.84,
+      "ask": 6.86,
+      "bid_size": 1400,
+      "ask_size": 1100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271020000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35820,
+      "et_weekday": 1,
+      "open": 6.85,
+      "high": 6.87,
+      "low": 6.83,
+      "close": 6.86,
+      "volume": 3503.0,
+      "bid": 6.85,
+      "ask": 6.88,
+      "bid_size": 1100,
+      "ask_size": 2400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271080000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35880,
+      "et_weekday": 1,
+      "open": 6.86,
+      "high": 6.86,
+      "low": 6.83,
+      "close": 6.86,
+      "volume": 2313.0,
+      "bid": 6.85,
+      "ask": 6.88,
+      "bid_size": 1600,
+      "ask_size": 1100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271140000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 35940,
+      "et_weekday": 1,
+      "open": 6.86,
+      "high": 6.89,
+      "low": 6.85,
+      "close": 6.87,
+      "volume": 2990.0,
+      "bid": 6.86,
+      "ask": 6.89,
+      "bid_size": 1700,
+      "ask_size": 300,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271200000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36000,
+      "et_weekday": 1,
+      "open": 6.87,
+      "high": 6.89,
+      "low": 6.86,
+      "close": 6.88,
+      "volume": 2647.0,
+      "bid": 6.88,
+      "ask": 6.89,
+      "bid_size": 500,
+      "ask_size": 1400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271260000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36060,
+      "et_weekday": 1,
+      "open": 6.88,
+      "high": 6.9,
+      "low": 6.84,
+      "close": 6.87,
+      "volume": 3559.0,
+      "bid": 6.86,
+      "ask": 6.88,
+      "bid_size": 300,
+      "ask_size": 1800,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271320000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36120,
+      "et_weekday": 1,
+      "open": 6.87,
+      "high": 6.9,
+      "low": 6.86,
+      "close": 6.87,
+      "volume": 3907.0,
+      "bid": 6.86,
+      "ask": 6.88,
+      "bid_size": 200,
+      "ask_size": 300,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271380000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36180,
+      "et_weekday": 1,
+      "open": 6.87,
+      "high": 6.9,
+      "low": 6.86,
+      "close": 6.87,
+      "volume": 3032.0,
+      "bid": 6.86,
+      "ask": 6.88,
+      "bid_size": 2000,
+      "ask_size": 200,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271440000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36240,
+      "et_weekday": 1,
+      "open": 6.87,
+      "high": 6.88,
+      "low": 6.84,
+      "close": 6.87,
+      "volume": 2581.0,
+      "bid": 6.86,
+      "ask": 6.88,
+      "bid_size": 2200,
+      "ask_size": 1300,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271500000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36300,
+      "et_weekday": 1,
+      "open": 6.87,
+      "high": 6.87,
+      "low": 6.85,
+      "close": 6.87,
+      "volume": 3586.0,
+      "bid": 6.86,
+      "ask": 6.89,
+      "bid_size": 1100,
+      "ask_size": 1400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271560000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36360,
+      "et_weekday": 1,
+      "open": 6.87,
+      "high": 6.9,
+      "low": 6.85,
+      "close": 6.87,
+      "volume": 3633.0,
+      "bid": 6.86,
+      "ask": 6.89,
+      "bid_size": 1500,
+      "ask_size": 1600,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271620000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36420,
+      "et_weekday": 1,
+      "open": 6.87,
+      "high": 6.89,
+      "low": 6.84,
+      "close": 6.88,
+      "volume": 2290.0,
+      "bid": 6.86,
+      "ask": 6.89,
+      "bid_size": 1400,
+      "ask_size": 2000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271680000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36480,
+      "et_weekday": 1,
+      "open": 6.88,
+      "high": 6.9,
+      "low": 6.85,
+      "close": 6.89,
+      "volume": 3521.0,
+      "bid": 6.88,
+      "ask": 6.9,
+      "bid_size": 2300,
+      "ask_size": 1100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271740000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36540,
+      "et_weekday": 1,
+      "open": 6.89,
+      "high": 6.9,
+      "low": 6.88,
+      "close": 6.89,
+      "volume": 2923.0,
+      "bid": 6.88,
+      "ask": 6.9,
+      "bid_size": 500,
+      "ask_size": 2000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271800000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36600,
+      "et_weekday": 1,
+      "open": 6.89,
+      "high": 6.93,
+      "low": 6.89,
+      "close": 6.91,
+      "volume": 2011.0,
+      "bid": 6.9,
+      "ask": 6.93,
+      "bid_size": 1200,
+      "ask_size": 600,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271860000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36660,
+      "et_weekday": 1,
+      "open": 6.91,
+      "high": 6.91,
+      "low": 6.89,
+      "close": 6.9,
+      "volume": 2402.0,
+      "bid": 6.89,
+      "ask": 6.92,
+      "bid_size": 1100,
+      "ask_size": 900,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271920000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36720,
+      "et_weekday": 1,
+      "open": 6.9,
+      "high": 6.9,
+      "low": 6.88,
+      "close": 6.9,
+      "volume": 3100.0,
+      "bid": 6.89,
+      "ask": 6.91,
+      "bid_size": 700,
+      "ask_size": 2000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788271980000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36780,
+      "et_weekday": 1,
+      "open": 6.9,
+      "high": 6.93,
+      "low": 6.87,
+      "close": 6.9,
+      "volume": 2055.0,
+      "bid": 6.89,
+      "ask": 6.91,
+      "bid_size": 1100,
+      "ask_size": 2100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272040000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36840,
+      "et_weekday": 1,
+      "open": 6.9,
+      "high": 6.91,
+      "low": 6.89,
+      "close": 6.9,
+      "volume": 3355.0,
+      "bid": 6.89,
+      "ask": 6.91,
+      "bid_size": 1600,
+      "ask_size": 1400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272100000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36900,
+      "et_weekday": 1,
+      "open": 6.9,
+      "high": 6.91,
+      "low": 6.89,
+      "close": 6.9,
+      "volume": 2422.0,
+      "bid": 6.9,
+      "ask": 6.91,
+      "bid_size": 2200,
+      "ask_size": 2100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272160000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 36960,
+      "et_weekday": 1,
+      "open": 6.9,
+      "high": 6.93,
+      "low": 6.87,
+      "close": 6.91,
+      "volume": 3111.0,
+      "bid": 6.9,
+      "ask": 6.92,
+      "bid_size": 1700,
+      "ask_size": 500,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272220000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37020,
+      "et_weekday": 1,
+      "open": 6.91,
+      "high": 6.94,
+      "low": 6.91,
+      "close": 6.92,
+      "volume": 2246.0,
+      "bid": 6.91,
+      "ask": 6.93,
+      "bid_size": 1400,
+      "ask_size": 300,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272280000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37080,
+      "et_weekday": 1,
+      "open": 6.92,
+      "high": 6.93,
+      "low": 6.91,
+      "close": 6.92,
+      "volume": 2685.0,
+      "bid": 6.91,
+      "ask": 6.93,
+      "bid_size": 2200,
+      "ask_size": 300,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272340000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37140,
+      "et_weekday": 1,
+      "open": 6.92,
+      "high": 6.95,
+      "low": 6.91,
+      "close": 6.94,
+      "volume": 2745.0,
+      "bid": 6.93,
+      "ask": 6.96,
+      "bid_size": 2400,
+      "ask_size": 200,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272400000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37200,
+      "et_weekday": 1,
+      "open": 6.94,
+      "high": 6.96,
+      "low": 6.9,
+      "close": 6.92,
+      "volume": 2824.0,
+      "bid": 6.91,
+      "ask": 6.93,
+      "bid_size": 2100,
+      "ask_size": 500,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272460000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37260,
+      "et_weekday": 1,
+      "open": 6.92,
+      "high": 6.95,
+      "low": 6.89,
+      "close": 6.91,
+      "volume": 3013.0,
+      "bid": 6.9,
+      "ask": 6.92,
+      "bid_size": 1200,
+      "ask_size": 500,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272520000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37320,
+      "et_weekday": 1,
+      "open": 6.91,
+      "high": 6.92,
+      "low": 6.89,
+      "close": 6.91,
+      "volume": 2044.0,
+      "bid": 6.9,
+      "ask": 6.93,
+      "bid_size": 1800,
+      "ask_size": 1000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272580000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37380,
+      "et_weekday": 1,
+      "open": 6.91,
+      "high": 6.93,
+      "low": 6.88,
+      "close": 6.91,
+      "volume": 2841.0,
+      "bid": 6.9,
+      "ask": 6.92,
+      "bid_size": 700,
+      "ask_size": 1400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272640000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37440,
+      "et_weekday": 1,
+      "open": 6.91,
+      "high": 6.94,
+      "low": 6.89,
+      "close": 6.9,
+      "volume": 3198.0,
+      "bid": 6.89,
+      "ask": 6.91,
+      "bid_size": 1900,
+      "ask_size": 1000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272700000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37500,
+      "et_weekday": 1,
+      "open": 6.9,
+      "high": 6.91,
+      "low": 6.86,
+      "close": 6.89,
+      "volume": 2642.0,
+      "bid": 6.88,
+      "ask": 6.91,
+      "bid_size": 2300,
+      "ask_size": 1100,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272760000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37560,
+      "et_weekday": 1,
+      "open": 6.89,
+      "high": 6.91,
+      "low": 6.86,
+      "close": 6.88,
+      "volume": 3090.0,
+      "bid": 6.87,
+      "ask": 6.89,
+      "bid_size": 2400,
+      "ask_size": 1000,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272820000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37620,
+      "et_weekday": 1,
+      "open": 6.88,
+      "high": 6.9,
+      "low": 6.86,
+      "close": 6.89,
+      "volume": 3048.0,
+      "bid": 6.88,
+      "ask": 6.91,
+      "bid_size": 800,
+      "ask_size": 1900,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272880000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37680,
+      "et_weekday": 1,
+      "open": 6.89,
+      "high": 6.91,
+      "low": 6.88,
+      "close": 6.89,
+      "volume": 2537.0,
+      "bid": 6.88,
+      "ask": 6.91,
+      "bid_size": 1100,
+      "ask_size": 400,
+      "venue": "NASDAQ"
+    },
+    {
+      "ts_utc_ns": 1788272940000000000,
+      "session_date_int": 20260901,
+      "et_seconds_from_midnight": 37740,
+      "et_weekday": 1,
+      "open": 6.89,
+      "high": 6.9,
+      "low": 6.86,
+      "close": 6.88,
+      "volume": 2172.0,
+      "bid": 6.87,
+      "ask": 6.89,
+      "bid_size": 1200,
+      "ask_size": 2200,
+      "venue": "NASDAQ"
+    }
+  ],
+  "expected": {
+    "micro_momentum": [
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05416,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05416,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05416,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05424,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05432,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05424,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05432,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.0544,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05432,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.0544,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.0544,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05456,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05456,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05448,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05456,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05464,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05472,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.0548,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.0548,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05488,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05488,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05496,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05504,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05496,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05496,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05496,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05496,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05496,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05496,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05504,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05512,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05512,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05528,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.0552,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.0552,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.0552,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.0552,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.0552,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05528,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05536,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05536,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05552,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05536,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05528,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05528,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05528,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.0552,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05512,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05504,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05512,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05512,
+        "stop_pct": 0.005
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.05504,
+        "stop_pct": 0.005
+      }
+    ],
+    "orb_breakout": [
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1354,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1354,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1354,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1356,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1358,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1356,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1358,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.136,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1358,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.136,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.136,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1364,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1364,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1362,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1364,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1366,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1368,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.137,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.137,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1372,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1372,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1374,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1376,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1374,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1374,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1374,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1374,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1374,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1374,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1376,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1378,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1378,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1382,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.138,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.138,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.138,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.138,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.138,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1382,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1384,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1384,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1388,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1384,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1382,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1382,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1382,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.138,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1378,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1376,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1378,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1378,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1376,
+        "stop_pct": 0.01
+      }
+    ],
+    "rsi_bb_reversion": [
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10155,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10155,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10155,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1017,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10185,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1017,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10185,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.102,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10185,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.102,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.102,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1023,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1023,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10215,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1023,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1026,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10275,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10275,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1029,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1029,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1032,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1032,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10335,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10335,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1038,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1038,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1041,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1038,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05,
+        "stop_pct": 0.01
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.05,
+        "stop_pct": 0.01
+      }
+    ],
+    "vwap_pullback": [
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10155,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10155,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10155,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1017,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10185,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1017,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10185,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.102,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10185,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.102,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.102,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1023,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1023,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10215,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1023,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10245,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1026,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10275,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10275,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1029,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1029,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1032,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10305,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1032,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10335,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10335,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1038,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1038,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1041,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1038,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10365,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1035,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10335,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.1032,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10335,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": false,
+        "target_move_per_share": 0.10335,
+        "stop_pct": 0.008
+      },
+      {
+        "enter_long": false,
+        "exit_long": true,
+        "target_move_per_share": 0.1032,
+        "stop_pct": 0.008
+      }
+    ]
+  }
+}

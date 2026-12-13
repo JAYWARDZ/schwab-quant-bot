@@ -1,0 +1,103 @@
+{
+  "buy_cases": [
+    {
+      "ask_ticks": 9999,
+      "min_inc": 0,
+      "inc": 1,
+      "buy_limit_ticks": 9999
+    },
+    {
+      "ask_ticks": 10000,
+      "min_inc": 0,
+      "inc": 100,
+      "buy_limit_ticks": 10000
+    },
+    {
+      "ask_ticks": 10001,
+      "min_inc": 0,
+      "inc": 100,
+      "buy_limit_ticks": 10100
+    },
+    {
+      "ask_ticks": 68401,
+      "min_inc": 0,
+      "inc": 100,
+      "buy_limit_ticks": 68500
+    },
+    {
+      "ask_ticks": 9950,
+      "min_inc": 100,
+      "inc": 100,
+      "buy_limit_ticks": 10000
+    }
+  ],
+  "sell_cases": [
+    {
+      "bid_ticks": 68500,
+      "slippage_pct": 0.005,
+      "min_inc": 0,
+      "sell_limit_ticks": 68100,
+      "stop_ticks": 67815
+    },
+    {
+      "bid_ticks": 10000,
+      "slippage_pct": 0.005,
+      "min_inc": 0,
+      "sell_limit_ticks": 9950,
+      "stop_ticks": 9900
+    },
+    {
+      "bid_ticks": 5000,
+      "slippage_pct": 0.005,
+      "min_inc": 0,
+      "sell_limit_ticks": 4975,
+      "stop_ticks": 4950
+    },
+    {
+      "bid_ticks": 5000,
+      "slippage_pct": 0.005,
+      "min_inc": 100,
+      "sell_limit_ticks": 4900,
+      "stop_ticks": 4950
+    },
+    {
+      "bid_ticks": 50,
+      "slippage_pct": 0.99,
+      "min_inc": 0,
+      "sell_limit_ticks": 1,
+      "stop_ticks": 50
+    }
+  ],
+  "overnight_session_cases": [
+    {
+      "et_sec": 84600,
+      "et_weekday": 0,
+      "entry_allowed": true,
+      "should_flatten": false
+    },
+    {
+      "et_sec": 8100,
+      "et_weekday": 1,
+      "entry_allowed": true,
+      "should_flatten": false
+    },
+    {
+      "et_sec": 43200,
+      "et_weekday": 1,
+      "entry_allowed": false,
+      "should_flatten": false
+    },
+    {
+      "et_sec": 71700,
+      "et_weekday": 4,
+      "entry_allowed": false,
+      "should_flatten": true
+    },
+    {
+      "et_sec": 75600,
+      "et_weekday": 5,
+      "entry_allowed": false,
+      "should_flatten": false
+    }
+  ]
+}

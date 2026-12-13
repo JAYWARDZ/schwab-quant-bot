@@ -1,0 +1,91 @@
+{
+  "initial_settled_cash_ticks": 20000000,
+  "bars": [
+    {
+      "ts_utc_ns": 1767623700000000000,
+      "session_date_int": 20260105,
+      "et_seconds_from_midnight": 34500,
+      "et_weekday": 0,
+      "open": 5.0,
+      "high": 5.02,
+      "low": 4.99,
+      "close": 5.01,
+      "volume": 1000.0,
+      "bid": 5.0,
+      "ask": 5.01,
+      "bid_size": 100,
+      "ask_size": 100
+    },
+    {
+      "ts_utc_ns": 1767623760000000000,
+      "session_date_int": 20260105,
+      "et_seconds_from_midnight": 34560,
+      "et_weekday": 0,
+      "open": 5.0,
+      "high": 5.02,
+      "low": 4.99,
+      "close": 5.01,
+      "volume": 1000.0,
+      "bid": 5.0,
+      "ask": 5.01,
+      "bid_size": 100,
+      "ask_size": 100
+    },
+    {
+      "ts_utc_ns": 1767623820000000000,
+      "session_date_int": 20260105,
+      "et_seconds_from_midnight": 34620,
+      "et_weekday": 0,
+      "open": 5.0,
+      "high": 5.02,
+      "low": 4.99,
+      "close": 5.01,
+      "volume": 1000.0,
+      "bid": 5.0,
+      "ask": 5.01,
+      "bid_size": 100,
+      "ask_size": 100
+    },
+    {
+      "ts_utc_ns": 1767623880000000000,
+      "session_date_int": 20260105,
+      "et_seconds_from_midnight": 34680,
+      "et_weekday": 0,
+      "open": 5.0,
+      "high": 5.02,
+      "low": 4.99,
+      "close": 5.01,
+      "volume": 5000.0,
+      "bid": 5.0,
+      "ask": 5.01,
+      "bid_size": 800,
+      "ask_size": 100
+    }
+  ],
+  "partial_buy_qty": 15,
+  "partial_sell_qty": 7,
+  "expected_submitted": [
+    {
+      "order_id": "ORD-BUY-0001",
+      "side": "BUY",
+      "shares": 39,
+      "limit_price_ticks": 50100
+    },
+    {
+      "order_id": "ORD-SELL-0002",
+      "side": "SELL",
+      "shares": 15,
+      "limit_price_ticks": 50200
+    },
+    {
+      "order_id": "ORD-SELL-0003",
+      "side": "SELL",
+      "shares": 8,
+      "limit_price_ticks": 49200
+    }
+  ],
+  "expected_canceled": [
+    "ORD-SELL-0002"
+  ],
+  "expected_final_settled_cash_ticks": 19248500
+}

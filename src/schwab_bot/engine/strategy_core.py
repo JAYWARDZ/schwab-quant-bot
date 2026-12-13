@@ -44,7 +44,7 @@ from schwab_bot.explainability.models import (
     format_plain_english_narrative,
 )
 from schwab_bot.session import SessionMode, SessionPolicy
-from schwab_bot.strategies.incremental import BarEvent, BarSignal, QuoteEvent, SignalEngine
+from schwab_bot.engine.signals import BarEvent, BarSignal, QuoteEvent, SignalEngine
 
 _ET_TZ = ZoneInfo("America/New_York")
 
