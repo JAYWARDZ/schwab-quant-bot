@@ -18,6 +18,9 @@ from schwab_bot.strategies.base import (
     prepare_bar_frame,
 )
 
+from schwab_bot.session import SessionPolicy
+from schwab_bot.strategies.incremental import MicroMomentumSignalEngine
+
 _ENTRY_START_ET = time(9, 35)
 _EOD_FLAT_ET = time(15, 55)
 
@@ -64,6 +67,16 @@ class MicroMomentumStrategy(BaseExplainableStrategy):
                 "target_pct": [0.006, 0.008, 0.012],
             },
         )
+
+    @classmethod
+    def create_signal_engine(
+        cls,
+        params: dict[str, float],
+        session_policy: SessionPolicy | None = None,
+    ) -> MicroMomentumSignalEngine:
+        """Create the O(1) incremental signal engine for Micro-Momentum L1."""
+        merged = {**cls.meta().default_params, **params}
+        return MicroMomentumSignalEngine(merged, session_policy=session_policy)
 
     @classmethod
     def evaluate_signals_df(cls, df: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:

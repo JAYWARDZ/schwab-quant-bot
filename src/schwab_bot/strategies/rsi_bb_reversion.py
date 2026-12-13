@@ -14,6 +14,9 @@ from schwab_bot.strategies.base import (
     prepare_bar_frame,
 )
 
+from schwab_bot.session import SessionPolicy
+from schwab_bot.strategies.incremental import RsiBbReversionSignalEngine
+
 _ENTRY_START_ET = time(9, 45)
 _EOD_FLAT_ET = time(15, 55)
 
@@ -62,6 +65,16 @@ class RsiBbReversionStrategy(BaseExplainableStrategy):
         )
 
     @classmethod
+    def create_signal_engine(
+        cls,
+        params: dict[str, float],
+        session_policy: SessionPolicy | None = None,
+    ) -> RsiBbReversionSignalEngine:
+        """Create the O(1) incremental signal engine for RSI + Bollinger Reversion."""
+        merged = {**cls.meta().default_params, **params}
+        return RsiBbReversionSignalEngine(merged, session_policy=session_policy)
+
+    @classmethod
     def evaluate_signals_df(cls, df: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:
         defaults = cls.meta().default_params
         p = {**defaults, **params}
@@ -88,7 +101,7 @@ class RsiBbReversionStrategy(BaseExplainableStrategy):
 
         close = frame["close"]
         low = frame["low"]
-        bb_mid = close.rolling(window=bb_period, min_periods=bb_period).mean()
+        bb_mid = close.rolling(window=bb_period, min_periods=bb_period).mean().round(12)
         bb_sigma = close.rolling(window=bb_period, min_periods=bb_period).std(ddof=0)
         bb_lower = bb_mid - bb_std * bb_sigma
         rsi = _compute_rsi(close, rsi_period)

@@ -15,6 +15,9 @@ from schwab_bot.strategies.base import (
     prepare_bar_frame,
 )
 
+from schwab_bot.session import SessionPolicy
+from schwab_bot.strategies.incremental import OrbBreakoutSignalEngine
+
 _EOD_FLAT_ET = time(15, 55)
 
 
@@ -47,6 +50,16 @@ class OrbBreakoutStrategy(BaseExplainableStrategy):
                 "trailing_stop_pct": [0.008, 0.01, 0.015],
             },
         )
+
+    @classmethod
+    def create_signal_engine(
+        cls,
+        params: dict[str, float],
+        session_policy: SessionPolicy | None = None,
+    ) -> OrbBreakoutSignalEngine:
+        """Create the O(1) incremental signal engine for ORB Breakout."""
+        merged = {**cls.meta().default_params, **params}
+        return OrbBreakoutSignalEngine(merged, session_policy=session_policy)
 
     @classmethod
     def evaluate_signals_df(cls, df: pd.DataFrame, params: dict[str, float]) -> pd.DataFrame:
