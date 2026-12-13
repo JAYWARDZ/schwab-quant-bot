@@ -1,0 +1,7 @@
+[package]
+name = "schwab_core"
+version = "0.1.0"
+edition = "2021"
+description = "1:1 Rust twin of schwab-quant-bot deterministic core (zero external dependencies)"
+
+[dependencies]

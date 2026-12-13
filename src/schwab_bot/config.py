@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+from schwab_bot.session import SessionMode, SessionPolicy, parse_hhmm_to_sec
 
 
 class TradingStage(StrEnum):
@@ -93,7 +96,15 @@ class BotConfig(BaseModel):
     max_active_symbols: int = Field(default=50, ge=1)
     eod_flat_et: str = "15:55"
     max_exit_slippage_pct: float = Field(default=0.005, ge=0.0, le=1.0)
+    disaster_stop_pct: float = Field(default=0.05, gt=0.0, lt=1.0)
     schwab_max_req_per_min: int = Field(default=100, ge=1, le=120)
+    session_mode: SessionMode = SessionMode.REGULAR_ONLY
+    entry_start_et: str = "09:30"
+    entry_end_et: str | None = None
+    flatten_et: str | None = None
+    weekend_flatten_et: str | None = None
+    vwap_reset_et: str = "09:30"
+    order_session: Literal["NORMAL", "AM", "PM", "SEAMLESS"] = "NORMAL"
 
     @model_validator(mode="after")
     def _validate_cross_field_invariants(self) -> BotConfig:
@@ -101,4 +112,51 @@ class BotConfig(BaseModel):
             raise ValueError("primary_min_price cannot exceed max_price")
         if self.pdt_unlock_floor < self.pdt_hard_floor:
             raise ValueError("pdt_unlock_floor cannot be below pdt_hard_floor")
+        # Validate clock strings eagerly
+        parse_hhmm_to_sec(self.eod_flat_et)
+        parse_hhmm_to_sec(self.entry_start_et)
+        if self.entry_end_et is not None:
+            parse_hhmm_to_sec(self.entry_end_et)
+        if self.flatten_et is not None:
+            parse_hhmm_to_sec(self.flatten_et)
+        if self.weekend_flatten_et is not None:
+            parse_hhmm_to_sec(self.weekend_flatten_et)
+        parse_hhmm_to_sec(self.vwap_reset_et)
         return self
+
+    def to_session_policy(self) -> SessionPolicy:
+        """Build a 1:1 Rust-portable integer-clock SessionPolicy from this BotConfig."""
+        entry_start = parse_hhmm_to_sec(self.entry_start_et)
+        if self.entry_end_et is not None:
+            entry_end = parse_hhmm_to_sec(self.entry_end_et)
+        elif self.session_mode == SessionMode.REGULAR_ONLY:
+            entry_end = parse_hhmm_to_sec(self.eod_flat_et)
+        elif self.session_mode == SessionMode.EXTENDED_HOURS:
+            entry_end = parse_hhmm_to_sec("19:55")
+        else:
+            entry_end = entry_start  # full 24h cycle
+
+        flatten_sec: int | None
+        if self.flatten_et is not None:
+            flatten_sec = parse_hhmm_to_sec(self.flatten_et)
+        elif self.session_mode in (SessionMode.REGULAR_ONLY, SessionMode.EXTENDED_HOURS):
+            flatten_sec = parse_hhmm_to_sec(self.eod_flat_et)
+        else:
+            flatten_sec = None
+
+        weekend_day: int | None = None
+        weekend_sec: int | None = None
+        if self.weekend_flatten_et is not None:
+            weekend_day = 4  # Friday
+            weekend_sec = parse_hhmm_to_sec(self.weekend_flatten_et)
+
+        return SessionPolicy(
+            mode=self.session_mode,
+            entry_start_sec=entry_start,
+            entry_end_sec=entry_end,
+            flatten_sec=flatten_sec,
+            weekend_flatten_weekday=weekend_day,
+            weekend_flatten_sec=weekend_sec,
+            vwap_reset_sec=parse_hhmm_to_sec(self.vwap_reset_et),
+            order_session=self.order_session,
+        )

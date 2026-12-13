@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pydantic import BaseModel
 
 from schwab_bot.config import BotConfig, commission_for_venue
+from schwab_bot.engine.ticks import TICKS_PER_DOLLAR, dollars_to_ticks, notional_ticks
 from schwab_bot.explainability.models import CostCheckSnapshot
 
 
@@ -56,16 +57,28 @@ def evaluate_cost_gate(
     target_val = float(target_move_per_share) if math.isfinite(target_move_per_share) else 0.0
 
     spread_dollars = ask_val - bid_val
-    spread_pct = spread_dollars / ask_val if ask_val > 0.0 else 0.0
     venue_commission = commission_for_venue(quote.venue)
-
     effective_shares = max(0, shares)
-    round_trip_cost = max(0.0, spread_dollars) * effective_shares + 2.0 * venue_commission
-    expected_gross_profit = max(0.0, target_val) * effective_shares
-    if round_trip_cost > 0.0:
-        reward_to_cost_ratio = expected_gross_profit / round_trip_cost
+
+    bid_ticks = dollars_to_ticks(bid_val) if bid_val > 0.0 else 0
+    ask_ticks = dollars_to_ticks(ask_val) if ask_val > 0.0 else 0
+    target_ticks = dollars_to_ticks(target_val) if target_val > 0.0 else 0
+    max_price_ticks = dollars_to_ticks(config.max_price)
+    comm_ticks = dollars_to_ticks(venue_commission)
+    spread_ticks = ask_ticks - bid_ticks if (ask_ticks > 0 and bid_ticks > 0) else 0
+    spread_pct = (spread_ticks / ask_ticks) if ask_ticks > 0 else 0.0
+
+    round_trip_cost_ticks = (
+        notional_ticks(effective_shares, max(0, spread_ticks)) + 2 * comm_ticks
+    )
+    expected_gross_ticks = notional_ticks(effective_shares, max(0, target_ticks))
+
+    round_trip_cost = round_trip_cost_ticks / TICKS_PER_DOLLAR
+    expected_gross_profit = expected_gross_ticks / TICKS_PER_DOLLAR
+    if round_trip_cost_ticks > 0:
+        reward_to_cost_ratio = expected_gross_ticks / round_trip_cost_ticks
     else:
-        reward_to_cost_ratio = 999_999.0 if expected_gross_profit > 0.0 else 0.0
+        reward_to_cost_ratio = 999_999.0 if expected_gross_ticks > 0 else 0.0
 
     reason = "ok"
     passed = True
@@ -75,22 +88,22 @@ def evaluate_cost_gate(
     elif age_ms > config.max_quote_age_ms:
         passed = False
         reason = f"stale quote ({age_ms:.0f}ms > {config.max_quote_age_ms}ms)"
-    elif bid_val <= 0.0 or ask_val <= 0.0:
+    elif bid_val <= 0.0 or ask_val <= 0.0 or bid_ticks <= 0 or ask_ticks <= 0:
         passed = False
         reason = "non-positive quote price"
-    elif ask_val < bid_val:
+    elif ask_ticks < bid_ticks:
         passed = False
         reason = "inverted quote (ask < bid)"
-    elif ask_val >= config.max_price:
+    elif ask_ticks >= max_price_ticks:
         passed = False
         reason = f"ask ${ask_val:.2f} >= max_price ${config.max_price:.2f}"
-    elif spread_pct > config.max_spread_pct:
+    elif spread_pct > config.max_spread_pct + 1e-12:
         passed = False
         reason = f"spread {spread_pct * 100:.2f}% > max {config.max_spread_pct * 100:.2f}%"
-    elif shares <= 0 or target_val <= 0.0:
+    elif shares <= 0 or target_ticks <= 0:
         passed = False
         reason = "non-positive shares or target move"
-    elif expected_gross_profit < round_trip_cost * config.min_reward_to_cost_ratio:
+    elif expected_gross_ticks + 1e-9 < round_trip_cost_ticks * config.min_reward_to_cost_ratio:
         passed = False
         reason = (
             f"reward/cost {reward_to_cost_ratio:.2f}x < "
