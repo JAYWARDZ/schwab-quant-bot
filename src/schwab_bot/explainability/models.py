@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+import threading
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -100,10 +100,49 @@ class ExplanationStore:
         self.jsonl_path = Path(jsonl_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = self._open_connection()
         self._init_schema()
 
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._conn = self._open_connection()
+        return self._conn
+
+    def close(self) -> None:
+        """Close the persistent SQLite connection cleanly."""
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def __enter__(self) -> ExplanationStore:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
     def _init_schema(self) -> None:
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 conn.execute(
                     """
@@ -140,7 +179,8 @@ class ExplanationStore:
         )
         payload_json = saved.model_dump_json()
 
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 conn.execute(
                     """
@@ -161,9 +201,8 @@ class ExplanationStore:
                         payload_json,
                     ),
                 )
-
-        with self.jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(payload_json + "\n")
+            with self.jsonl_path.open("a", encoding="utf-8") as fh:
+                fh.write(payload_json + "\n")
 
         return saved
 
@@ -190,7 +229,8 @@ class ExplanationStore:
         )
         params.append(limit)
 
-        with closing(sqlite3.connect(self.db_path)) as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             rows = conn.execute(sql, params).fetchall()
 
         return [TradeExplanation.model_validate_json(row[0]) for row in rows]

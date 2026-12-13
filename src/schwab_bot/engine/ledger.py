@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from contextlib import closing
+import threading
 from datetime import date, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from schwab_bot.config import BotConfig
+from schwab_bot.engine.ticks import TICKS_PER_DOLLAR, dollars_to_ticks
 
 
 class InsufficientSettledCashError(Exception):
@@ -124,13 +125,49 @@ class SettledCashLedger:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.calendar = calendar or UsMarketCalendar()
+        self._lock = threading.RLock()
+        self._conn = self._open_connection()
         self._init_schema(initial_settled_cash)
 
-    def _connect(self) -> closing[sqlite3.Connection]:
-        return closing(sqlite3.connect(self.db_path))
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._conn = self._open_connection()
+        return self._conn
+
+    def close(self) -> None:
+        """Close the persistent SQLite connection cleanly."""
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def __enter__(self) -> SettledCashLedger:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._conn = None
 
     def _init_schema(self, initial_settled_cash: float) -> None:
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 conn.execute(
                     """
@@ -190,7 +227,8 @@ class SettledCashLedger:
 
     def open_reservations(self) -> dict[str, float]:
         """Return mapping of order_id -> remaining reserved USD amount."""
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             rows = conn.execute(
                 "SELECT order_id, remaining_amount FROM open_reservations"
             ).fetchall()
@@ -198,13 +236,15 @@ class SettledCashLedger:
 
     def settle_due(self, as_of: date) -> float:
         """Promote any unsettled proceeds due on or before ``as_of`` into settled cash."""
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 return self._settle_due_conn(conn, as_of)
 
     def available_settled_cash(self, as_of: date) -> float:
         """Return settled cash minus open buy reservations after settling due buckets."""
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 self._settle_due_conn(conn, as_of)
                 return self._available_conn(conn)
@@ -217,16 +257,25 @@ class SettledCashLedger:
     ) -> SlotAllocation:
         """Compute active slot count, per-slot budget, and whole-share order quantity."""
         avail = self.available_settled_cash(as_of)
-        if avail < config.min_slot_notional or limit_price <= 0.0:
+        if not math.isfinite(limit_price) or limit_price <= 0.0:
+            return SlotAllocation(active_slots=0, slot_budget=0.0, shares=0)
+        avail_ticks = dollars_to_ticks(avail)
+        min_slot_ticks = dollars_to_ticks(config.min_slot_notional)
+        price_ticks = dollars_to_ticks(limit_price)
+        if avail_ticks < min_slot_ticks or price_ticks <= 0:
             return SlotAllocation(active_slots=0, slot_budget=0.0, shares=0)
 
         active_slots = max(
             1,
-            min(config.target_slots, int(avail // config.min_slot_notional)),
+            min(config.target_slots, int(avail_ticks // min_slot_ticks)),
         )
-        slot_budget = avail / active_slots
-        shares = math.floor(slot_budget / limit_price)
-        return SlotAllocation(active_slots=active_slots, slot_budget=slot_budget, shares=shares)
+        slot_budget_ticks = avail_ticks // active_slots
+        shares = int(slot_budget_ticks // price_ticks)
+        return SlotAllocation(
+            active_slots=active_slots,
+            slot_budget=avail / active_slots,
+            shares=shares,
+        )
 
     def reserve_buy(
         self,
@@ -239,8 +288,10 @@ class SettledCashLedger:
         if notional < 0.0 or commission < 0.0:
             raise ValueError("notional and commission must be non-negative")
         required = notional + commission
+        required_ticks = dollars_to_ticks(required)
 
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 self._settle_due_conn(conn, as_of)
                 existing = conn.execute(
@@ -251,7 +302,7 @@ class SettledCashLedger:
                     raise ValueError(f"Reservation already exists for order_id={order_id!r}")
 
                 avail = self._available_conn(conn)
-                if avail + 1e-9 < required:
+                if dollars_to_ticks(avail) < required_ticks:
                     raise InsufficientSettledCashError(
                         f"Order {order_id} requires ${required:.2f}, "
                         f"but only ${avail:.2f} settled cash is available"
@@ -261,7 +312,7 @@ class SettledCashLedger:
                     INSERT INTO open_reservations (order_id, remaining_amount, created_date)
                     VALUES (?, ?, ?)
                     """,
-                    (order_id, required, as_of.isoformat()),
+                    (order_id, required_ticks / TICKS_PER_DOLLAR, as_of.isoformat()),
                 )
 
     def on_buy_fill(
@@ -276,7 +327,8 @@ class SettledCashLedger:
             raise ValueError("filled_notional and commission must be non-negative")
         fill_cost = filled_notional + commission
 
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 conn.execute(
                     "UPDATE settled_cash SET balance = balance - ? WHERE id = 1",
@@ -302,7 +354,8 @@ class SettledCashLedger:
 
     def on_buy_cancel(self, order_id: str) -> float:
         """Cancel an open buy reservation and return the released reserved cash."""
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 row = conn.execute(
                     "SELECT remaining_amount FROM open_reservations WHERE order_id = ?",
@@ -330,7 +383,8 @@ class SettledCashLedger:
         net_proceeds = gross_proceeds - commission
         settle_date = self.calendar.next_settlement_date(trade_date)
 
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 if net_proceeds >= 0.0:
                     conn.execute(
@@ -351,7 +405,8 @@ class SettledCashLedger:
 
     def reconcile_broker_settled_cash(self, broker_settled_cash: float, as_of: date) -> float:
         """Synchronize local settled cash with broker-reported settled cash and return drift."""
-        with self._connect() as conn:
+        with self._lock:
+            conn = self._ensure_conn()
             with conn:
                 self._settle_due_conn(conn, as_of)
                 local_settled = float(

@@ -197,3 +197,15 @@ def test_cost_gate_rejects_non_finite_quote_and_target_inputs():
         res = evaluate_cost_gate(q, shares=30, target_move_per_share=target, now_utc=now, config=cfg)
         assert res.passed is False
         assert "non-finite" in res.reason.lower()
+
+
+def test_ledger_uses_persistent_wal_connection_and_context_manager(tmp_path):
+    db_path = tmp_path / "wal_ledger.db"
+    with SettledCashLedger(db_path, initial_settled_cash=1000.0) as ledger:
+        mode = ledger._conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        assert str(mode).lower() == "wal"
+        ledger.reserve_buy("w1", notional=300.0, commission=0.0, as_of=date(2026, 11, 10))
+        assert ledger.available_settled_cash(date(2026, 11, 10)) == pytest.approx(700.0)
+    # Reopen after close preserves state
+    with SettledCashLedger(db_path, initial_settled_cash=0.0) as reopened:
+        assert reopened.available_settled_cash(date(2026, 11, 10)) == pytest.approx(700.0)

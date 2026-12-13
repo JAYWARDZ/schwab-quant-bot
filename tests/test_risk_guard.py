@@ -198,3 +198,55 @@ def test_risk_guard_rejects_non_finite_numeric_inputs(tmp_path: Path):
         }
     )
     assert guard.evaluate_entry(nan_bid_intent, 26000.0, 0.0, 0.0).allowed is False
+
+
+def test_risk_guard_atomic_try_acquire_and_reserve_prevents_concurrent_double_allocation(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import date
+
+    cfg = BotConfig(mode=AccountMode.OPTION_A_CASH_T1)
+    ledger = SettledCashLedger(tmp_path / "atomic.db", initial_settled_cash=400.0)
+    guard = RiskGuard(cfg, ledger, start_of_day_equity=400.0)
+
+    def _try(idx: int):
+        intent = _intent(symbol="XYZ", strategy=f"strat-{idx}", shares=50, price=6.50).model_copy(
+            update={"order_id": f"ord-{idx}"}
+        )
+        return guard.try_acquire_and_reserve_entry(
+            intent=intent,
+            current_equity=400.0,
+            open_long_market_value=0.0,
+            open_buy_reserves=0.0,
+            reserve_cash=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_try, range(6)))
+
+    allowed = [r for r in results if r.allowed]
+    assert len(allowed) == 1
+    owner = guard.symbol_lock_owner("XYZ")
+    assert owner is not None
+    assert len(ledger.open_reservations()) == 1
+    assert ledger.available_settled_cash(date(2026, 11, 10)) == pytest.approx(75.0)
+    ledger.close()
+
+
+def test_risk_guard_respects_extended_and_24_5_session_modes(tmp_path):
+    from schwab_bot.config import SessionMode
+
+    cfg_ext = BotConfig(
+        session_mode=SessionMode.EXTENDED_HOURS,
+        entry_start_et="04:00",
+        entry_end_et="19:55",
+        flatten_et="19:55",
+        order_session="SEAMLESS",
+    )
+    ledger = SettledCashLedger(tmp_path / "ext.db", initial_settled_cash=2000.0)
+    guard = RiskGuard(cfg_ext, ledger, start_of_day_equity=2000.0)
+    # 07:00 ET = 12:00 UTC in November (EST)
+    pre_market_utc = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
+    intent_pm = _intent(now_utc=pre_market_utc).model_copy(update={"order_id": "pm-1"})
+    res = guard.evaluate_entry(intent_pm, current_equity=2000.0, open_long_market_value=0.0, open_buy_reserves=0.0)
+    assert res.allowed is True
+    ledger.close()
