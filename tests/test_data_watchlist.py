@@ -700,3 +700,106 @@ def test_databento_bars_prefers_bbo_1m_over_mbp_1_and_caches_parquet(
     assert len(list((tmp_path / "cache").glob("bbo1m_SOFI_*.parquet"))) == 1
 
 
+def test_daily_scanner_hardened_liquidity_spread_and_range_filters(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Hardened scanner rejects KVHI-style 1-day spikes, >0.50% spreads, and NOK/ITUB-style low range."""
+    raw = [
+        # Ideal CIFR-like candidate: $6.80, tight 0.15% spread, strong 2-day vol, 11% daily range
+        {
+            "symbol": "CIFR",
+            "venue": "NASDAQ",
+            "price": 6.80,
+            "high": 7.20,
+            "low": 6.45,
+            "volume": 4_500_000,
+            "prev_volume": 3_800_000,
+            "rvol": 1.18,
+            "bid": 6.80,
+            "ask": 6.81,
+        },
+        # KVHI-style 1-day volume spike trap: today 600k, yesterday 8k -> MUST reject
+        {
+            "symbol": "KVHI",
+            "venue": "NASDAQ",
+            "price": 6.50,
+            "high": 7.10,
+            "low": 6.20,
+            "volume": 600_000,
+            "prev_volume": 8_000,
+            "rvol": 75.0,
+            "bid": 6.49,
+            "ask": 6.51,
+        },
+        # Wide spread primary (>0.50%): $6.00 with $0.05 spread = 0.83% -> MUST reject
+        {
+            "symbol": "WIDE5",
+            "venue": "NASDAQ",
+            "price": 6.00,
+            "high": 6.40,
+            "low": 5.90,
+            "volume": 1_200_000,
+            "prev_volume": 900_000,
+            "rvol": 1.33,
+            "bid": 5.98,
+            "ask": 6.03,
+        },
+        # NOK/ITUB-style flat stock: 3.0% daily range (<6.0% floor) -> MUST reject
+        {
+            "symbol": "FLAT",
+            "venue": "NYSE",
+            "price": 6.60,
+            "high": 6.70,
+            "low": 6.50,
+            "volume": 8_000_000,
+            "prev_volume": 7_500_000,
+            "rvol": 1.07,
+            "bid": 6.59,
+            "ask": 6.60,
+        },
+    ]
+    cfg = BotConfig()
+    assert cfg.scanner_max_spread_pct == pytest.approx(0.005)
+    assert cfg.scanner_min_volume == 500_000
+    assert cfg.scanner_min_prev_volume == 250_000
+    assert cfg.scanner_min_daily_range_pct == pytest.approx(0.06)
+
+    candidates = DailyScanner(cfg, snapshot_provider=lambda: raw).scan()
+    assert [c.symbol for c in candidates] == ["CIFR"]
+    assert candidates[0].daily_range_pct == pytest.approx((7.20 - 6.45) / 6.80)
+    assert candidates[0].prev_volume == 3_800_000
+
+    # Grouped-daily Polygon fallback also enforces 2-day volume & daily range when high/low present
+    calls = 0
+
+    class HardenedGroupedClient:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def get_snapshot_all(self, market_type: str, include_otc: bool = False):
+            raise BadResponse("NOT_AUTHORIZED")
+
+        def get_grouped_daily_aggs(self, date: str, include_otc: bool = False, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return [
+                    SimpleNamespace(ticker="HOTX", open=6.50, high=7.20, low=6.40, close=6.90, volume=2_500_000, otc=False),
+                    SimpleNamespace(ticker="SPIK", open=6.40, high=7.10, low=6.20, close=6.80, volume=900_000, otc=False),
+                    SimpleNamespace(ticker="SLOW", open=6.55, high=6.70, low=6.50, close=6.60, volume=6_000_000, otc=False),
+                ]
+            return [
+                SimpleNamespace(ticker="HOTX", open=6.30, high=6.85, low=6.20, close=6.55, volume=1_800_000, otc=False),
+                SimpleNamespace(ticker="SPIK", open=6.30, high=6.50, low=6.25, close=6.40, volume=12_000, otc=False),
+                SimpleNamespace(ticker="SLOW", open=6.50, high=6.62, low=6.46, close=6.55, volume=5_500_000, otc=False),
+            ]
+
+    monkeypatch.setenv("POLYGON_API_KEY", "test-key")
+    monkeypatch.setattr("schwab_bot.data.watchlist.RESTClient", HardenedGroupedClient)
+    grouped_candidates = DailyScanner(cfg).scan()
+    assert [c.symbol for c in grouped_candidates] == ["HOTX"]
+    assert grouped_candidates[0].daily_range_pct is not None
+    assert grouped_candidates[0].daily_range_pct >= 0.06
+
+
+

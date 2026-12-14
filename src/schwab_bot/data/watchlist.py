@@ -45,6 +45,8 @@ class ScannerCandidate(BaseModel):
     spread_pct: float
     tier: Literal["PRIMARY_6_8", "PENNY_UNDER_6"]
     commission: float
+    prev_volume: int | None = None
+    daily_range_pct: float | None = None
 
 
 class WatchlistEntry(BaseModel):
@@ -235,6 +237,20 @@ def _extract_spread_pct(item: dict) -> float | None:
     return None
 
 
+def _extract_daily_range_pct(item: dict, price: float) -> float | None:
+    if item.get("daily_range_pct") is not None:
+        rng = float(item["daily_range_pct"])
+        return rng if rng >= 0.0 else None
+    high = item.get("high")
+    low = item.get("low")
+    if high is not None and low is not None and price > 0.0:
+        high_f = float(high)
+        low_f = float(low)
+        if high_f > 0.0 and low_f > 0.0 and high_f >= low_f:
+            return (high_f - low_f) / price
+    return None
+
+
 def _recent_us_trading_days(count: int = 4) -> list[date]:
     cal = UsMarketCalendar()
     cursor = datetime.now(_ET_TZ).date() - timedelta(days=1)
@@ -265,17 +281,28 @@ def _fetch_polygon_grouped_daily(client: RESTClient) -> list[dict]:
         return []
 
     prev_vol_by_ticker: dict[str, float] = {}
+    prev_range_by_ticker: dict[str, float] = {}
+    has_prev_day = False
     if latest_idx + 1 < len(trading_days):
         prev_day = trading_days[latest_idx + 1]
         prev_rows = list(
             client.get_grouped_daily_aggs(date=prev_day.isoformat(), include_otc=False)
             or []
         )
+        has_prev_day = bool(prev_rows)
         for agg in prev_rows:
             sym = str(getattr(agg, "ticker", "") or "").strip().upper()
             vol = float(getattr(agg, "volume", 0) or 0.0)
             if sym and vol > 0.0:
                 prev_vol_by_ticker[sym] = vol
+            p_close = float(getattr(agg, "close", 0.0) or 0.0)
+            p_high = getattr(agg, "high", None)
+            p_low = getattr(agg, "low", None)
+            if sym and p_close > 0.0 and p_high is not None and p_low is not None:
+                p_high_f = float(p_high)
+                p_low_f = float(p_low)
+                if p_high_f >= p_low_f > 0.0:
+                    prev_range_by_ticker[sym] = (p_high_f - p_low_f) / p_close
 
     results: list[dict] = []
     for agg in latest_rows:
@@ -291,14 +318,31 @@ def _fetch_polygon_grouped_daily(client: RESTClient) -> list[dict]:
         prev_vol = prev_vol_by_ticker.get(symbol, 0.0)
         rvol = (volume / prev_vol) if prev_vol > 0.0 else 1.0
         spread_pct = (0.01 / price) if price >= 1.0 else max(0.0001, price * 0.005) / price
+
+        raw_high = getattr(agg, "high", None)
+        raw_low = getattr(agg, "low", None)
+        today_range: float | None = None
+        if raw_high is not None and raw_low is not None:
+            high_f = float(raw_high)
+            low_f = float(raw_low)
+            if high_f >= low_f > 0.0:
+                today_range = (high_f - low_f) / price
+        prev_range = prev_range_by_ticker.get(symbol)
+        if today_range is not None and prev_range is not None:
+            daily_range_pct: float | None = (today_range + prev_range) * 0.5
+        else:
+            daily_range_pct = today_range
+
         results.append(
             {
                 "symbol": symbol,
                 "venue": "NASDAQ",
                 "price": price,
                 "volume": volume,
+                "prev_volume": int(prev_vol) if has_prev_day else None,
                 "rvol": float(rvol),
                 "spread_pct": float(spread_pct),
+                "daily_range_pct": daily_range_pct,
             }
         )
     return results
@@ -337,8 +381,11 @@ def _fetch_polygon_snapshots() -> list[dict]:
             or 0.0
         )
         volume = int(getattr(day, "volume", None) or 0)
-        prev_volume = float(getattr(prev_day, "volume", None) or 0.0)
+        raw_prev_volume = getattr(prev_day, "volume", None)
+        prev_volume = float(raw_prev_volume or 0.0)
         rvol = (volume / prev_volume) if prev_volume > 0.0 else 1.0
+        day_high = getattr(day, "high", None)
+        day_low = getattr(day, "low", None)
         raw_bid = getattr(last_quote, "bid_price", None)
         raw_ask = getattr(last_quote, "ask_price", None)
         bid = float(raw_bid) if raw_bid is not None and float(raw_bid) > 0.0 else None
@@ -354,7 +401,10 @@ def _fetch_polygon_snapshots() -> list[dict]:
                 "symbol": symbol,
                 "venue": venue,
                 "price": float(price),
+                "high": float(day_high) if day_high is not None and float(day_high) > 0.0 else None,
+                "low": float(day_low) if day_low is not None and float(day_low) > 0.0 else None,
                 "volume": volume,
+                "prev_volume": int(prev_volume) if raw_prev_volume is not None else None,
                 "rvol": float(rvol),
                 "bid": bid,
                 "ask": ask,
@@ -391,18 +441,33 @@ class DailyScanner:
                 continue
 
             volume = int(item.get("volume") or 0)
+            raw_prev_vol = item.get("prev_volume")
+            prev_volume = int(raw_prev_vol) if raw_prev_vol is not None else None
             rvol = float(item.get("rvol") or 1.0)
             spread_pct = _extract_spread_pct(item)
             if spread_pct is None:
                 continue
+            daily_range_pct = _extract_daily_range_pct(item, price)
 
+            if prev_volume is not None and prev_volume < self.config.scanner_min_prev_volume:
+                continue
+            if (
+                daily_range_pct is not None
+                and daily_range_pct < self.config.scanner_min_daily_range_pct
+            ):
+                continue
+
+            min_vol = max(PRIMARY_MIN_VOLUME, self.config.scanner_min_volume)
+            max_primary_spread = min(
+                self.config.max_spread_pct, self.config.scanner_max_spread_pct
+            )
             if price >= self.config.primary_min_price:
-                if volume < PRIMARY_MIN_VOLUME or spread_pct > self.config.max_spread_pct:
+                if volume < min_vol or spread_pct > max_primary_spread:
                     continue
                 tier: Literal["PRIMARY_6_8", "PENNY_UNDER_6"] = "PRIMARY_6_8"
             else:
                 if (
-                    volume < PENNY_MIN_VOLUME
+                    volume < max(PENNY_MIN_VOLUME, self.config.scanner_min_volume)
                     or rvol < PENNY_MIN_RVOL
                     or spread_pct > PENNY_MAX_SPREAD_PCT
                 ):
@@ -420,6 +485,8 @@ class DailyScanner:
                     spread_pct=spread_pct,
                     tier=tier,
                     commission=commission_for_venue(venue),
+                    prev_volume=prev_volume,
+                    daily_range_pct=daily_range_pct,
                 )
             )
 
