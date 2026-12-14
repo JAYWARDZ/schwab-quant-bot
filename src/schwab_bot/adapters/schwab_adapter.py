@@ -163,9 +163,12 @@ def _build_equity_order_payload(
     order_type: Literal["LIMIT", "STOP_LIMIT"],
     limit_price: float,
     stop_price: float | None = None,
+    session: Literal["NORMAL", "AM", "PM", "SEAMLESS"] = "NORMAL",
 ) -> dict[str, Any]:
+    # Schwab API requires session="NORMAL" on STOP_LIMIT orders; LIMIT supports extended sessions.
+    resolved_session = "NORMAL" if order_type == "STOP_LIMIT" else session
     payload: dict[str, Any] = {
-        "session": "NORMAL",
+        "session": resolved_session,
         "duration": "DAY",
         "orderType": order_type,
         "orderStrategyType": "SINGLE",
@@ -903,10 +906,31 @@ class SchwabLiveAdapter:
                     order = self._working_orders.pop(oid)
                     if order.get("status") not in _TERMINAL_ORDER_STATUSES:
                         order["status"] = "RECONCILED_CLOSED"
+            has_get_order = callable(getattr(self.client, "get_order", None))
             for oid in list(self._reserved_orders):
                 if oid not in open_ids:
                     client_order_id = self._reserved_orders.pop(oid)
-                    self.ledger.on_buy_cancel(client_order_id)
+                    handled_fill = False
+                    if has_get_order:
+                        try:
+                            info = self._call_client("get_order", oid)
+                            st = str(info.get("status", "")).upper()
+                            filled_qty = int(info.get("filled_quantity") or info.get("quantity") or 0)
+                            avg_px = float(info.get("avg_fill_price") or info.get("price") or 0.0)
+                            if (st == "FILLED" or filled_qty > 0) and avg_px > 0.0:
+                                rec = self.orders.get(oid, {})
+                                venue = str(rec.get("venue") or "NASDAQ")
+                                self.ledger.on_buy_fill(
+                                    order_id=client_order_id,
+                                    filled_notional=filled_qty * avg_px,
+                                    commission=commission_for_venue(venue),
+                                    is_final=True,
+                                )
+                                handled_fill = True
+                        except Exception:
+                            handled_fill = False
+                    if not handled_fill:
+                        self.ledger.on_buy_cancel(client_order_id)
             for sym, stop_oid in list(self._active_disaster_stops.items()):
                 if stop_oid not in open_ids:
                     del self._active_disaster_stops[sym]
@@ -1064,6 +1088,7 @@ class SchwabLiveAdapter:
             quantity=order_qty,
             order_type="LIMIT",
             limit_price=limit_price,
+            session=self.config.order_session,
         )
         ts_order_emit_ns = py_time.monotonic_ns()
 
@@ -1357,6 +1382,7 @@ class SchwabLiveAdapter:
                 quantity=remaining_qty,
                 order_type="LIMIT",
                 limit_price=limit_price,
+                session=self.config.order_session,
             )
             resp = self._call_client("place_order", payload)
             oid = str(resp.get("order_id") or f"exit-{sym}-{len(self.orders) + 1}")

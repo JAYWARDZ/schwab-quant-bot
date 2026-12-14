@@ -1772,3 +1772,52 @@ def test_schwab_execution_port_zero_rest_hot_path_disaster_stop_and_reconciled_f
     store.close()
 
 
+def test_schwab_order_session_propagation_and_reconcile_filled_reserved_buy(tmp_path: Path):
+    """LIMIT orders honor config.order_session (STOP_LIMIT stays NORMAL); reconcile checks get_order before canceling."""
+    cfg = BotConfig(stage=TradingStage.LIVE, order_session="SEAMLESS")
+    with SettledCashLedger(tmp_path / "sess.db", 2000.0) as ledger:
+        guard = RiskGuard(cfg, ledger, 2000.0)
+        fake = FakeSchwabClient(fill_on_attempt=99)  # Keep initial buy WORKING
+        adapter = SchwabLiveAdapter(
+            cfg, ledger, guard, client=fake, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+        )
+        t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+        q = QuoteSnapshot(
+            symbol="XYZ", venue="NASDAQ", bid=6.79, ask=6.80, bid_size=500, ask_size=500, ts_utc=t0
+        )
+        res = adapter.submit_limit_order(
+            OrderIntent(
+                order_id="buy-sess",
+                symbol="XYZ",
+                strategy="vwap_pullback",
+                side="BUY",
+                shares=25,
+                limit_price=6.80,
+                target_move_per_share=0.20,
+                quote=q,
+                now_utc=t0,
+            )
+        )
+        oid = res["order_id"]
+        assert fake.placed[-1]["session"] == "SEAMLESS"
+
+        # Now simulate that the BUY filled at the broker and disappeared from open orders before reconcile
+        fake.open_orders = []
+        fake.get_order = lambda _id: {
+            "order_id": oid,
+            "status": "FILLED",
+            "filled_quantity": 25,
+            "avg_fill_price": 6.80,
+        }
+        fake.balances = {"settled_cash": 2000.0 - 25 * 6.80, "equity": 2000.0}
+        rec = adapter.reconcile_account(as_of=date(2026, 11, 10))
+        assert rec["settled_cash"] == pytest.approx(2000.0 - 25 * 6.80)
+        assert rec["cash_drift"] == pytest.approx(0.0)
+
+        # Disaster STOP_LIMIT must always stay NORMAL even when config.order_session == "SEAMLESS"
+        adapter.on_entry_partial_or_full_fill(oid, "XYZ", "NASDAQ", filled_qty=25, avg_price=6.80)
+        stop_payloads = [p for p in fake.placed if p.get("orderType") == "STOP_LIMIT"]
+        assert stop_payloads and stop_payloads[-1]["session"] == "NORMAL"
+
+
+

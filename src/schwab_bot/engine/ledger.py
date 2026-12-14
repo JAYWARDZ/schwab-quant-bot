@@ -103,6 +103,30 @@ class UsMarketCalendar:
         """Return True if the NYSE is open for settlement/trading on ``day``."""
         return day.weekday() < 5 and day not in self.holidays_for_year(day.year)
 
+    def early_close_days_for_year(self, year: int) -> frozenset[date]:
+        """Return standard NYSE 13:00 ET early-close sessions (July 3, Black Friday, Christmas Eve)."""
+        early: set[date] = set()
+        # Day after Thanksgiving (4th Thursday of November + 1 day = Friday)
+        thanksgiving = _nth_weekday_of_month(year, 11, 3, 4)
+        early.add(thanksgiving + timedelta(days=1))
+        # Day before Independence Day if Mon-Thu (and not itself a holiday)
+        july3 = date(year, 7, 3)
+        if july3.weekday() < 4 and self.is_trading_day(july3):
+            early.add(july3)
+        # Christmas Eve if Mon-Thu (and not itself a holiday)
+        xmas_eve = date(year, 12, 24)
+        if xmas_eve.weekday() < 4 and self.is_trading_day(xmas_eve):
+            early.add(xmas_eve)
+        return frozenset(early)
+
+    def is_early_close(self, day: date) -> bool:
+        """Return True if ``day`` is a scheduled NYSE 13:00 ET early-close session."""
+        return day in self.early_close_days_for_year(day.year)
+
+    def market_close_seconds_et(self, day: date) -> int:
+        """Return scheduled NYSE equity close in seconds from midnight ET (13:00 on half-days, 16:00 normal)."""
+        return (13 * 3600) if self.is_early_close(day) else (16 * 3600)
+
     def next_settlement_date(self, trade_date: date) -> date:
         """Return the T+1 US equity settlement date after ``trade_date``."""
         candidate = trade_date + timedelta(days=1)

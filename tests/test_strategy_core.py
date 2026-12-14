@@ -350,3 +350,116 @@ def test_overlapping_strategy_cannot_liquidate_another_strategys_position(tmp_pa
     assert port.submitted[1]["strategy"] == "micro_momentum"
     assert port.submitted[1]["side"] == "SELL"
     ledger.close()
+
+
+def test_partial_buy_fills_use_weighted_avg_entry_and_preserve_bars_held(tmp_path: Path):
+    """Subsequent partial fills must anchor stop/target to weighted-avg entry and not reset bars_held."""
+    from schwab_bot.engine.signals import BarSignal
+
+    class _Scripted:
+        def __init__(self, sigs: list[BarSignal]) -> None:
+            self._sigs = list(sigs)
+
+        def on_bar(self, bar: BarEvent) -> BarSignal:
+            return self._sigs.pop(0) if self._sigs else BarSignal(False, False, "hold", 0.0, 0.01, {})
+
+        def evaluate_quote_entry(self, quote: Any, min_increment_ticks: int | None = None) -> None:
+            return None
+
+    cfg = BotConfig(mode=AccountMode.OPTION_A_CASH_T1)
+    with SettledCashLedger(tmp_path / "pf.db", initial_settled_cash=2000.0) as ledger:
+        guard = RiskGuard(cfg, ledger, start_of_day_equity=2000.0)
+        port = FakeExecutionPort()
+        core = StrategyCore(
+            symbol="XYZ",
+            venue="NASDAQ",
+            strategy_name="vwap_pullback",
+            display_name="VWAP",
+            params={"stop_pct": 0.01},
+            bot_config=cfg,
+            signal_engine=_Scripted(
+                [
+                    BarSignal(True, False, "enter", 0.20, 0.01, {}),
+                    BarSignal(False, False, "hold", 0.0, 0.01, {}),
+                ]
+            ),
+            execution_port=port,
+            risk_guard=guard,
+        )
+        t0 = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+        core.on_bar(
+            BarEvent.from_utc(
+                ts_utc=t0, open=5.00, high=5.01, low=4.99, close=5.00,
+                volume=1000.0, bid=4.99, ask=5.00, bid_size=100, ask_size=100, venue="NASDAQ",
+            )
+        )
+        oid = port.submitted[0]["order_id"]
+        port.trigger_fill(oid, 20, 50_000, t0, core, is_final=False)
+        assert core._active_bars_held == 0
+        t1 = datetime(2026, 11, 10, 15, 1, tzinfo=timezone.utc)
+        core.on_bar(
+            BarEvent.from_utc(
+                ts_utc=t1, open=5.02, high=5.03, low=5.01, close=5.02,
+                volume=1000.0, bid=5.01, ask=5.02, bid_size=100, ask_size=100, venue="NASDAQ",
+            )
+        )
+        assert core._active_bars_held == 1
+        port.trigger_fill(oid, 20, 52_000, t1, core, is_final=True)
+        assert core._active_entry_price_ticks == 51_000
+        assert core._active_target_ticks == 53_000
+        assert core._active_bars_held == 1
+
+
+def test_nyse_early_close_flattens_intraday_position_at_1255_et(tmp_path: Path):
+    """On Black Friday 2026-11-27 (13:00 ET close), REGULAR_ONLY StrategyCore flattens at 12:55 ET."""
+    from schwab_bot.engine.signals import BarSignal
+
+    class _Scripted:
+        def __init__(self, sigs: list[BarSignal]) -> None:
+            self._sigs = list(sigs)
+
+        def on_bar(self, bar: BarEvent) -> BarSignal:
+            return self._sigs.pop(0) if self._sigs else BarSignal(False, False, "hold", 0.0, 0.01, {})
+
+        def evaluate_quote_entry(self, quote: Any, min_increment_ticks: int | None = None) -> None:
+            return None
+
+    cfg = BotConfig(mode=AccountMode.OPTION_A_CASH_T1)
+    with SettledCashLedger(tmp_path / "ec.db", initial_settled_cash=2000.0) as ledger:
+        guard = RiskGuard(cfg, ledger, start_of_day_equity=2000.0)
+        port = FakeExecutionPort()
+        core = StrategyCore(
+            symbol="XYZ",
+            venue="NASDAQ",
+            strategy_name="vwap_pullback",
+            display_name="VWAP",
+            params={"stop_pct": 0.01},
+            bot_config=cfg,
+            signal_engine=_Scripted(
+                [
+                    BarSignal(True, False, "enter", 0.20, 0.01, {}),
+                    BarSignal(False, False, "hold", 0.0, 0.01, {}),
+                ]
+            ),
+            execution_port=port,
+            risk_guard=guard,
+        )
+        t_in = datetime(2026, 11, 27, 16, 0, tzinfo=timezone.utc)
+        core.on_bar(
+            BarEvent.from_utc(
+                ts_utc=t_in, open=6.00, high=6.01, low=5.99, close=6.00,
+                volume=1000.0, bid=5.99, ask=6.00, bid_size=100, ask_size=100, venue="NASDAQ",
+            )
+        )
+        oid = port.submitted[0]["order_id"]
+        port.trigger_fill(oid, port.submitted[0]["shares"], 60_000, t_in, core, is_final=True)
+        t_ec = datetime(2026, 11, 27, 17, 55, tzinfo=timezone.utc)
+        core.on_bar(
+            BarEvent.from_utc(
+                ts_utc=t_ec, open=6.05, high=6.06, low=6.04, close=6.05,
+                volume=1000.0, bid=6.04, ask=6.05, bid_size=100, ask_size=100, venue="NASDAQ",
+            )
+        )
+        assert len(port.submitted) == 2
+        assert port.submitted[1]["side"] == "SELL"
+

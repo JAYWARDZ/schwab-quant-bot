@@ -206,7 +206,14 @@ class StrategyCore:
         self._last_indicators = indicators
 
         et_dt = bar_ts_utc.astimezone(_ET_TZ)
-        if self.session_policy.should_flatten(bar.et_seconds_from_midnight, bar.et_weekday):
+        early_close_flatten = (
+            self.session_policy.mode == SessionMode.REGULAR_ONLY
+            and self.risk_guard.ledger.calendar.is_early_close(et_dt.date())
+            and bar.et_seconds_from_midnight >= (12 * 3600 + 55 * 60)
+        )
+        if early_close_flatten or self.session_policy.should_flatten(
+            bar.et_seconds_from_midnight, bar.et_weekday
+        ):
             self._enforce_eod_flat(quote, bar_ts_utc, et_dt, indicators, quote_recv_ns)
             return
 
@@ -356,22 +363,24 @@ class StrategyCore:
             weighted = (self._active_entry_price_ticks * prev_qty + fill_px_ticks * fill_qty) // new_qty
             self._active_entry_price_ticks = max(1, weighted)
 
-        self._active_highest_ticks = max(self._active_highest_ticks or fill_px_ticks, fill_px_ticks)
+        avg_entry_ticks = self._active_entry_price_ticks or fill_px_ticks
+        self._active_highest_ticks = max(self._active_highest_ticks or avg_entry_ticks, fill_px_ticks)
         decision = self._pending_entry_decision
         if decision is not None:
-            self._active_target_ticks = target_price_ticks(fill_px_ticks, decision.target_move_ticks)
-            if decision.stop_price_ticks is not None and fill_px_ticks > 0:
+            self._active_target_ticks = target_price_ticks(avg_entry_ticks, decision.target_move_ticks)
+            if decision.stop_price_ticks is not None and avg_entry_ticks > 0:
                 stop_pct = max(
                     0.0,
                     float(self.params.get("stop_pct", self.params.get("trailing_stop_pct", 0.01))),
                 )
                 self._active_stop_pct = stop_pct
                 self._active_stop_ticks = (
-                    stop_price_ticks(fill_px_ticks, stop_pct)
+                    stop_price_ticks(avg_entry_ticks, stop_pct)
                     if stop_pct > 0.0
                     else decision.stop_price_ticks
                 )
-        self._active_bars_held = 0
+        if prev_qty == 0:
+            self._active_bars_held = 0
         self._active_slot_label = self._pending_entry_slot_label
 
         quote = self._pending_entry_quote or self._fallback_quote(fill_utc, fill_px)

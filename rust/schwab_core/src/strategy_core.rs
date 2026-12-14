@@ -384,24 +384,27 @@ impl StrategyCore {
             }
             _ => fill.fill_price_ticks,
         });
+        let avg_entry_ticks = self.active_entry_price_ticks.unwrap_or(fill.fill_price_ticks);
         self.active_highest_ticks = Some(
             self.active_highest_ticks
-                .unwrap_or(fill.fill_price_ticks)
+                .unwrap_or(avg_entry_ticks)
                 .max(fill.fill_price_ticks),
         );
 
         if let Some(dec) = &self.pending_entry_decision {
             self.active_target_ticks =
-                target_price_ticks(fill.fill_price_ticks, dec.target_move_ticks).ok();
+                target_price_ticks(avg_entry_ticks, dec.target_move_ticks).ok();
             if dec.stop_price_ticks.is_some() {
                 self.active_stop_ticks = if self.config.stop_pct > 0.0 {
-                    stop_price_ticks(fill.fill_price_ticks, self.config.stop_pct).ok()
+                    stop_price_ticks(avg_entry_ticks, self.config.stop_pct).ok()
                 } else {
                     dec.stop_price_ticks
                 };
             }
         }
-        self.active_bars_held = 0;
+        if prev_qty == 0 {
+            self.active_bars_held = 0;
+        }
 
         self.audit_events.push(CoreAuditEvent {
             event_type: "ENTRY_FILLED".to_string(),

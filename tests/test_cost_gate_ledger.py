@@ -209,3 +209,16 @@ def test_ledger_uses_persistent_wal_connection_and_context_manager(tmp_path):
     # Reopen after close preserves state
     with SettledCashLedger(db_path, initial_settled_cash=0.0) as reopened:
         assert reopened.available_settled_cash(date(2026, 11, 10)) == pytest.approx(700.0)
+
+
+def test_us_market_calendar_detects_nyse_early_close_sessions():
+    cal = UsMarketCalendar()
+    # 2026-11-27 is Black Friday (day after Thanksgiving Thu 2026-11-26) -> 13:00 ET early close
+    assert cal.is_early_close(date(2026, 11, 27)) is True
+    assert cal.market_close_seconds_et(date(2026, 11, 27)) == 13 * 3600
+    # 2026-12-24 is Thursday Christmas Eve -> 13:00 ET early close
+    assert cal.is_early_close(date(2026, 12, 24)) is True
+    # Normal trading day -> 16:00 ET close
+    assert cal.is_early_close(date(2026, 11, 25)) is False
+    assert cal.market_close_seconds_et(date(2026, 11, 25)) == 16 * 3600
+
