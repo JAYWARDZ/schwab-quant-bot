@@ -7,10 +7,22 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
 
-from schwab_bot.engine.ticks import DOLLAR_TICKS
+from schwab_bot.engine.ticks import DOLLAR_TICKS, PENNY_TICKS
 
 MIN_CONTRACT_TICKS = 1
 MAX_CONTRACT_TICKS = DOLLAR_TICKS - 1
+KALSHI_TAKER_FEE_RATE_BPS = 700  # 7.00% parabolic taker fee coefficient
+KALSHI_MAKER_FEE_RATE_BPS = 175  # 1.75% on maker-fee series (0 on standard series)
+
+
+def kalshi_fee_ticks(contracts: int, price_ticks: int, rate_bps: int = KALSHI_TAKER_FEE_RATE_BPS) -> int:
+    """Exact integer Kalshi parabolic fee in 10,000-tick units (`ceil_cent(rate * C * P * (1 - P))`)."""
+    if contracts <= 0 or rate_bps <= 0 or price_ticks <= 0 or price_ticks >= DOLLAR_TICKS:
+        return 0
+    num = int(rate_bps) * int(contracts) * int(price_ticks) * (DOLLAR_TICKS - int(price_ticks))
+    den = 10_000_000_000
+    cents = (num + den - 1) // den
+    return cents * PENNY_TICKS
 
 
 class ContractSide(StrEnum):

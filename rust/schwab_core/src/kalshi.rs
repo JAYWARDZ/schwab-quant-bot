@@ -8,10 +8,28 @@
 
 use std::collections::BTreeMap;
 
-use crate::ticks::DOLLAR_TICKS;
+use crate::ticks::{DOLLAR_TICKS, PENNY_TICKS};
 
 pub const MIN_CONTRACT_TICKS: i64 = 1;
 pub const MAX_CONTRACT_TICKS: i64 = DOLLAR_TICKS - 1;
+pub const KALSHI_TAKER_FEE_RATE_BPS: i64 = 700; // 7.00% parabolic taker coefficient
+pub const KALSHI_MAKER_FEE_RATE_BPS: i64 = 175; // 1.75% on maker-fee series (0 on standard series)
+
+/// Exact integer Kalshi parabolic fee in 10,000-tick units (`ceil_to_cent(rate * C * P * (1 - P))`).
+/// Zero floating-point drift; matches Kalshi's official cent-rounded fee schedule 1:1.
+pub fn kalshi_fee_ticks(contracts: i64, price_ticks: i64, rate_bps: i64) -> i64 {
+    if contracts <= 0 || rate_bps <= 0 || price_ticks <= 0 || price_ticks >= DOLLAR_TICKS {
+        return 0;
+    }
+    let c = contracts as i128;
+    let p = price_ticks as i128;
+    let q = (DOLLAR_TICKS - price_ticks) as i128;
+    let r = rate_bps as i128;
+    let num = r * c * p * q;
+    let den: i128 = 10_000_000_000; // 10_000 (bps) * 10_000 (P) * 100 (to cents)
+    let cents = (num + den - 1) / den;
+    (cents as i64) * PENNY_TICKS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContractSide {
@@ -440,5 +458,19 @@ mod tests {
         assert_eq!(opp2.kind, "BUY_ALL_NO_OVERROUND");
         assert_eq!(opp2.max_sets, 12);
         assert_eq!(opp2.edge_ticks_per_set, 350); // 20_000 - (19_500 + 150)
+    }
+
+    #[test]
+    fn test_kalshi_exact_parabolic_fee_math() {
+        // 100 contracts @ 50c -> 0.07 * 100 * 0.5 * 0.5 = $1.75 (17_500 ticks)
+        assert_eq!(kalshi_fee_ticks(100, 5_000, KALSHI_TAKER_FEE_RATE_BPS), 17_500);
+        // 1 contract @ 50c -> $0.0175 -> rounds up to $0.02 (200 ticks)
+        assert_eq!(kalshi_fee_ticks(1, 5_000, KALSHI_TAKER_FEE_RATE_BPS), 200);
+        // 10 contracts @ 10c -> 0.07 * 10 * 0.1 * 0.9 = $0.063 -> rounds up to $0.07 (700 ticks)
+        assert_eq!(kalshi_fee_ticks(10, 1_000, KALSHI_TAKER_FEE_RATE_BPS), 700);
+        // Free passive maker (0 bps) -> 0 ticks
+        assert_eq!(kalshi_fee_ticks(100, 5_000, 0), 0);
+        // Select maker-fee series (1.75%): 100 contracts @ 50c -> $0.4375 -> $0.44 (4_400 ticks)
+        assert_eq!(kalshi_fee_ticks(100, 5_000, KALSHI_MAKER_FEE_RATE_BPS), 4_400);
     }
 }

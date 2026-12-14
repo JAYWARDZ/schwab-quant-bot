@@ -5,13 +5,18 @@ from __future__ import annotations
 import pytest
 
 from schwab_bot.kalshi import (
+    KALSHI_MAKER_FEE_RATE_BPS,
+    KALSHI_TAKER_FEE_RATE_BPS,
     ContractSide,
     KalshiL2Book,
     KalshiWsConfig,
     PassiveMarketMaker,
     PassiveMmConfig,
     apply_kalshi_ws_message,
+    evaluate_bracket_event_exact_fees,
+    kalshi_fee_ticks,
     parse_kalshi_price_to_ticks,
+    parse_rest_orderbook,
     run_kalshi_paper_sim,
     scan_exhaustive_bracket_arb,
 )
@@ -113,3 +118,34 @@ def test_kalshi_paper_sim_and_cli(tmp_path):
     rc = main(["kalshi-sim", "--steps", "100", "--data-dir", str(tmp_path)])
     assert rc == 0
     assert (tmp_path / "kalshi_sim_latest.json").exists()
+
+
+def test_kalshi_exact_fee_math_and_rest_orderbook_bracket_eval():
+    # Matches Rust kalshi_fee_ticks 1:1
+    assert kalshi_fee_ticks(100, 5_000, KALSHI_TAKER_FEE_RATE_BPS) == 17_500
+    assert kalshi_fee_ticks(1, 5_000, KALSHI_TAKER_FEE_RATE_BPS) == 200
+    assert kalshi_fee_ticks(10, 1_000, KALSHI_TAKER_FEE_RATE_BPS) == 700
+    assert kalshi_fee_ticks(100, 5_000, 0) == 0
+    assert kalshi_fee_ticks(100, 5_000, KALSHI_MAKER_FEE_RATE_BPS) == 4_400
+
+    b1 = parse_rest_orderbook(
+        "KXFED-CUT50",
+        {"orderbook_fp": {"yes_dollars": [["0.1800", "40.50"]], "no_dollars": [["0.8000", "20.90"]]}},
+    )
+    b2 = parse_rest_orderbook(
+        "KXFED-CUT25",
+        {"orderbook_fp": {"yes_dollars": [["0.4300", "35.00"]], "no_dollars": [["0.5500", "15.20"]]}},
+    )
+    b3 = parse_rest_orderbook(
+        "KXFED-HOLD",
+        {"orderbook_fp": {"yes_dollars": [["0.2800", "30.00"]], "no_dollars": [["0.7000", "25.00"]]}},
+    )
+    # Conservative whole-contract flooring
+    assert b1.best_yes_bid() == (1_800, 40)
+    assert b1.best_yes_ask() == (2_000, 20)
+
+    ev_scan = evaluate_bracket_event_exact_fees("KXFED-TEST", "Fed Decision", [b1, b2, b3], eval_sets=10)
+    assert ev_scan.sum_yes_asks_usd == pytest.approx(0.95)
+    assert ev_scan.arb_signal == "BUY_ALL_YES_ARB"
+    assert ev_scan.underround_net_edge_10_sets_usd is not None and ev_scan.underround_net_edge_10_sets_usd > 0.0
+

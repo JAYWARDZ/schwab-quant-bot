@@ -1159,6 +1159,47 @@ def _run_kalshi_sim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_kalshi_scan(args: argparse.Namespace) -> int:
+    from schwab_bot.kalshi import (
+        DEFAULT_KALSHI_DEMO_BASE_URL,
+        DEFAULT_KALSHI_PUBLIC_BASE_URL,
+        KalshiPublicScanner,
+    )
+
+    data_dir = Path(args.data_dir)
+    base_url = DEFAULT_KALSHI_DEMO_BASE_URL if getattr(args, "demo", False) else DEFAULT_KALSHI_PUBLIC_BASE_URL
+    scanner = KalshiPublicScanner(base_url=base_url)
+    try:
+        report = scanner.scan_live(
+            max_events=int(args.max_events),
+            max_markets_per_event=int(args.max_markets_per_event),
+            series_ticker=getattr(args, "series", None),
+            min_mm_spread_ticks=int(args.min_spread_ticks),
+            min_top_depth=int(args.min_depth),
+        )
+    except Exception as exc:
+        print(f"Kalshi public scan failed: {exc}", file=sys.stderr)
+        return 1
+
+    _write_json(data_dir / "kalshi_scan_latest.json", report.to_dict())
+    print(
+        f"Kalshi Live Scan ({report.events_scanned} events, {report.books_fetched} L2 books): "
+        f"MM candidates={len(report.mm_candidates)} | Mutually-exclusive bracket groups={len(report.bracket_events)}"
+    )
+    for c in report.mm_candidates[:8]:
+        print(
+            f"  MM  {c.ticker:32s} bid/ask=${c.best_yes_bid_usd:.2f}/${c.best_yes_ask_usd:.2f} "
+            f"spread={c.spread_cents:4.1f}c depth={c.top_bid_qty}/{c.top_ask_qty} "
+            f"quote=Y@{c.proposed_yes_bid_usd} N@{c.proposed_no_bid_usd}"
+        )
+    for b in report.bracket_events[:8]:
+        print(
+            f"  ARB {b.event_ticker:28s} legs={b.leg_count} sum_asks=${b.sum_yes_asks_usd} "
+            f"fee10=${b.taker_fee_10_sets_usd} net10=${b.underround_net_edge_10_sets_usd} [{b.arb_signal}]"
+        )
+    return 0
+
+
 def _run_schwab_auth(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     token_path = (
@@ -1346,6 +1387,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_kalshi.add_argument("--arb-fee-ticks", type=int, default=50)
     p_kalshi.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_kscan = sub.add_parser("kalshi-scan", help="Read-only live scan of public Kalshi L2 order books and bracket arbs")
+    p_kscan.add_argument("--series", default=None, help="Optional Kalshi series ticker filter (e.g. KXFED, KXBTC, KXINX)")
+    p_kscan.add_argument("--max-events", type=int, default=12)
+    p_kscan.add_argument("--max-markets-per-event", type=int, default=10)
+    p_kscan.add_argument("--min-spread-ticks", type=int, default=200)
+    p_kscan.add_argument("--min-depth", type=int, default=5)
+    p_kscan.add_argument("--demo", action="store_true", help="Query demo-api.kalshi.co instead of production public feed")
+    p_kscan.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1377,6 +1427,7 @@ def main(argv: list[str] | None = None) -> int:
         "kill": _run_kill,
         "etf-swing": _run_etf_swing,
         "kalshi-sim": _run_kalshi_sim,
+        "kalshi-scan": _run_kalshi_scan,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }
