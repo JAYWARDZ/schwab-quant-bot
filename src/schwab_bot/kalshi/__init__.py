@@ -1,5 +1,12 @@
 """Track B: Kalshi L2 binary order-book engine, passive MM, cross-bracket arb scanner, and WS parser."""
 
+from schwab_bot.kalshi.demo_client import (
+    KalshiDemoRestClient,
+    KalshiLiveLockedError,
+    build_kalshi_auth_headers,
+    sign_kalshi_request,
+    stream_kalshi_ws_l2,
+)
 from schwab_bot.kalshi.engine import (
     KALSHI_MAKER_FEE_RATE_BPS,
     KALSHI_TAKER_FEE_RATE_BPS,
@@ -15,6 +22,7 @@ from schwab_bot.kalshi.engine import (
     scan_exhaustive_bracket_arb,
 )
 from schwab_bot.kalshi.scanner import (
+    DEFAULT_FINANCIAL_SERIES,
     DEFAULT_KALSHI_DEMO_BASE_URL,
     DEFAULT_KALSHI_PUBLIC_BASE_URL,
     KalshiBracketEventScan,
@@ -22,6 +30,7 @@ from schwab_bot.kalshi.scanner import (
     KalshiPublicScanner,
     KalshiScanReport,
     evaluate_bracket_event_exact_fees,
+    is_exhaustive_numeric_partition,
     parse_rest_orderbook,
 )
 from schwab_bot.kalshi.ws_client import (
@@ -33,12 +42,15 @@ from schwab_bot.kalshi.ws_client import (
 __all__ = [
     "BracketArbOpportunity",
     "ContractSide",
+    "DEFAULT_FINANCIAL_SERIES",
     "DEFAULT_KALSHI_DEMO_BASE_URL",
     "DEFAULT_KALSHI_PUBLIC_BASE_URL",
     "KALSHI_MAKER_FEE_RATE_BPS",
     "KALSHI_TAKER_FEE_RATE_BPS",
     "KalshiBracketEventScan",
+    "KalshiDemoRestClient",
     "KalshiL2Book",
+    "KalshiLiveLockedError",
     "KalshiMmCandidate",
     "KalshiPaperSimSummary",
     "KalshiPublicScanner",
@@ -48,10 +60,14 @@ __all__ = [
     "PassiveMarketMaker",
     "PassiveMmConfig",
     "apply_kalshi_ws_message",
+    "build_kalshi_auth_headers",
     "evaluate_bracket_event_exact_fees",
+    "is_exhaustive_numeric_partition",
     "kalshi_fee_ticks",
     "parse_kalshi_price_to_ticks",
     "parse_rest_orderbook",
     "run_kalshi_paper_sim",
     "scan_exhaustive_bracket_arb",
+    "sign_kalshi_request",
+    "stream_kalshi_ws_l2",
 ]

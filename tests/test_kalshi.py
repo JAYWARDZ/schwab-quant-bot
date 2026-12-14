@@ -8,17 +8,22 @@ from schwab_bot.kalshi import (
     KALSHI_MAKER_FEE_RATE_BPS,
     KALSHI_TAKER_FEE_RATE_BPS,
     ContractSide,
+    KalshiDemoRestClient,
     KalshiL2Book,
+    KalshiLiveLockedError,
     KalshiWsConfig,
     PassiveMarketMaker,
     PassiveMmConfig,
     apply_kalshi_ws_message,
+    build_kalshi_auth_headers,
     evaluate_bracket_event_exact_fees,
+    is_exhaustive_numeric_partition,
     kalshi_fee_ticks,
     parse_kalshi_price_to_ticks,
     parse_rest_orderbook,
     run_kalshi_paper_sim,
     scan_exhaustive_bracket_arb,
+    sign_kalshi_request,
 )
 
 
@@ -148,4 +153,63 @@ def test_kalshi_exact_fee_math_and_rest_orderbook_bracket_eval():
     assert ev_scan.sum_yes_asks_usd == pytest.approx(0.95)
     assert ev_scan.arb_signal == "BUY_ALL_YES_ARB"
     assert ev_scan.underround_net_edge_10_sets_usd is not None and ev_scan.underround_net_edge_10_sets_usd > 0.0
+
+    # Non-exhaustive named-candidate list (like KXNEWPOPE) must NOT trigger BUY_ALL_YES_ARB
+    non_exh = evaluate_bracket_event_exact_fees(
+        "KXNEWPOPE-70", "Next Pope", [b1, b2, b3], is_exhaustive=False, eval_sets=10
+    )
+    assert non_exh.arb_signal == "NON_EXHAUSTIVE_SKIPPED"
+
+    assert is_exhaustive_numeric_partition(
+        [
+            {"strike_type": "less", "cap_strike": 38700},
+            {"strike_type": "between", "floor_strike": 38700, "cap_strike": 38800},
+            {"strike_type": "greater", "floor_strike": 38800},
+        ]
+    )
+    assert not is_exhaustive_numeric_partition(
+        [{"strike_type": "custom"}, {"strike_type": "custom"}]
+    )
+
+
+def test_kalshi_rsa_pss_signing_and_demo_live_lock(tmp_path: Path):
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    key_file = tmp_path / "kalshi_demo.pem"
+    key_file.write_bytes(pem)
+
+    headers = build_kalshi_auth_headers(
+        "key-123",
+        pem,
+        "GET",
+        "/trade-api/v2/portfolio/balance?foo=bar",
+        timestamp_ms=1797270000000,
+    )
+    assert headers["KALSHI-ACCESS-KEY"] == "key-123"
+    assert headers["KALSHI-ACCESS-TIMESTAMP"] == "1797270000000"
+    sig = base64.b64decode(headers["KALSHI-ACCESS-SIGNATURE"])
+    priv.public_key().verify(
+        sig,
+        b"1797270000000GET/trade-api/v2/portfolio/balance",
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
+        hashes.SHA256(),
+    )
+
+    # Demo client constructs cleanly; production stays strictly locked
+    demo = KalshiDemoRestClient("key-123", key_file, use_demo=True)
+    assert "demo-api.kalshi.co" in demo.base_url
+
+    with pytest.raises(KalshiLiveLockedError):
+        KalshiDemoRestClient("key-123", key_file, use_demo=False, allow_live=False, env={})
+    with pytest.raises(KalshiLiveLockedError):
+        KalshiDemoRestClient("key-123", key_file, use_demo=False, allow_live=True, env={"LIVE_TRADING_CONFIRMED": "false"})
+
 

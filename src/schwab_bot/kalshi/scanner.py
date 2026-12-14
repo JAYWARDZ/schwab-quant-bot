@@ -23,6 +23,66 @@ from schwab_bot.kalshi.ws_client import parse_kalshi_price_to_ticks
 
 DEFAULT_KALSHI_PUBLIC_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
 DEFAULT_KALSHI_DEMO_BASE_URL = "https://demo-api.kalshi.co/trade-api/v2"
+DEFAULT_FINANCIAL_SERIES: tuple[str, ...] = (
+    "KXINX",
+    "KXINXU",
+    "KXNASDAQ100",
+    "KXBTC",
+    "KXBTCD",
+    "KXETH",
+)
+
+
+def is_exhaustive_numeric_partition(raw_markets: list[Mapping[str, Any]]) -> bool:
+    """Return True only when markets form a contiguous (-inf, +inf) numeric bracket partition.
+
+    Prevents false BUY_ALL_YES arbs on non-exhaustive named-candidate events (e.g. KXNEWPOPE)
+    where an unlisted candidate can win and settle every listed YES contract to $0.00.
+    """
+    if len(raw_markets) < 2:
+        return False
+    has_less = False
+    has_greater = False
+    valid_types = {"less", "between", "greater"}
+    for m in raw_markets:
+        st = str(m.get("strike_type", "")).strip().lower()
+        if st not in valid_types:
+            return False
+        if st == "less" and m.get("cap_strike") is not None:
+            has_less = True
+        elif st == "greater" and m.get("floor_strike") is not None:
+            has_greater = True
+    return has_less and has_greater
+
+
+def _parse_iso_utc(raw_ts: Any) -> datetime | None:
+    if not raw_ts:
+        return None
+    s = str(raw_ts).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _market_priority_key(m: Mapping[str, Any]) -> tuple[int, float, float]:
+    """Rank near-the-money liquid markets first so L2 scans target active strikes."""
+    try:
+        yb = float(m.get("yes_bid_dollars") or 0.0)
+        ya = float(m.get("yes_ask_dollars") or 0.0)
+    except (TypeError, ValueError):
+        yb, ya = 0.0, 0.0
+    mid = (yb + ya) / 2.0 if (yb > 0.0 and ya > 0.0) else (yb or ya)
+    in_sweet_spot = 1 if (0.12 <= mid <= 0.88) else 0
+    dist_from_50 = abs(0.50 - mid) if mid > 0.0 else 1.0
+    try:
+        vol = float(m.get("volume_24h_fp") or m.get("volume_24h") or m.get("volume_fp") or m.get("volume") or 0.0)
+    except (TypeError, ValueError):
+        vol = 0.0
+    return (in_sweet_spot, vol, -dist_from_50)
 
 
 @dataclass(frozen=True)
@@ -50,6 +110,7 @@ class KalshiBracketEventScan:
     title: str
     leg_count: int
     complete_ask_legs: int
+    is_exhaustive: bool
     sum_yes_asks_usd: float | None
     sum_yes_bids_usd: float | None
     taker_fee_10_sets_usd: float | None
@@ -106,10 +167,15 @@ def evaluate_bracket_event_exact_fees(
     title: str,
     books: list[KalshiL2Book],
     *,
+    is_exhaustive: bool = True,
     eval_sets: int = 10,
     taker_fee_rate_bps: int = KALSHI_TAKER_FEE_RATE_BPS,
 ) -> KalshiBracketEventScan:
-    """Evaluate exact net-of-Kalshi-taker-fee underround and overround edges for an event."""
+    """Evaluate exact net-of-Kalshi-taker-fee underround and overround edges for an event.
+
+    BUY_ALL_YES_ARB is only emitted when ``is_exhaustive=True`` (prevents non-exhaustive
+    named-candidate traps). BUY_ALL_NO_ARB is valid on any mutually exclusive event.
+    """
     n = len(books)
     ask_legs = [b.best_yes_ask() for b in books]
     bid_legs = [b.best_yes_bid() for b in books]
@@ -135,7 +201,12 @@ def evaluate_bracket_event_exact_fees(
         gross_under_ticks = (DOLLAR_TICKS - sum_ask_ticks) * sets
         under_net_ticks = gross_under_ticks - total_taker_fee_ticks
         under_net_usd = round(under_net_ticks / DOLLAR_TICKS, 4)
-        arb_signal = "BUY_ALL_YES_ARB" if under_net_ticks > 0 and min_ask_depth > 0 else "NONE"
+        if is_exhaustive and under_net_ticks > 0 and min_ask_depth > 0:
+            arb_signal = "BUY_ALL_YES_ARB"
+        elif not is_exhaustive and under_net_ticks > 0:
+            arb_signal = "NON_EXHAUSTIVE_SKIPPED"
+        else:
+            arb_signal = "NONE"
 
     sum_yes_bids_usd: float | None = None
     over_net_usd: float | None = None
@@ -149,7 +220,7 @@ def evaluate_bracket_event_exact_fees(
         guaranteed_payout = (n - 1) * DOLLAR_TICKS * sets
         over_net_ticks = guaranteed_payout - (sum(no_asks) * sets) - no_fee_ticks
         over_net_usd = round(over_net_ticks / DOLLAR_TICKS, 4)
-        if over_net_ticks > 0 and arb_signal == "NONE":
+        if over_net_ticks > 0 and arb_signal in ("NONE", "NON_EXHAUSTIVE_SKIPPED"):
             arb_signal = "BUY_ALL_NO_ARB"
 
     return KalshiBracketEventScan(
@@ -157,6 +228,7 @@ def evaluate_bracket_event_exact_fees(
         title=title,
         leg_count=n,
         complete_ask_legs=complete_asks,
+        is_exhaustive=is_exhaustive,
         sum_yes_asks_usd=sum_yes_asks_usd,
         sum_yes_bids_usd=sum_yes_bids_usd,
         taker_fee_10_sets_usd=taker_fee_usd,
@@ -225,13 +297,25 @@ class KalshiPublicScanner:
         max_events: int = 12,
         max_markets_per_event: int = 10,
         series_ticker: str | None = None,
+        series_list: tuple[str, ...] | None = None,
+        max_days_to_expiry: float | None = 14.0,
         min_mm_spread_ticks: int = 200,
+        max_mm_spread_ticks: int = 1_500,
         min_top_depth: int = 5,
         request_delay_sec: float = 0.05,
     ) -> KalshiScanReport:
         """Scan open public Kalshi events and L2 order books (100% read-only)."""
         now_utc = datetime.now(timezone.utc)
-        events = self.fetch_open_events(limit=max_events, series_ticker=series_ticker)
+        events: list[dict[str, Any]] = []
+        if series_list:
+            per_series = max(1, max_events // max(1, len(series_list)))
+            for s in series_list:
+                try:
+                    events.extend(self.fetch_open_events(limit=per_series, series_ticker=s))
+                except Exception:
+                    continue
+        else:
+            events = self.fetch_open_events(limit=max_events, series_ticker=series_ticker)
         mm_cfg = PassiveMmConfig(min_spread_ticks=min_mm_spread_ticks)
 
         mm_candidates: list[KalshiMmCandidate] = []
@@ -244,17 +328,34 @@ class KalshiPublicScanner:
                 ev_ticker = str(ev.get("event_ticker", ""))
                 ev_title = str(ev.get("title", ev_ticker))
                 mutually_exclusive = bool(ev.get("mutually_exclusive", False))
-                raw_markets = [
+                all_active = [
                     m
                     for m in (ev.get("markets") or [])
                     if str(m.get("status", "active")).lower() in ("active", "open")
                 ]
-                if not raw_markets:
+                if not all_active:
                     continue
 
+                if max_days_to_expiry is not None:
+                    filtered_active = []
+                    for m in all_active:
+                        close_dt = _parse_iso_utc(m.get("close_time") or m.get("expiration_time"))
+                        if close_dt is None:
+                            filtered_active.append(m)
+                            continue
+                        days_rem = (close_dt - now_utc).total_seconds() / 86400.0
+                        if 0.0 <= days_rem <= float(max_days_to_expiry):
+                            filtered_active.append(m)
+                    if not filtered_active:
+                        continue
+                    raw_markets = filtered_active
+                else:
+                    raw_markets = all_active
+
+                exhaustive = is_exhaustive_numeric_partition(all_active)
                 ev_books: list[KalshiL2Book] = []
-                # For mutually exclusive events, scan all legs up to max_markets_per_event
-                target_markets = raw_markets[:max_markets_per_event]
+                ranked_markets = sorted(raw_markets, key=_market_priority_key, reverse=True)
+                target_markets = ranked_markets[:max_markets_per_event]
                 for mkt in target_markets:
                     ticker = str(mkt.get("ticker", "")).strip()
                     if not ticker:
@@ -275,7 +376,7 @@ class KalshiPublicScanner:
                         bid is not None
                         and ask is not None
                         and spread is not None
-                        and spread >= min_mm_spread_ticks
+                        and min_mm_spread_ticks <= spread <= max_mm_spread_ticks
                         and bid[1] >= min_top_depth
                         and ask[1] >= min_top_depth
                     ):
@@ -306,9 +407,14 @@ class KalshiPublicScanner:
                         )
 
                 # Evaluate mutually exclusive bracket events when we fetched every active leg
-                if mutually_exclusive and len(ev_books) >= 2 and len(ev_books) == len(raw_markets):
+                if mutually_exclusive and len(ev_books) >= 2 and len(ev_books) == len(all_active):
                     bracket_events.append(
-                        evaluate_bracket_event_exact_fees(ev_ticker, ev_title[:80], ev_books)
+                        evaluate_bracket_event_exact_fees(
+                            ev_ticker,
+                            ev_title[:80],
+                            ev_books,
+                            is_exhaustive=exhaustive,
+                        )
                     )
         finally:
             if self._external_client is None:
