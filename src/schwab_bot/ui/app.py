@@ -285,6 +285,8 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
     st.divider()
     st.subheader("Multi-Asset ETF Swing & RegimeGate")
     etf_latest = _read_json(data_dir / "etf_swing_latest.json")
+    etf_paper = _read_json(data_dir / "etf_paper_state.json")
+    etf_grad = _read_json(data_dir / "etf_paper_graduation.json")
     if etf_latest:
         regime_val = str(etf_latest.get("regime", "UNKNOWN"))
         ctrl_mode = str(etf_latest.get("control_mode", "AUTO"))
@@ -305,6 +307,7 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
                         "ETF": sym,
                         "Target Weight (%)": round(float(w) * 100.0, 2),
                         "Target Shares": int(shares.get(sym, 0)),
+                        "Held Paper Shares": int((etf_paper or {}).get("positions", {}).get(sym, 0)),
                     }
                     for sym, w in sorted(weights.items())
                 ],
@@ -312,6 +315,36 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
             )
     else:
         st.info("No ETF swing plan generated yet. Run `bot etf-swing --control auto`.")
+
+    if etf_paper:
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("ETF Paper Equity", f"${float(etf_paper.get('current_equity', starting_equity)):,.2f}")
+        p2.metric("ETF Settled Cash", f"${float(etf_paper.get('settled_cash', 0.0)):,.2f}")
+        p3.metric("ETF Unsettled (T+1)", f"${float(etf_paper.get('unsettled_cash', 0.0)):,.2f}")
+        p4.metric("ETF Paper Days", str(int(etf_paper.get("trading_days_completed", 0))))
+        if etf_grad:
+            if etf_grad.get("passed"):
+                st.success(f"Stage 2 ETF Paper Gate: {etf_grad.get('summary', 'PASSED')}")
+            else:
+                st.warning(f"Stage 2 ETF Paper Gate: {etf_grad.get('summary', 'PENDING')}")
+        last_exec = (etf_latest or {}).get("last_execution")
+        if last_exec and last_exec.get("orders"):
+            st.caption(f"Latest ETF Rebalance Orders ({last_exec.get('trade_date', '')})")
+            st.dataframe(
+                [
+                    {
+                        "Symbol": o.get("symbol"),
+                        "Side": o.get("side"),
+                        "Req": o.get("requested_shares"),
+                        "Exec": o.get("executed_shares"),
+                        "Limit ($)": o.get("limit_price"),
+                        "Status": o.get("status"),
+                        "Reason": o.get("reason"),
+                    }
+                    for o in last_exec["orders"]
+                ],
+                width="stretch",
+            )
 
 
 def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:

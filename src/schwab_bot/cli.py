@@ -869,9 +869,14 @@ def _run_kill(args: argparse.Namespace) -> int:
 
 
 def _run_etf_swing(args: argparse.Namespace) -> int:
+    from schwab_bot.data.etf_daily import EtfDailyDataLoader
+    from schwab_bot.engine.etf_executor import (
+        EtfExecutionHaltedError,
+        EtfPaperExecutor,
+        EtfSchwabLiveExecutor,
+    )
     from schwab_bot.engine.etf_swing import (
         ControlMode,
-        DailyBar,
         EtfSwingConfig,
         EtfSwingPortfolioEngine,
     )
@@ -890,26 +895,24 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
         control_mode=control,
         manual_enabled_sleeves=manual_sleeves,
     )
-    frames: dict[str, list[DailyBar]] = {}
-    for sym in cfg.universe:
-        matches = sorted(etf_dir.glob(f"{sym}_*.parquet"))
-        if not matches:
-            continue
-        df = pd.read_parquet(matches[-1])
-        frames[sym] = [
-            DailyBar(
-                trade_date=pd.Timestamp(r.date).date(),
-                open=float(r.open),
-                high=float(r.high),
-                low=float(r.low),
-                close=float(r.close),
-                volume=float(getattr(r, "volume", 0.0) or 0.0),
-            )
-            for r in df.itertuples(index=False)
-        ]
+
+    refresh = bool(getattr(args, "refresh", False))
+    source = str(getattr(args, "source", "cache"))
+    if refresh and source == "cache":
+        source = "auto"
+
+    loader = EtfDailyDataLoader(etf_dir)
+    frames = loader.load_universe(cfg.universe, refresh=refresh, source=source)  # type: ignore[arg-type]
     if not frames:
         print(f"No ETF daily Parquet files found in {etf_dir}", file=sys.stderr)
         return 1
+
+    cash_etf_price = loader.resolve_cash_etf_price(
+        cfg.cash_park_symbol,
+        refresh=refresh,
+        source=source,  # type: ignore[arg-type]
+        fallback=100.0,
+    )
 
     engine = EtfSwingPortfolioEngine(cfg)
     metrics = engine.backtest(
@@ -918,19 +921,161 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
         round_trip_cost_bps=float(args.cost_bps),
         cash_rf_annual=float(args.sgov_yield),
     )
-    # Also compute latest-day actionable target portfolio snapshot
-    latest_engine = EtfSwingPortfolioEngine(cfg)
+
     common_dates = sorted(
         set.intersection(*({b.trade_date for b in bars} for bars in frames.values()))
     )
     by_sym_date = {s: {b.trade_date: b for b in bars} for s, bars in frames.items()}
+    execute_mode = str(getattr(args, "execute", "plan"))
+    account_mode = AccountMode(getattr(args, "mode", AccountMode.OPTION_A_CASH_T1.value))
+    slippage_bps = float(getattr(args, "slippage_bps", 5.0))
     latest_snap = None
-    for d in common_dates:
-        latest_snap = latest_engine.step(
-            d,
-            {s: by_sym_date[s][d] for s in frames},
-            equity=float(args.equity),
+    exec_report = None
+
+    if execute_mode == "plan":
+        latest_engine = EtfSwingPortfolioEngine(cfg)
+        existing_paper = _read_json_if_exists(data_dir / "etf_paper_state.json") or {}
+        held = {k: int(v) for k, v in (existing_paper.get("positions") or {}).items() if int(v) > 0}
+        for idx, d in enumerate(common_dates):
+            is_last = idx == len(common_dates) - 1
+            latest_snap = latest_engine.step(
+                d,
+                {s: by_sym_date[s][d] for s in frames},
+                equity=float(args.equity),
+                current_shares=held if is_last else None,
+                cash_etf_price=cash_etf_price,
+            )
+    elif execute_mode == "paper":
+        executor = EtfPaperExecutor(
+            data_dir,
+            starting_equity=float(args.equity),
+            account_mode=account_mode,
+            slippage_bps=slippage_bps,
+            sgov_annual_yield=float(args.sgov_yield),
+            cash_park_symbol=cfg.cash_park_symbol,
         )
+        try:
+            warm_engine = EtfSwingPortfolioEngine(cfg)
+            for d in common_dates[:-1]:
+                warm_engine.step(
+                    d,
+                    {s: by_sym_date[s][d] for s in frames},
+                    equity=float(args.equity),
+                    cash_etf_price=cash_etf_price,
+                )
+            last_d = common_dates[-1]
+            latest_snap, exec_report = executor.step_day(
+                last_d,
+                {s: by_sym_date[s][last_d] for s in frames},
+                engine=warm_engine,
+                cash_etf_price=cash_etf_price,
+                force=bool(getattr(args, "force", False)),
+            )
+        except EtfExecutionHaltedError as exc:
+            print(f"ETF paper execution blocked: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            executor.close()
+    elif execute_mode == "paper-sim":
+        sim_days = max(1, int(getattr(args, "sim_days", 5)))
+        executor = EtfPaperExecutor(
+            data_dir,
+            starting_equity=float(args.equity),
+            account_mode=account_mode,
+            slippage_bps=slippage_bps,
+            sgov_annual_yield=float(args.sgov_yield),
+            cash_park_symbol=cfg.cash_park_symbol,
+        )
+        try:
+            reports, grad = executor.run_simulation(
+                frames,
+                cfg,
+                sim_days=sim_days,
+                cash_etf_price=cash_etf_price,
+            )
+            exec_report = reports[-1] if reports else None
+            # Build latest snapshot matching final simulated holdings
+            latest_engine = EtfSwingPortfolioEngine(cfg)
+            for idx, d in enumerate(common_dates):
+                latest_snap = latest_engine.step(
+                    d,
+                    {s: by_sym_date[s][d] for s in frames},
+                    equity=exec_report.equity_after if exec_report else float(args.equity),
+                    current_shares=exec_report.positions_after if (idx == len(common_dates) - 1 and exec_report) else None,
+                    cash_etf_price=cash_etf_price,
+                )
+            print(f"ETF Paper Simulation ({sim_days}d): {grad.summary}")
+        except (EtfExecutionHaltedError, ValueError) as exc:
+            print(f"ETF paper simulation failed: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            executor.close()
+    elif execute_mode == "live":
+        dry_run = bool(getattr(args, "dry_run", False))
+        token_path = (
+            Path(args.token_path)
+            if getattr(args, "token_path", None)
+            else data_dir / "schwab_token.json"
+        )
+        account_hash = (
+            getattr(args, "account_hash", None)
+            or os.environ.get("SCHWAB_ACCOUNT_HASH", "").strip()
+            or None
+        )
+        account_number = (
+            getattr(args, "account_number", None)
+            or os.environ.get("SCHWAB_ACCOUNT_NUMBER", "").strip()
+            or None
+        )
+        try:
+            client = create_schwab_client_from_env(
+                os.environ,
+                token_path,
+                account_hash=account_hash,
+                account_number=account_number,
+            )
+            bot_cfg = BotConfig(
+                stage=TradingStage.PAPER if dry_run else TradingStage.LIVE,
+                mode=account_mode,
+            )
+            live_exec = EtfSchwabLiveExecutor(
+                client=client,
+                data_dir=data_dir,
+                bot_config=bot_cfg,
+                slippage_bps=slippage_bps,
+                token_path=token_path,
+            )
+            warm_engine = EtfSwingPortfolioEngine(cfg)
+            for d in common_dates[:-1]:
+                warm_engine.step(
+                    d,
+                    {s: by_sym_date[s][d] for s in frames},
+                    equity=float(args.equity),
+                    cash_etf_price=cash_etf_price,
+                )
+            last_d = common_dates[-1]
+            latest_snap, exec_report = live_exec.execute_rebalance(
+                last_d,
+                {s: by_sym_date[s][last_d] for s in frames},
+                engine=warm_engine,
+                cash_etf_price=cash_etf_price,
+                dry_run=dry_run,
+                env=os.environ,
+            )
+        except (
+            EtfExecutionHaltedError,
+            LiveStageLockedError,
+            ValueError,
+            FileNotFoundError,
+            RuntimeError,
+            OSError,
+        ) as exc:
+            print(f"ETF live execution blocked: {exc}", file=sys.stderr)
+            return 1
+    else:
+        print(f"Unsupported --execute mode: {execute_mode}", file=sys.stderr)
+        return 1
+
     assert latest_snap is not None
     payload = {
         "control_mode": cfg.control_mode.value,
@@ -938,6 +1083,8 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
         "regime_reason": latest_snap.regime_decision.reason,
         "enabled_sleeves": list(latest_snap.regime_decision.enabled_sleeves),
         "as_of": latest_snap.trade_date.isoformat(),
+        "execute_mode": execute_mode,
+        "cash_etf_price": round(cash_etf_price, 4),
         "target_weights": latest_snap.target_weights,
         "target_shares": latest_snap.target_shares,
         "orders": [
@@ -965,6 +1112,8 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
             "total_rebalance_trades": metrics.total_rebalance_trades,
         },
     }
+    if exec_report is not None:
+        payload["last_execution"] = exec_report.model_dump()
     _write_json(data_dir / "etf_swing_latest.json", payload)
     print(
         f"ETF Swing ({metrics.start_date}..{metrics.end_date}, {metrics.trading_days}d): "
@@ -973,6 +1122,12 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
     )
     print(f"Regime [{latest_snap.regime_decision.control_mode.value}]: {latest_snap.regime_decision.reason}")
     print(f"Target weights ({latest_snap.trade_date}): {latest_snap.target_weights}")
+    if exec_report is not None:
+        print(
+            f"Execution [{exec_report.stage}{' DRY-RUN' if exec_report.dry_run else ''}]: "
+            f"equity=${exec_report.equity_after:,.2f} | settled=${exec_report.settled_cash_after:,.2f} | "
+            f"unsettled=${exec_report.unsettled_cash_after:,.2f} | orders={len(exec_report.orders)}"
+        )
     return 0
 
 
@@ -1076,7 +1231,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--account-number", default=None)
     p_kill.add_argument("--reset", "--clear", dest="reset", action="store_true")
 
-    p_etf = sub.add_parser("etf-swing", help="Run multi-asset ETF swing backtest and daily rebalance plan")
+    p_etf = sub.add_parser("etf-swing", help="Run multi-asset ETF swing backtest, refresh, paper, or guarded live rebalance")
     p_etf.add_argument("--control", choices=["auto", "manual"], default="auto")
     p_etf.add_argument("--sleeves", default=None, help="Comma-separated sleeves for manual mode")
     p_etf.add_argument("--trend-weight", type=float, default=0.50)
@@ -1086,6 +1241,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_etf.add_argument("--sgov-yield", type=float, default=0.045)
     p_etf.add_argument("--etf-dir", default=None)
     p_etf.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+    p_etf.add_argument("--refresh", action="store_true", help="Refresh daily ETF Parquet bars before evaluating")
+    p_etf.add_argument("--source", choices=["cache", "auto", "polygon", "stooq"], default="cache")
+    p_etf.add_argument("--execute", choices=["plan", "paper", "paper-sim", "live"], default="plan")
+    p_etf.add_argument("--mode", choices=[m.value for m in AccountMode], default=AccountMode.OPTION_A_CASH_T1.value)
+    p_etf.add_argument("--sim-days", type=int, default=5, help="Trading days to simulate in paper-sim mode")
+    p_etf.add_argument("--slippage-bps", type=float, default=5.0, help="Marketable LIMIT offset in bps")
+    p_etf.add_argument("--dry-run", action="store_true", help="Preview exact Schwab LIMIT payloads without placing orders")
+    p_etf.add_argument("--force", action="store_true", help="Force re-execution even if trade_date already ran")
+    p_etf.add_argument("--token-path", default=None)
+    p_etf.add_argument("--account-hash", default=None)
+    p_etf.add_argument("--account-number", default=None)
 
     p_ui = sub.add_parser("ui", help="Launch 5-view local Streamlit explainer dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")

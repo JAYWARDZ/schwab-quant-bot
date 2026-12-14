@@ -273,6 +273,18 @@ class SettledCashLedger:
                 self._settle_due_conn(conn, as_of)
                 return self._available_conn(conn)
 
+    def unsettled_cash(self, as_of: date) -> float:
+        """Return total unsettled T+1 sell proceeds still pending after ``as_of``."""
+        with self._lock:
+            conn = self._ensure_conn()
+            with conn:
+                self._settle_due_conn(conn, as_of)
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(amount), 0.0) FROM unsettled_buckets WHERE settle_date > ?",
+                    (as_of.isoformat(),),
+                ).fetchone()
+                return float(row[0]) if row is not None else 0.0
+
     def compute_slot_allocation(
         self,
         as_of: date,
