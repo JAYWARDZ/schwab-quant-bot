@@ -5,7 +5,9 @@
 schwab_token.json
 *_token.json
 tokens/
-/data/
+data/
+!src/schwab_bot/data/
+!src/schwab_bot/data/**
 .venv/
 __pycache__/
 *.py[cod]

@@ -1131,6 +1131,32 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_kalshi_sim(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+    from schwab_bot.kalshi import PassiveMmConfig, run_kalshi_paper_sim
+
+    data_dir = Path(args.data_dir)
+    cfg = PassiveMmConfig(
+        min_spread_ticks=int(args.min_spread_ticks),
+        quote_size=int(args.quote_size),
+        max_abs_inventory=int(args.max_inventory),
+        cancel_jump_ticks=int(args.cancel_jump_ticks),
+    )
+    summary = run_kalshi_paper_sim(
+        steps=int(args.steps),
+        mm_config=cfg,
+        arb_fee_ticks_per_leg=int(args.arb_fee_ticks),
+    )
+    _write_json(data_dir / "kalshi_sim_latest.json", asdict(summary))
+    print(
+        f"Kalshi L2 Sim ({summary.ticks_processed} ticks, avg={summary.avg_decision_latency_us:.2f}us): "
+        f"MM quotes={summary.mm_quote_updates} | cancels={summary.mm_cancel_on_news_triggers} | "
+        f"fills={summary.mm_passive_fills} | MM PnL=${summary.mm_realized_pnl_usd:+.4f} | "
+        f"Arbs={summary.arb_opportunities_detected} (+${summary.arb_locked_profit_usd:.4f})"
+    )
+    return 0
+
+
 def _run_ui(args: argparse.Namespace) -> int:
     app_path = Path(__file__).resolve().parent / "ui" / "app.py"
     env = dict(os.environ)
@@ -1253,6 +1279,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_etf.add_argument("--account-hash", default=None)
     p_etf.add_argument("--account-number", default=None)
 
+    p_kalshi = sub.add_parser("kalshi-sim", help="Run Track B Kalshi L2 passive MM & cross-bracket arb simulation")
+    p_kalshi.add_argument("--steps", type=int, default=200)
+    p_kalshi.add_argument("--min-spread-ticks", type=int, default=200)
+    p_kalshi.add_argument("--quote-size", type=int, default=10)
+    p_kalshi.add_argument("--max-inventory", type=int, default=50)
+    p_kalshi.add_argument("--cancel-jump-ticks", type=int, default=300)
+    p_kalshi.add_argument("--arb-fee-ticks", type=int, default=50)
+    p_kalshi.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_ui = sub.add_parser("ui", help="Launch 5-view local Streamlit explainer dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8501)
@@ -1275,6 +1310,7 @@ def main(argv: list[str] | None = None) -> int:
         "live": _run_live,
         "kill": _run_kill,
         "etf-swing": _run_etf_swing,
+        "kalshi-sim": _run_kalshi_sim,
         "ui": _run_ui,
     }
     return dispatch[args.command](args)
