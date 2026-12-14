@@ -1820,4 +1820,86 @@ def test_schwab_order_session_propagation_and_reconcile_filled_reserved_buy(tmp_
         assert stop_payloads and stop_payloads[-1]["session"] == "NORMAL"
 
 
+def test_authorize_schwab_manual_and_verify_readonly(tmp_path: Path, monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from schwab_bot.adapters.schwab_adapter import (
+        authorize_schwab_manual_from_env,
+        verify_schwab_readonly,
+    )
+    from schwab_bot.cli import main
+
+    token_path = tmp_path / "schwab_token.json"
+    with pytest.raises(ValueError, match="Missing Schwab credentials"):
+        authorize_schwab_manual_from_env({}, token_path)
+
+    class _Resp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    raw = SimpleNamespace(
+        Account=SimpleNamespace(Fields=SimpleNamespace(POSITIONS="positions")),
+        get_account_numbers=lambda: _Resp([{"accountNumber": "12345678", "hashValue": "HASH987654321"}]),
+        get_account=lambda h, **kw: _Resp(
+            {
+                "securitiesAccount": {
+                    "type": "CASH",
+                    "currentBalances": {"settledFunds": 1950.0, "liquidationValue": 2000.0},
+                    "positions": [],
+                }
+            }
+        ),
+        get_quote=lambda sym: _Resp(
+            {sym: {"quote": {"bidPrice": 580.10, "askPrice": 580.15, "bidSize": 200, "askSize": 200}}}
+        ),
+    )
+
+    captured: dict = {}
+
+    def _fake_manual(**kwargs):
+        captured.update(kwargs)
+        Path(kwargs["token_path"]).write_text(
+            json.dumps({"creation_timestamp": 1_800_000_000.0, "token": {"expires_at": 1_800_001_800.0}}),
+            encoding="utf-8",
+        )
+        return raw
+
+    fake_auth = ModuleType("schwab.auth")
+    fake_auth.client_from_manual_flow = _fake_manual  # type: ignore[attr-defined]
+    fake_auth.easy_client = lambda **kw: raw  # type: ignore[attr-defined]
+    fake_pkg = ModuleType("schwab")
+    fake_pkg.auth = fake_auth  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "schwab", fake_pkg)
+    monkeypatch.setitem(sys.modules, "schwab.auth", fake_auth)
+
+    # --verify-only fails cleanly when token file does not exist yet
+    rc_missing = main(["schwab-auth", "--verify-only", "--data-dir", str(tmp_path)])
+    assert rc_missing == 1
+
+    env = {
+        "SCHWAB_APP_KEY": "test-key",
+        "SCHWAB_APP_SECRET": "test-secret",
+        "SCHWAB_CALLBACK_URL": "https://127.0.0.1:8182",
+    }
+    bridge = authorize_schwab_manual_from_env(env, token_path)
+    assert captured["callback_url"] == "https://127.0.0.1:8182"
+    assert token_path.exists()
+
+    summary = verify_schwab_readonly(bridge, token_path, quote_symbol="SPY")
+    assert summary["connected"] is True
+    assert summary["account_hash_prefix"] == "HASH9876"
+    assert summary["equity"] == pytest.approx(2000.0)
+    assert summary["settled_cash"] == pytest.approx(1950.0)
+    assert summary["quote_symbol"] == "SPY"
+    assert summary["quote_bid"] == pytest.approx(580.10)
+    assert summary["quote_ask"] == pytest.approx(580.15)
+
+
+
 

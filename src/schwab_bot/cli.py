@@ -26,7 +26,9 @@ from schwab_bot.adapters.paper_adapter import (
 )
 from schwab_bot.adapters.schwab_adapter import (
     SchwabLiveAdapter,
+    authorize_schwab_manual_from_env,
     create_schwab_client_from_env,
+    verify_schwab_readonly,
 )
 from schwab_bot.config import AccountMode, BotConfig, TradingStage, load_dotenv_file
 from schwab_bot.data.feeds import HistoricalDataLoader
@@ -1157,6 +1159,62 @@ def _run_kalshi_sim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_schwab_auth(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir)
+    token_path = (
+        Path(args.token_path)
+        if getattr(args, "token_path", None)
+        else data_dir / "schwab_token.json"
+    )
+    account_hash = (
+        getattr(args, "account_hash", None)
+        or os.environ.get("SCHWAB_ACCOUNT_HASH", "").strip()
+        or None
+    )
+    account_number = (
+        getattr(args, "account_number", None)
+        or os.environ.get("SCHWAB_ACCOUNT_NUMBER", "").strip()
+        or None
+    )
+    verify_only = bool(getattr(args, "verify_only", False))
+    quote_symbol = str(getattr(args, "quote_symbol", "SPY")).strip().upper() or "SPY"
+
+    try:
+        if verify_only:
+            if not token_path.exists():
+                print(
+                    f"Schwab token file not found at {token_path}. Run `bot schwab-auth` first.",
+                    file=sys.stderr,
+                )
+                return 1
+            client = create_schwab_client_from_env(
+                os.environ,
+                token_path,
+                account_hash=account_hash,
+                account_number=account_number,
+            )
+        else:
+            client = authorize_schwab_manual_from_env(
+                os.environ,
+                token_path,
+                account_hash=account_hash,
+                account_number=account_number,
+            )
+        summary = verify_schwab_readonly(client, token_path, quote_symbol=quote_symbol)
+    except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+        print(f"Schwab auth/verification failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Schwab OAuth verified (READ-ONLY): account={summary['account_hash_prefix']}... | "
+        f"equity=${summary['equity']:,.2f} | settled_cash=${summary['settled_cash']:,.2f} | "
+        f"margin={summary['margin_approved']} | positions={summary['position_count']} | "
+        f"{summary['quote_symbol']} NBBO=${summary['quote_bid']:.2f}/${summary['quote_ask']:.2f} | "
+        f"refresh_rem={summary['token_refresh_hours_remaining']}h"
+    )
+    return 0
+
+
 def _run_ui(args: argparse.Namespace) -> int:
     app_path = Path(__file__).resolve().parent / "ui" / "app.py"
     env = dict(os.environ)
@@ -1288,6 +1346,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_kalshi.add_argument("--arb-fee-ticks", type=int, default=50)
     p_kalshi.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
+    p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
+    p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
+    p_auth.add_argument("--token-path", default=None)
+    p_auth.add_argument("--account-hash", default=None)
+    p_auth.add_argument("--account-number", default=None)
+    p_auth.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_ui = sub.add_parser("ui", help="Launch 5-view local Streamlit explainer dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8501)
@@ -1311,6 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
         "kill": _run_kill,
         "etf-swing": _run_etf_swing,
         "kalshi-sim": _run_kalshi_sim,
+        "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }
     return dispatch[args.command](args)

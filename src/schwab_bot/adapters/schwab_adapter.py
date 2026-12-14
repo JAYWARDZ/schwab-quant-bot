@@ -618,6 +618,95 @@ def create_schwab_client_from_env(
     )
 
 
+def authorize_schwab_manual_from_env(
+    env: Mapping[str, str],
+    token_path: Path | str,
+    account_hash: str | None = None,
+    account_number: str | None = None,
+) -> SchwabPyClientBridge:
+    """Run headless-safe Schwab manual OAuth2 flow (copy URL -> login -> paste callback URL)."""
+    app_key = env.get("SCHWAB_APP_KEY", "").strip()
+    app_secret = env.get("SCHWAB_APP_SECRET", "").strip()
+    callback_url = env.get("SCHWAB_CALLBACK_URL", "").strip()
+    if not app_key or not app_secret or not callback_url:
+        raise ValueError(
+            "Missing Schwab credentials: SCHWAB_APP_KEY, SCHWAB_APP_SECRET, and SCHWAB_CALLBACK_URL are required"
+        )
+    resolved_token = Path(token_path)
+    resolved_token.parent.mkdir(parents=True, exist_ok=True)
+
+    from schwab.auth import client_from_manual_flow
+
+    raw_client = client_from_manual_flow(
+        api_key=app_key,
+        app_secret=app_secret,
+        callback_url=callback_url,
+        token_path=str(resolved_token),
+        enforce_enums=False,
+    )
+    if resolved_token.exists():
+        try:
+            resolved_token.chmod(0o600)
+        except OSError:
+            pass
+    return SchwabPyClientBridge(
+        raw_client=raw_client,
+        account_hash=account_hash,
+        account_number=account_number,
+    )
+
+
+def verify_schwab_readonly(
+    client: SchwabClientProtocol,
+    token_path: Path | str | None = None,
+    *,
+    quote_symbol: str = "SPY",
+) -> dict[str, Any]:
+    """Run a pure read-only Schwab connectivity check (token, balances, positions, 1 L1 quote)."""
+    token_status: SchwabTokenStatus | None = None
+    if token_path is not None and Path(token_path).exists():
+        token_status = inspect_schwab_token(token_path)
+    else:
+        try:
+            token_status = inspect_schwab_token(client)
+        except Exception:
+            token_status = None
+
+    balances = client.get_account_balances() or {}
+    positions = client.get_positions() or []
+    quote = client.get_quote(quote_symbol.strip().upper())
+    margin_approved = bool(client.is_margin_approved())
+
+    if isinstance(quote, QuoteSnapshot):
+        bid, ask = float(quote.bid), float(quote.ask)
+    else:
+        bid = float(quote.get("bid", quote.get("bidPrice", 0.0)) or 0.0)
+        ask = float(quote.get("ask", quote.get("askPrice", 0.0)) or 0.0)
+
+    return {
+        "connected": True,
+        "account_hash_prefix": str(getattr(client, "account_hash", ""))[:8],
+        "equity": round(float(balances.get("equity", 0.0) or 0.0), 2),
+        "settled_cash": round(float(balances.get("settled_cash", 0.0) or 0.0), 2),
+        "margin_approved": margin_approved,
+        "position_count": len(positions),
+        "positions": [
+            {
+                "symbol": str(p.get("symbol", "")),
+                "qty": int(float(p.get("qty", p.get("quantity", 0)) or 0)),
+            }
+            for p in positions
+        ],
+        "quote_symbol": quote_symbol.strip().upper(),
+        "quote_bid": bid,
+        "quote_ask": ask,
+        "token_refresh_hours_remaining": (
+            round(token_status.refresh_expires_in_hours, 2) if token_status else None
+        ),
+        "token_refresh_warning": token_status.refresh_warning if token_status else None,
+    }
+
+
 class SchwabLiveAdapter:
     """Stage 3 guarded Schwab REST execution adapter implementing DmaAdapterProtocol."""
 

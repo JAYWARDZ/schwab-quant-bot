@@ -17,8 +17,10 @@ from schwab_bot.adapters.schwab_adapter import (
     SchwabRateLimitError,
     SchwabTokenStatus,
     TokenBucketLimiter,
+    authorize_schwab_manual_from_env,
     create_schwab_client_from_env,
     inspect_schwab_token,
+    verify_schwab_readonly,
 )
 
 __all__ = [
@@ -36,7 +38,9 @@ __all__ = [
     "SchwabTokenStatus",
     "SimulatedPaperAdapter",
     "TokenBucketLimiter",
+    "authorize_schwab_manual_from_env",
     "create_schwab_client_from_env",
     "evaluate_paper_graduation",
     "inspect_schwab_token",
+    "verify_schwab_readonly",
 ]
