@@ -868,6 +868,114 @@ def _run_kill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_etf_swing(args: argparse.Namespace) -> int:
+    from schwab_bot.engine.etf_swing import (
+        ControlMode,
+        DailyBar,
+        EtfSwingConfig,
+        EtfSwingPortfolioEngine,
+    )
+
+    data_dir = Path(args.data_dir)
+    etf_dir = Path(args.etf_dir) if args.etf_dir else (data_dir / "cache" / "etf_daily")
+    control = ControlMode(args.control.upper())
+    manual_sleeves = (
+        tuple(s.strip() for s in args.sleeves.split(",") if s.strip())
+        if args.sleeves
+        else None
+    )
+    cfg = EtfSwingConfig(
+        sleeve_trend_weight=float(args.trend_weight),
+        sleeve_ibs_weight=float(args.ibs_weight),
+        control_mode=control,
+        manual_enabled_sleeves=manual_sleeves,
+    )
+    frames: dict[str, list[DailyBar]] = {}
+    for sym in cfg.universe:
+        matches = sorted(etf_dir.glob(f"{sym}_*.parquet"))
+        if not matches:
+            continue
+        df = pd.read_parquet(matches[-1])
+        frames[sym] = [
+            DailyBar(
+                trade_date=pd.Timestamp(r.date).date(),
+                open=float(r.open),
+                high=float(r.high),
+                low=float(r.low),
+                close=float(r.close),
+                volume=float(getattr(r, "volume", 0.0) or 0.0),
+            )
+            for r in df.itertuples(index=False)
+        ]
+    if not frames:
+        print(f"No ETF daily Parquet files found in {etf_dir}", file=sys.stderr)
+        return 1
+
+    engine = EtfSwingPortfolioEngine(cfg)
+    metrics = engine.backtest(
+        frames,
+        starting_equity=float(args.equity),
+        round_trip_cost_bps=float(args.cost_bps),
+        cash_rf_annual=float(args.sgov_yield),
+    )
+    # Also compute latest-day actionable target portfolio snapshot
+    latest_engine = EtfSwingPortfolioEngine(cfg)
+    common_dates = sorted(
+        set.intersection(*({b.trade_date for b in bars} for bars in frames.values()))
+    )
+    by_sym_date = {s: {b.trade_date: b for b in bars} for s, bars in frames.items()}
+    latest_snap = None
+    for d in common_dates:
+        latest_snap = latest_engine.step(
+            d,
+            {s: by_sym_date[s][d] for s in frames},
+            equity=float(args.equity),
+        )
+    assert latest_snap is not None
+    payload = {
+        "control_mode": cfg.control_mode.value,
+        "regime": latest_snap.regime_decision.regime.value,
+        "regime_reason": latest_snap.regime_decision.reason,
+        "enabled_sleeves": list(latest_snap.regime_decision.enabled_sleeves),
+        "as_of": latest_snap.trade_date.isoformat(),
+        "target_weights": latest_snap.target_weights,
+        "target_shares": latest_snap.target_shares,
+        "orders": [
+            {
+                "symbol": o.symbol,
+                "side": o.side,
+                "shares": o.shares,
+                "reference_price": o.reference_price,
+                "target_weight": o.target_weight,
+                "sleeve": o.sleeve,
+                "reason": o.reason,
+            }
+            for o in latest_snap.orders
+        ],
+        "backtest": {
+            "start_date": metrics.start_date.isoformat(),
+            "end_date": metrics.end_date.isoformat(),
+            "trading_days": metrics.trading_days,
+            "starting_equity": metrics.starting_equity,
+            "ending_equity": metrics.ending_equity,
+            "cagr_pct": metrics.cagr_pct,
+            "max_drawdown_pct": metrics.max_drawdown_pct,
+            "raw_sharpe": metrics.raw_sharpe,
+            "excess_sharpe_vs_tbill": metrics.excess_sharpe_vs_tbill,
+            "total_rebalance_trades": metrics.total_rebalance_trades,
+        },
+    }
+    _write_json(data_dir / "etf_swing_latest.json", payload)
+    print(
+        f"ETF Swing ({metrics.start_date}..{metrics.end_date}, {metrics.trading_days}d): "
+        f"CAGR={metrics.cagr_pct:+.2f}% | MaxDD={metrics.max_drawdown_pct:.2f}% | "
+        f"Sharpe={metrics.raw_sharpe:.2f} | ExcessSR={metrics.excess_sharpe_vs_tbill:+.2f}"
+    )
+    print(f"Regime [{latest_snap.regime_decision.control_mode.value}]: {latest_snap.regime_decision.reason}")
+    print(f"Target weights ({latest_snap.trade_date}): {latest_snap.target_weights}")
+    return 0
+
+
 def _run_ui(args: argparse.Namespace) -> int:
     app_path = Path(__file__).resolve().parent / "ui" / "app.py"
     env = dict(os.environ)
@@ -968,6 +1076,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_kill.add_argument("--account-number", default=None)
     p_kill.add_argument("--reset", "--clear", dest="reset", action="store_true")
 
+    p_etf = sub.add_parser("etf-swing", help="Run multi-asset ETF swing backtest and daily rebalance plan")
+    p_etf.add_argument("--control", choices=["auto", "manual"], default="auto")
+    p_etf.add_argument("--sleeves", default=None, help="Comma-separated sleeves for manual mode")
+    p_etf.add_argument("--trend-weight", type=float, default=0.50)
+    p_etf.add_argument("--ibs-weight", type=float, default=0.50)
+    p_etf.add_argument("--equity", type=float, default=2000.0)
+    p_etf.add_argument("--cost-bps", type=float, default=10.0)
+    p_etf.add_argument("--sgov-yield", type=float, default=0.045)
+    p_etf.add_argument("--etf-dir", default=None)
+    p_etf.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_ui = sub.add_parser("ui", help="Launch 5-view local Streamlit explainer dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8501)
@@ -989,6 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
         "paper": _run_paper,
         "live": _run_live,
         "kill": _run_kill,
+        "etf-swing": _run_etf_swing,
         "ui": _run_ui,
     }
     return dispatch[args.command](args)
