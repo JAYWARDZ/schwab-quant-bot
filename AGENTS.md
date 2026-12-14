@@ -14,3 +14,8 @@
 - Strategy modules under `src/schwab_bot/strategies/` must never import broker or HTTP libraries (`schwab`, `polygon`, `httpx`, `requests`).
 - Enforce Schwab account/API invariants in `BotConfig`: `max_leverage <= 1.0`, `pdt_unlock_floor >= 25000.0`, `schwab_max_req_per_min <= 120`, exact Schwab commissions (`$0.00` national exchanges including `TXSE`; `$6.95` OTC/unknown), and zero `MARKET` orders.
 - Never commit secrets, OAuth tokens, databases, runtime state, or virtual environments (`.env`, `tokens/`, `schwab_token.json`, `*_token.json`, `data/`, `*.db`, `*.jsonl`, `*.parquet`, `.venv/`).
+
+## New-Chat Sync Rule (Windows ↔ linux-vm)
+- Upon opening a new chat in this project from Windows (`C:\Workspaces\schwab-quant-bot`), run a single read-only SSH check against `linux-vm` (`~/schwab-quant-bot`) for `git status -sb`, recent commits (`git log -n 10 --oneline`), ahead/behind vs `origin/main`, and recent test/artifact outputs before answering status questions or editing files.
+- Do not browse transcripts in other `~/.gemini/antigravity/brain/` directories unless explicitly requested.
+- Treat `linux-vm` and `origin/main` as the Git source of truth (never overwrite newer `linux-vm` work with stale local Windows files); report any commit/sync drift immediately and offer to push from `linux-vm` and sync Windows working files (excluding `.env`, `.venv/`, `rust/schwab_core/target/`, and `data/cache/`).
