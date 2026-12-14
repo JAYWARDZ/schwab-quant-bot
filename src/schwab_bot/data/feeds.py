@@ -139,8 +139,13 @@ def _normalize_l1_df(df: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values("ts_utc").reset_index(drop=True)
 
 
-def _enrich_bars_with_quotes(bars_df: pd.DataFrame, quotes_df: pd.DataFrame) -> pd.DataFrame:
-    """Align L1 NBBO quotes onto OHLCV bars via bounded backward merge_asof with safe fallbacks."""
+def _enrich_bars_with_quotes(
+    bars_df: pd.DataFrame,
+    quotes_df: pd.DataFrame,
+    *,
+    bar_duration: pd.Timedelta = pd.Timedelta("1min"),
+) -> pd.DataFrame:
+    """Align L1 NBBO quotes onto OHLCV bar-close instants ([ts, ts + bar_duration)) with safe fallbacks."""
     if bars_df.empty or quotes_df.empty:
         return bars_df
     q_df = quotes_df[["ts_utc", "bid", "ask", "bid_size", "ask_size"]].copy()
@@ -155,16 +160,23 @@ def _enrich_bars_with_quotes(bars_df: pd.DataFrame, quotes_df: pd.DataFrame) -> 
         & (q_df["ask"] > 0.0)
         & (q_df["ask"] >= q_df["bid"])
     )
-    q_df = q_df[valid_q].sort_values("ts_utc")
+    q_df = q_df[valid_q].sort_values("ts_utc").rename(columns={"ts_utc": "_q_ts_utc"})
     if q_df.empty:
         return bars_df
     b_df = bars_df.drop(columns=["bid", "ask", "bid_size", "ask_size"]).copy()
     b_df["ts_utc"] = _to_utc_ns(b_df["ts_utc"])
     b_df = b_df.sort_values("ts_utc")
+    # OHLCV bars are start-timestamped [ts_utc, ts_utc + bar_duration); align the last quote
+    # strictly inside the bar so on_bar() executes on the bar-close NBBO, never the bar-open NBBO.
+    if bar_duration > pd.Timedelta(0):
+        b_df["_bar_end_utc"] = b_df["ts_utc"] + bar_duration - pd.Timedelta(1, unit="ns")
+    else:
+        b_df["_bar_end_utc"] = b_df["ts_utc"]
     merged = pd.merge_asof(
         b_df,
         q_df,
-        on="ts_utc",
+        left_on="_bar_end_utc",
+        right_on="_q_ts_utc",
         direction="backward",
         tolerance=pd.Timedelta("5min"),
     )
@@ -607,7 +619,8 @@ class HistoricalDataLoader:
             )
 
         if q_rows:
-            bars_df = _enrich_bars_with_quotes(bars_df, pd.DataFrame(q_rows))
+            bar_dur = pd.Timedelta(f"{mult}{_PANDAS_FREQ[unit]}")
+            bars_df = _enrich_bars_with_quotes(bars_df, pd.DataFrame(q_rows), bar_duration=bar_dur)
 
         return bars_df
 

@@ -802,4 +802,48 @@ def test_daily_scanner_hardened_liquidity_spread_and_range_filters(
     assert grouped_candidates[0].daily_range_pct >= 0.06
 
 
+def test_enrich_bars_with_quotes_uses_bar_close_quote_not_bar_open_lookahead():
+    """Bar [15:05:00, 15:06:00) must match the 15:05:59 close quote, NOT 15:04:58 open quote."""
+    bars_in = pd.DataFrame(
+        {
+            "ts_utc": pd.to_datetime(["2026-09-14T15:05:00Z", "2026-09-14T15:06:00Z"], utc=True),
+            "open": [15.775, 15.880],
+            "high": [15.900, 16.020],
+            "low": [15.775, 15.880],
+            "close": [15.880, 15.950],
+            "volume": [10000, 12000],
+            "bid": [15.87, 15.94],
+            "ask": [15.89, 15.96],
+            "bid_size": [100, 100],
+            "ask_size": [100, 100],
+            "venue": ["NASDAQ", "NASDAQ"],
+        }
+    )
+    quotes_in = pd.DataFrame(
+        {
+            "ts_utc": pd.to_datetime(
+                [
+                    "2026-09-14T15:04:58.323Z",  # Prior bar close (= 15:05 OPEN) -> MUST NOT match 15:05 bar!
+                    "2026-09-14T15:05:59.440Z",  # Real 15:05 bar close quote -> MUST match 15:05 bar!
+                    "2026-09-14T15:06:00.000Z",  # Start of 15:06 bar -> MUST NOT leak into 15:05 bar!
+                    "2026-09-14T15:06:59.588Z",  # Real 15:06 bar close quote -> MUST match 15:06 bar!
+                ],
+                utc=True,
+            ),
+            "bid": [15.78, 15.87, 15.99, 15.94],
+            "ask": [15.79, 15.89, 16.01, 15.96],
+            "bid_size": [100, 200, 300, 400],
+            "ask_size": [100, 250, 350, 450],
+        }
+    )
+    enriched = _enrich_bars_with_quotes(bars_in, quotes_in)
+    assert enriched.loc[0, "bid"] == pytest.approx(15.87)
+    assert enriched.loc[0, "ask"] == pytest.approx(15.89)
+    assert int(enriched.loc[0, "bid_size"]) == 200
+    assert enriched.loc[1, "bid"] == pytest.approx(15.94)
+    assert enriched.loc[1, "ask"] == pytest.approx(15.96)
+    assert int(enriched.loc[1, "bid_size"]) == 400
+
+
+
 
