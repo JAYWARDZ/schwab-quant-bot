@@ -282,6 +282,37 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
     else:
         st.info("No trade explanations logged yet. Run `bot verify` or `bot paper`.")
 
+    st.divider()
+    st.subheader("Multi-Asset ETF Swing & RegimeGate")
+    etf_latest = _read_json(data_dir / "etf_swing_latest.json")
+    if etf_latest:
+        regime_val = str(etf_latest.get("regime", "UNKNOWN"))
+        ctrl_mode = str(etf_latest.get("control_mode", "AUTO"))
+        bt = etf_latest.get("backtest", {})
+        e1, e2, e3, e4 = st.columns(4)
+        e1.metric("RegimeGate", f"{regime_val} ({ctrl_mode})")
+        e2.metric("19y CAGR", f"{float(bt.get('cagr_pct', 0.0)):+.2f}%")
+        e3.metric("Max Drawdown", f"{float(bt.get('max_drawdown_pct', 0.0)):.2f}%")
+        e4.metric("Sharpe Ratio", f"{float(bt.get('raw_sharpe', 0.0)):.2f}")
+        st.info(str(etf_latest.get("regime_reason", "")))
+        weights = etf_latest.get("target_weights", {})
+        shares = etf_latest.get("target_shares", {})
+        if weights:
+            st.caption(f"Target Allocation (as of {etf_latest.get('as_of', 'latest')})")
+            st.dataframe(
+                [
+                    {
+                        "ETF": sym,
+                        "Target Weight (%)": round(float(w) * 100.0, 2),
+                        "Target Shares": int(shares.get(sym, 0)),
+                    }
+                    for sym, w in sorted(weights.items())
+                ],
+                width="stretch",
+            )
+    else:
+        st.info("No ETF swing plan generated yet. Run `bot etf-swing --control auto`.")
+
 
 def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Graduation Gate & Emergency Kill Switch")
