@@ -11,7 +11,11 @@ import pandas as pd
 import pytest
 
 from schwab_bot.config import AccountMode, BotConfig, TradingStage
-from schwab_bot.data.etf_daily import EtfDailyDataLoader, parse_stooq_daily_csv
+from schwab_bot.data.etf_daily import (
+    EtfDailyDataLoader,
+    parse_stooq_daily_csv,
+    parse_yahoo_chart_json,
+)
 from schwab_bot.engine.cost_gate import QuoteSnapshot
 from schwab_bot.engine.etf_executor import (
     EtfExecutionHaltedError,
@@ -347,3 +351,37 @@ def test_cli_etf_swing_paper_sim_and_paper_step(tmp_path: Path):
     grad = json.loads((tmp_path / "etf_paper_graduation.json").read_text(encoding="utf-8"))
     assert grad["trading_days_completed"] == 5
     assert grad["violation_count"] == 0
+
+
+def test_parse_yahoo_chart_json_and_daily_runner_calendar(tmp_path: Path):
+    payload = {
+        "chart": {
+            "result": [
+                {
+                    "timestamp": [1797172200, 1797258600],
+                    "indicators": {
+                        "quote": [
+                            {
+                                "open": [690.0, 695.0],
+                                "high": [696.0, 698.5],
+                                "low": [689.0, 694.0],
+                                "close": [695.0, 697.43],
+                                "volume": [50_000_000, 52_000_000],
+                            }
+                        ],
+                        "adjclose": [{"adjclose": [695.0, 697.43]}],
+                    },
+                }
+            ]
+        }
+    }
+    bars = parse_yahoo_chart_json(payload)
+    assert len(bars) == 2
+    assert bars[-1].close == pytest.approx(697.43)
+
+    etf_dir = tmp_path / "etf_daily"
+    loader = EtfDailyDataLoader(etf_dir, yahoo_fetcher=lambda _s, _a, _b: bars)
+    loaded = loader.load_symbol("SPY", refresh=True, source="yahoo", as_of=bars[-1].trade_date)
+    assert len(loaded) == 2
+    assert loaded[-1].close == pytest.approx(697.43)
+

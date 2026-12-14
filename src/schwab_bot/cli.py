@@ -1326,7 +1326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_etf.add_argument("--etf-dir", default=None)
     p_etf.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
     p_etf.add_argument("--refresh", action="store_true", help="Refresh daily ETF Parquet bars before evaluating")
-    p_etf.add_argument("--source", choices=["cache", "auto", "polygon", "stooq"], default="cache")
+    p_etf.add_argument("--source", choices=["cache", "auto", "yahoo", "polygon", "stooq"], default="cache")
     p_etf.add_argument("--execute", choices=["plan", "paper", "paper-sim", "live"], default="plan")
     p_etf.add_argument("--mode", choices=[m.value for m in AccountMode], default=AccountMode.OPTION_A_CASH_T1.value)
     p_etf.add_argument("--sim-days", type=int, default=5, help="Trading days to simulate in paper-sim mode")

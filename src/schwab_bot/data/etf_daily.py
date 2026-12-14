@@ -11,6 +11,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from zoneinfo import ZoneInfo
+
 import httpx
 import pandas as pd
 
@@ -18,9 +20,11 @@ from schwab_bot.engine.etf_swing import DEFAULT_CASH_ETF, DEFAULT_ETF_UNIVERSE, 
 
 logger = logging.getLogger(__name__)
 
-EtfRefreshSource = Literal["cache", "auto", "polygon", "stooq"]
+EtfRefreshSource = Literal["cache", "auto", "yahoo", "polygon", "stooq"]
 
+_ET_TZ = ZoneInfo("America/New_York")
 _STOOQ_URL_TEMPLATE = "https://stooq.com/q/d/l/?s={sym}.us&i=d"
+_YAHOO_CHART_URL_TEMPLATE = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
 
 
 def _normalize_bars(bars: list[DailyBar]) -> list[DailyBar]:
@@ -90,6 +94,79 @@ def parse_stooq_daily_csv(csv_text: str) -> list[DailyBar]:
     return _normalize_bars(bars)
 
 
+def parse_yahoo_chart_json(payload: dict[str, Any]) -> list[DailyBar]:
+    """Parse Yahoo Finance v8 chart JSON into adjusted chronologically sorted DailyBar records."""
+    chart = payload.get("chart") or {}
+    results = chart.get("result") or []
+    if not results:
+        return []
+    res = results[0] or {}
+    timestamps = res.get("timestamp") or []
+    indicators = res.get("indicators") or {}
+    quotes = (indicators.get("quote") or [{}])[0] or {}
+    adj_list = (indicators.get("adjclose") or [{}])[0].get("adjclose") or []
+    opens = quotes.get("open") or []
+    highs = quotes.get("high") or []
+    lows = quotes.get("low") or []
+    closes = quotes.get("close") or []
+    vols = quotes.get("volume") or []
+
+    bars: list[DailyBar] = []
+    for idx, ts in enumerate(timestamps):
+        if ts is None:
+            continue
+        try:
+            o = opens[idx]
+            h = highs[idx]
+            l_px = lows[idx]
+            c = closes[idx]
+            if o is None or h is None or l_px is None or c is None:
+                continue
+            o_f, h_f, l_f, c_f = float(o), float(h), float(l_px), float(c)
+            if c_f <= 0.0 or h_f < l_f:
+                continue
+            adj = adj_list[idx] if idx < len(adj_list) else None
+            if adj is not None and float(adj) > 0.0 and c_f > 0.0:
+                ratio = float(adj) / c_f
+                o_f, h_f, l_f, c_f = o_f * ratio, h_f * ratio, l_f * ratio, float(adj)
+            vol = float(vols[idx] or 0.0) if idx < len(vols) else 0.0
+            td = datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone(_ET_TZ).date()
+        except (IndexError, TypeError, ValueError):
+            continue
+        bars.append(DailyBar(trade_date=td, open=o_f, high=h_f, low=l_f, close=c_f, volume=vol))
+    return _normalize_bars(bars)
+
+
+def _fetch_yahoo_daily_bars(
+    symbol: str,
+    start: date,
+    end: date,
+    timeout_sec: float = 15.0,
+) -> list[DailyBar]:
+    span_days = max(5, (end - start).days + 5)
+    if span_days <= 30:
+        rng = "1mo"
+    elif span_days <= 90:
+        rng = "3mo"
+    elif span_days <= 180:
+        rng = "6mo"
+    elif span_days <= 365:
+        rng = "1y"
+    else:
+        rng = "5y"
+    url = _YAHOO_CHART_URL_TEMPLATE.format(sym=symbol.strip().upper())
+    resp = httpx.get(
+        url,
+        params={"range": rng, "interval": "1d"},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=timeout_sec,
+        follow_redirects=True,
+    )
+    resp.raise_for_status()
+    bars = parse_yahoo_chart_json(resp.json())
+    return [b for b in bars if start <= b.trade_date <= end]
+
+
 def _fetch_stooq_bars(symbol: str, timeout_sec: float = 15.0) -> list[DailyBar]:
     url = _STOOQ_URL_TEMPLATE.format(sym=symbol.strip().lower())
     resp = httpx.get(url, timeout=timeout_sec, follow_redirects=True)
@@ -139,11 +216,13 @@ class EtfDailyDataLoader:
         self,
         cache_dir: Path,
         *,
+        yahoo_fetcher: Callable[[str, date, date], list[DailyBar]] | None = None,
         stooq_fetcher: Callable[[str], list[DailyBar]] | None = None,
         polygon_fetcher: Callable[[str, date, date, str], list[DailyBar]] | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._yahoo_fetcher = yahoo_fetcher or _fetch_yahoo_daily_bars
         self._stooq_fetcher = stooq_fetcher or _fetch_stooq_bars
         self._polygon_fetcher = polygon_fetcher or _fetch_polygon_daily_bars
 
@@ -173,15 +252,7 @@ class EtfDailyDataLoader:
         if existing_path is not None and existing_path.exists():
             cached_bars = _dataframe_to_bars(pd.read_parquet(existing_path))
 
-        effective_source: Literal["cache", "polygon", "stooq"]
         if not refresh or source == "cache":
-            effective_source = "cache"
-        elif source == "auto":
-            effective_source = "polygon" if os.environ.get("POLYGON_API_KEY", "").strip() else "stooq"
-        else:
-            effective_source = source
-
-        if effective_source == "cache":
             return cached_bars
 
         last_cached = cached_bars[-1].trade_date if cached_bars else None
@@ -190,18 +261,30 @@ class EtfDailyDataLoader:
 
         fetch_start = (last_cached + timedelta(days=1)) if last_cached is not None else (end_date - timedelta(days=365 * 2))
         fetched: list[DailyBar] = []
-        try:
-            if effective_source == "polygon":
-                api_key = os.environ.get("POLYGON_API_KEY", "").strip()
-                if not api_key:
-                    raise RuntimeError("POLYGON_API_KEY is not configured")
-                fetched = self._polygon_fetcher(sym, fetch_start, end_date, api_key)
-            elif effective_source == "stooq":
-                all_stooq = self._stooq_fetcher(sym)
-                fetched = [b for b in all_stooq if fetch_start <= b.trade_date <= end_date]
-        except Exception as exc:
-            logger.warning("ETF daily refresh failed for %s (%s): %s; using cached history", sym, effective_source, exc)
-            return cached_bars
+        sources_to_try: list[Literal["yahoo", "polygon", "stooq"]]
+        if source == "auto":
+            sources_to_try = ["yahoo"]
+            if os.environ.get("POLYGON_API_KEY", "").strip():
+                sources_to_try.append("polygon")
+        else:
+            sources_to_try = [source]
+
+        for src in sources_to_try:
+            try:
+                if src == "yahoo":
+                    fetched = self._yahoo_fetcher(sym, fetch_start, end_date)
+                elif src == "polygon":
+                    api_key = os.environ.get("POLYGON_API_KEY", "").strip()
+                    if not api_key:
+                        raise RuntimeError("POLYGON_API_KEY is not configured")
+                    fetched = self._polygon_fetcher(sym, fetch_start, end_date, api_key)
+                elif src == "stooq":
+                    all_stooq = self._stooq_fetcher(sym)
+                    fetched = [b for b in all_stooq if fetch_start <= b.trade_date <= end_date]
+                if fetched:
+                    break
+            except Exception as exc:
+                logger.warning("ETF daily refresh failed for %s (%s): %s", sym, src, exc)
 
         if not fetched:
             return cached_bars

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Holiday- and early-close-aware daily EOD ETF Swing Stage 2 paper runner.
+
+Designed to be invoked by cron on weekdays at BOTH 12:50 ET (NYSE half-days) and
+15:50 ET (standard NYSE sessions). Exits cleanly (code 0) when today is an NYSE
+holiday or when the current trigger slot does not match today's close window.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from schwab_bot.cli import main as bot_main
+from schwab_bot.engine.ledger import UsMarketCalendar
+
+_ET_TZ = ZoneInfo("America/New_York")
+
+
+def should_run_now(now_et: datetime, *, slot: str, force: bool = False) -> tuple[bool, str]:
+    """Return (should_run, reason) respecting NYSE holidays and 13:00 ET early closes."""
+    cal = UsMarketCalendar()
+    today = now_et.date()
+    if force:
+        return True, f"Forced run on {today.isoformat()}"
+    if not cal.is_trading_day(today):
+        return False, f"Skipped: {today.isoformat()} is not an NYSE trading day"
+    is_half_day = cal.is_early_close(today)
+    if slot == "early":
+        if is_half_day:
+            return True, f"Running early-close EOD paper step ({today.isoformat()}, 13:00 ET close)"
+        return False, f"Skipped early slot: {today.isoformat()} is a regular 16:00 ET close"
+    if slot == "regular":
+        if is_half_day:
+            return False, f"Skipped regular slot: {today.isoformat()} already closed early at 13:00 ET"
+        return True, f"Running regular EOD paper step ({today.isoformat()}, 16:00 ET close)"
+    return True, f"Running EOD paper step ({today.isoformat()}, slot={slot})"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Scheduled daily ETF EOD paper runner")
+    parser.add_argument("--slot", choices=["early", "regular", "any"], default="any")
+    parser.add_argument("--source", choices=["auto", "yahoo", "polygon", "stooq", "cache"], default="yahoo")
+    parser.add_argument("--control", choices=["auto", "manual"], default="auto")
+    parser.add_argument("--equity", type=float, default=2000.0)
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--reset-paper", action="store_true", help="Reset paper state & ledger before running")
+    args = parser.parse_args(argv)
+
+    now_et = datetime.now(timezone.utc).astimezone(_ET_TZ)
+    ok, reason = should_run_now(now_et, slot=args.slot, force=args.force)
+    ts_str = now_et.strftime("%Y-%m-%d %H:%M:%S %Z")
+    print(f"[{ts_str}] {reason}")
+    if not ok:
+        return 0
+
+    data_dir = Path(args.data_dir)
+    if args.reset_paper:
+        for fname in (
+            "etf_paper_state.json",
+            "etf_paper_graduation.json",
+            "etf_paper_ledger.db",
+            "etf_paper_ledger.db-wal",
+            "etf_paper_ledger.db-shm",
+        ):
+            target = data_dir / fname
+            if target.exists():
+                target.unlink()
+        print(f"[{ts_str}] Reset ETF paper portfolio to fresh Day 0 (${args.equity:,.2f}).")
+
+    cli_args = [
+        "etf-swing",
+        "--control",
+        args.control,
+        "--equity",
+        str(args.equity),
+        "--data-dir",
+        str(data_dir),
+        "--refresh",
+        "--source",
+        args.source,
+        "--execute",
+        "paper",
+    ]
+    if args.force:
+        cli_args.append("--force")
+    return bot_main(cli_args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
