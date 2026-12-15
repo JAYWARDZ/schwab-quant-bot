@@ -376,6 +376,26 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
     else:
         st.info("No Kalshi Demo paper session recorded yet. Run `bot kalshi-demo-paper`.")
 
+    k_shadow = _read_json(data_dir / "kalshi_shadow_sim_state.json")
+    if k_shadow:
+        st.subheader("Track B: Production-Tape Shadow MM ($0 Risk, Queue-Priority)")
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Net P&L (0c Maker)", f"${float(k_shadow.get('net_pnl_0c_maker_usd', 0.0)):+,.4f}")
+        s2.metric("Net P&L (1.75% Maker)", f"${float(k_shadow.get('net_pnl_parabolic_maker_usd', 0.0)):+,.4f}")
+        s3.metric(
+            "Shadow Fills / Prod Trades",
+            f"{int(k_shadow.get('fills_count', 0))} / {int(k_shadow.get('public_trades_processed', 0))}",
+        )
+        smk = k_shadow.get("avg_markout_cents")
+        s4.metric("Avg Markout", f"{float(smk):+.2f}c" if smk is not None else "n/a")
+        st.caption(
+            f"Tickers: {', '.join(k_shadow.get('tickers', []))} | "
+            f"Realized: ${float(k_shadow.get('realized_pnl_usd', 0.0)):+.4f} | "
+            f"Unrealized: ${float(k_shadow.get('unrealized_pnl_usd', 0.0)):+.4f} | "
+            f"1.75% Fees: ${float(k_shadow.get('fees_parabolic_maker_usd', 0.0)):.4f} | "
+            f"Net Inv: {k_shadow.get('net_yes_inventory', {})}"
+        )
+
 
 def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Graduation Gate & Emergency Kill Switch")

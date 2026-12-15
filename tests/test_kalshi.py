@@ -465,6 +465,137 @@ def test_kalshi_fill_parser_inventory_pnl_markout_and_penny_improve():
     assert imp2.no_bid_ticks == 5_500
 
 
+def test_kalshi_shadow_mm_queue_priority_latency_and_tape_replay(tmp_path):
+    import json
+    from schwab_bot.kalshi import (
+        KalshiShadowSimConfig,
+        ShadowMmSimulator,
+        parse_public_trade,
+        replay_kalshi_shadow_tape,
+    )
+
+    # 1. Queue-priority join test (penny_improve=0 -> joins 40c bid behind 10 contracts)
+    sim = ShadowMmSimulator(
+        ["KXPROD-1"],
+        KalshiShadowSimConfig(
+            quote_size=2,
+            penny_improve_min_spread_ticks=0,
+            quote_latency_ms=100,
+        ),
+    )
+    bk = KalshiL2Book("KXPROD-1")
+    bk.apply_snapshot([(4_000, 10)], [(5_400, 10)], seq=1)  # YES 40c / 46c
+    sim.on_book_snapshot("KXPROD-1", bk, now_ms=1_000)
+
+    # Trade at 1,050ms (< 1,100ms active_at_ms) -> MUST NOT fill (zero lookahead!)
+    early = parse_public_trade(
+        {
+            "trade_id": "t-early",
+            "ticker": "KXPROD-1",
+            "yes_price_dollars": "0.3900",
+            "count_fp": "5.00",
+            "taker_book_side": "ask",
+            "ts_ms": 1_050,
+        }
+    )
+    assert early is not None
+    assert sim.on_public_trade(early) == 0
+
+    # Trade at 1,200ms selling 8 contracts @ 40c -> burns queue from 10 to 2, still 0 fills
+    t_burn = parse_public_trade(
+        {
+            "trade_id": "t-burn",
+            "ticker": "KXPROD-1",
+            "yes_price_dollars": "0.4000",
+            "count_fp": "8.00",
+            "taker_book_side": "ask",
+            "ts_ms": 1_200,
+        }
+    )
+    assert t_burn is not None
+    assert sim.on_public_trade(t_burn) == 0
+    assert sim.resting["KXPROD-1"]["yes"].queue_ahead == 2
+
+    # Next sell of 4 contracts @ 40c clears remaining 2 queue + fills our 2 contracts!
+    t_fill_yes = parse_public_trade(
+        {
+            "trade_id": "t-yes",
+            "ticker": "KXPROD-1",
+            "yes_price_dollars": "0.4000",
+            "count_fp": "4.00",
+            "taker_book_side": "ask",
+            "ts_ms": 1_400,
+        }
+    )
+    assert t_fill_yes is not None
+    assert sim.on_public_trade(t_fill_yes) == 2
+    assert sim.tracker.net_yes_inventory("KXPROD-1") == 2
+
+    # Trade-through above our resting YES ask (46c -> after +2 inventory skew, ask is <= 46c) closes long YES for profit
+    t_fill_no = parse_public_trade(
+        {
+            "trade_id": "t-no",
+            "ticker": "KXPROD-1",
+            "yes_price_dollars": "0.4800",
+            "count_fp": "3.00",
+            "taker_book_side": "bid",
+            "ts_ms": 2_000,
+        }
+    )
+    assert t_fill_no is not None
+    assert sim.on_public_trade(t_fill_no) == 2
+    assert sim.tracker.net_yes_inventory("KXPROD-1") == 0
+
+    # 2. Offline JSONL tape replay works deterministically & computes both 0c and 1.75% maker P&L
+    tape = tmp_path / "tape.jsonl"
+    rows = [
+        {
+            "kind": "book",
+            "ts_ms": 1_000,
+            "ticker": "KXPROD-1",
+            "orderbook": {"orderbook_fp": {"yes_dollars": [["0.4000", "10.00"]], "no_dollars": [["0.5400", "10.00"]]}},
+        },
+        {
+            "kind": "trade",
+            "ts_ms": 1_500,
+            "ticker": "KXPROD-1",
+            "trade": {
+                "trade_id": "r1",
+                "ticker": "KXPROD-1",
+                "ts_ms": 1_500,
+                "yes_price_dollars": "0.4100",
+                "count": 3,
+                "taker_book_side": "ask",
+            },
+        },
+        {
+            "kind": "trade",
+            "ts_ms": 2_000,
+            "ticker": "KXPROD-1",
+            "trade": {
+                "trade_id": "r2",
+                "ticker": "KXPROD-1",
+                "ts_ms": 2_000,
+                "yes_price_dollars": "0.4600",
+                "count": 3,
+                "taker_book_side": "bid",
+            },
+        },
+    ]
+    tape.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    rep = replay_kalshi_shadow_tape(
+        tape,
+        config=KalshiShadowSimConfig(quote_size=2, penny_improve_min_spread_ticks=400, quote_latency_ms=100),
+        data_dir=tmp_path,
+    )
+    assert rep.mode == "REPLAY_TAPE"
+    assert rep.fills_count == 2
+    assert rep.realized_pnl_usd > 0.0
+    assert rep.net_pnl_0c_maker_usd > rep.net_pnl_parabolic_maker_usd
+    assert (tmp_path / "kalshi_shadow_sim_state.json").exists()
+
+
+
 
 
 

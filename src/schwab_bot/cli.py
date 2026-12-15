@@ -1275,6 +1275,62 @@ def _run_kalshi_demo_paper(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_kalshi_shadow_sim(args: argparse.Namespace) -> int:
+    import asyncio
+    from schwab_bot.kalshi import (
+        KalshiShadowSimConfig,
+        replay_kalshi_shadow_tape,
+        run_kalshi_production_shadow_sim,
+    )
+
+    data_dir = Path(args.data_dir)
+    cfg = KalshiShadowSimConfig(
+        quote_size=int(args.quote_size),
+        max_abs_inventory=int(args.max_inventory),
+        min_spread_ticks=int(args.min_spread_ticks),
+        cancel_jump_ticks=int(args.cancel_jump_ticks),
+        penny_improve_min_spread_ticks=int(args.penny_improve_spread_ticks),
+        quote_latency_ms=int(args.quote_latency_ms),
+        duration_sec=float(args.duration_sec),
+        poll_interval_sec=float(args.poll_interval_sec),
+        max_tickers=int(args.max_tickers),
+    )
+    try:
+        if getattr(args, "replay_tape", None):
+            rep = replay_kalshi_shadow_tape(Path(args.replay_tape), config=cfg, data_dir=data_dir)
+        else:
+            tickers = (
+                [t.strip() for t in args.tickers.split(",") if t.strip()]
+                if getattr(args, "tickers", None)
+                else None
+            )
+            rep = asyncio.run(
+                run_kalshi_production_shadow_sim(
+                    data_dir=data_dir,
+                    tickers=tickers,
+                    prefix=getattr(args, "prefix", None),
+                    config=cfg,
+                )
+            )
+    except Exception as exc:
+        print(f"Kalshi production shadow sim failed: {exc}", file=sys.stderr)
+        return 1
+
+    mk = f"{rep.avg_markout_cents:+.2f}c" if rep.avg_markout_cents is not None else "n/a"
+    print(
+        f"Kalshi Prod Shadow ({rep.mode}, {len(rep.tickers)} tickers, avg={rep.avg_decision_latency_us:.2f}us): "
+        f"books={rep.book_snapshots_processed} | prod_trades={rep.public_trades_processed} | "
+        f"fills={rep.fills_count} ({rep.volume_contracts} cts) | "
+        f"net0c=${rep.net_pnl_0c_maker_usd:+.4f} | net1.75%=${rep.net_pnl_parabolic_maker_usd:+.4f} "
+        f"(real=${rep.realized_pnl_usd:+.4f}, unreal=${rep.unrealized_pnl_usd:+.4f}, parabFee=${rep.fees_parabolic_maker_usd:.4f}) | "
+        f"markout={mk} | inv={rep.net_yes_inventory}"
+    )
+    print(f"  Tickers: {rep.tickers} | Trades/ticker: {rep.per_ticker_trades_seen}")
+    if rep.errors:
+        print(f"  Warnings ({len(rep.errors)}): {rep.errors[:3]}")
+    return 0
+
+
 def _run_schwab_auth(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     token_path = (
@@ -1494,6 +1550,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_kpaper.add_argument("--dry-run", action="store_true", help="Shadow-quote without placing Demo orders")
     p_kpaper.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_kshadow = sub.add_parser(
+        "kalshi-shadow-sim",
+        help="Read-only Kalshi production-tape recorder & queue-priority passive MM simulator ($0 risk)",
+    )
+    p_kshadow.add_argument("--tickers", default=None, help="Comma-separated production tickers (auto-discovers hottest if omitted)")
+    p_kshadow.add_argument("--prefix", default=None, help="Optional ticker prefix filter (e.g. KXBTC, KXGOLD, KXINX, KXNBA)")
+    p_kshadow.add_argument("--replay-tape", default=None, help="Optional path to recorded kalshi_shadow_tape.jsonl for offline replay")
+    p_kshadow.add_argument("--duration-sec", type=float, default=60.0)
+    p_kshadow.add_argument("--poll-interval-sec", type=float, default=1.0)
+    p_kshadow.add_argument("--max-tickers", type=int, default=3)
+    p_kshadow.add_argument("--quote-size", type=int, default=2)
+    p_kshadow.add_argument("--max-inventory", type=int, default=6)
+    p_kshadow.add_argument("--min-spread-ticks", type=int, default=200)
+    p_kshadow.add_argument("--cancel-jump-ticks", type=int, default=300)
+    p_kshadow.add_argument("--penny-improve-spread-ticks", type=int, default=400)
+    p_kshadow.add_argument("--quote-latency-ms", type=int, default=100)
+    p_kshadow.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1528,6 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
         "kalshi-scan": _run_kalshi_scan,
         "kalshi-demo-check": _run_kalshi_demo_check,
         "kalshi-demo-paper": _run_kalshi_demo_paper,
+        "kalshi-shadow-sim": _run_kalshi_shadow_sim,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }
