@@ -912,7 +912,7 @@ async def run_kalshi_fair_value_shadow_sim(
                                     "ts_ms": int(time.time() * 1000),
                                     "symbol": sym,
                                     "price": px,
-                                    "cash_ratio": round(cash_ratio_by_sym.get(sym, 1.0), 6),
+                                    "futures_to_index_factor": round(cash_ratio_by_sym.get(sym, 1.0), 6),
                                 },
                             )
                         # Immediately re-quote resting books when spot ticks without mutating slow basis anchor
@@ -1051,7 +1051,7 @@ async def run_kalshi_fair_value_shadow_sim(
         sym: {
             "start": round(spot_start_by_sym.get(sym, 0.0), 4),
             "end": round(spot_last_by_sym.get(sym, 0.0), 4),
-            "cash_ratio": round(cash_ratio_by_sym.get(sym, 1.0), 6),
+            "futures_to_index_factor": round(cash_ratio_by_sym.get(sym, 1.0), 6),
         }
         for sym in unique_spot_specs
     }
