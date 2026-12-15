@@ -352,18 +352,26 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
     if k_paper:
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Demo Balance", f"${float(k_paper.get('balance_after_usd', 0.0)):,.2f}")
-        k2.metric("Demo Portfolio", f"${float(k_paper.get('portfolio_after_usd', 0.0)):,.2f}")
+        k2.metric("Session Net P&L", f"${float(k_paper.get('net_pnl_usd', 0.0)):+,.4f}")
         k3.metric(
-            "Quotes Placed / Canceled",
-            f"{int(k_paper.get('orders_placed', 0))} / {int(k_paper.get('orders_canceled', 0))}",
+            "Fills / Contracts",
+            f"{int(k_paper.get('fills_count', 0))} / {int(k_paper.get('volume_contracts', 0))}",
         )
-        k4.metric("Avg Decision Latency", f"{float(k_paper.get('avg_decision_latency_us', 0.0)):.2f} us")
+        mk = k_paper.get("avg_markout_cents")
+        k4.metric("Avg Markout", f"{float(mk):+.2f}c" if mk is not None else "n/a")
         st.caption(
             f"Tickers: {', '.join(k_paper.get('tickers', []))} | "
-            f"WS Updates: {int(k_paper.get('ws_updates_processed', 0))} | "
+            f"Quotes Placed/Canceled: {int(k_paper.get('orders_placed', 0))}/{int(k_paper.get('orders_canceled', 0))} | "
+            f"Realized: ${float(k_paper.get('realized_pnl_usd', 0.0)):+.4f} | "
+            f"Unrealized: ${float(k_paper.get('unrealized_pnl_usd', 0.0)):+.4f} | "
+            f"Fees: ${float(k_paper.get('fees_paid_usd', 0.0)):.4f} | "
+            f"Avg Latency: {float(k_paper.get('avg_decision_latency_us', 0.0)):.2f} us | "
+            f"Net Inv: {k_paper.get('net_yes_inventory', {})} | "
             f"Last Run: {k_paper.get('finished_at_utc', '')}"
         )
-        if k_paper.get("events"):
+        if k_paper.get("fills"):
+            st.dataframe(k_paper["fills"][-15:], width="stretch")
+        elif k_paper.get("events"):
             st.dataframe(k_paper["events"][-15:], width="stretch")
     else:
         st.info("No Kalshi Demo paper session recorded yet. Run `bot kalshi-demo-paper`.")

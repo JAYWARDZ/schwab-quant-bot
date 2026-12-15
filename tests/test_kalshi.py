@@ -327,6 +327,144 @@ def test_kalshi_v2_event_order_payload_and_cancel_routing(tmp_path):
     assert calls[-1]["endpoint"] == "/portfolio/events/orders/ord-123"
     assert calls[-1]["params"] == {"market_ticker": "KXTEST-1"}
 
+    # GET /portfolio/fills passes ticker & min_ts filters cleanly
+    client._request = lambda method, endpoint, *, params=None, json_body=None: (  # type: ignore[method-assign]
+        calls.append({"method": method, "endpoint": endpoint, "params": params}) or {"fills": []}
+    )
+    assert client.get_fills(ticker="KXTEST-1", min_ts=1797270000, limit=50) == []
+    assert calls[-1]["method"] == "GET"
+    assert calls[-1]["endpoint"] == "/portfolio/fills"
+    assert calls[-1]["params"] == {"limit": 50, "ticker": "KXTEST-1", "min_ts": 1797270000}
+
+
+def test_kalshi_fill_parser_inventory_pnl_markout_and_penny_improve():
+    from schwab_bot.kalshi import (
+        KalshiInventoryTracker,
+        MmQuoteAction,
+        apply_passive_penny_improve,
+        parse_kalshi_fill_payload,
+    )
+
+    # 1. WebSocket `fill` envelope: passive BUY YES @ 40c (2 contracts, 0c maker fee)
+    f1 = parse_kalshi_fill_payload(
+        {
+            "type": "fill",
+            "msg": {
+                "trade_id": "tr-1",
+                "order_id": "ord-1",
+                "market_ticker": "KXTEST-MM",
+                "book_side": "bid",
+                "side": "yes",
+                "action": "buy",
+                "yes_price_dollars": "0.4000",
+                "count_fp": "2.00",
+                "fee_cost": "0.000000",
+                "is_taker": False,
+                "ts_ms": 1797270001000,
+            },
+        }
+    )
+    assert f1 is not None
+    assert f1.delta_yes == 2
+    assert f1.yes_price_ticks == 4_000
+
+    # 2. REST fill dict: passive BUY NO @ 55c (= SELL YES @ 45c, 2 contracts) -> locks +$0.10 spread
+    f2 = parse_kalshi_fill_payload(
+        {
+            "trade_id": "tr-2",
+            "order_id": "ord-2",
+            "ticker": "KXTEST-MM",
+            "side": "no",
+            "action": "buy",
+            "no_price_dollars": "0.5500",
+            "count": 2,
+            "fee_cost": "0.000000",
+            "ts": 1797270005,
+        }
+    )
+    assert f2 is not None
+    assert f2.delta_yes == -2
+    assert f2.yes_price_ticks == 4_500
+
+    # 3. Third fill: BUY YES @ 44c (3 contracts, open inventory) while book drops to 41c/43c (mid 42c -> -2c sniped)
+    f3 = parse_kalshi_fill_payload(
+        {
+            "trade_id": "tr-3",
+            "order_id": "ord-3",
+            "market_ticker": "KXTEST-MM",
+            "book_side": "bid",
+            "yes_price_dollars": "0.4400",
+            "count_fp": "3.00",
+            "fee_cost": "0.010000",
+            "ts_ms": 1797270010000,
+        }
+    )
+    assert f3 is not None
+
+    tracker = KalshiInventoryTracker()
+    assert tracker.apply_fill(f1, current_mid_ticks=4_250) is True
+    assert tracker.apply_fill(f1, current_mid_ticks=4_250) is False  # deduplicated by trade_id
+    assert tracker.net_yes_inventory("KXTEST-MM") == 2
+
+    assert tracker.apply_fill(f2, current_mid_ticks=4_250) is True
+    assert tracker.net_yes_inventory("KXTEST-MM") == 0
+
+    assert tracker.apply_fill(f3, current_mid_ticks=4_450) is True
+    assert tracker.net_yes_inventory("KXTEST-MM") == 3
+
+    book = KalshiL2Book("KXTEST-MM")
+    book.apply_snapshot([(4_100, 10)], [(5_700, 10)], seq=1)  # YES 41c / 43c -> mid 42c
+    snap = tracker.snapshot_pnl({"KXTEST-MM": book})
+
+    assert snap["fills_count"] == 3
+    assert snap["volume_contracts"] == 7
+    assert snap["realized_pnl_usd"] == pytest.approx(0.10)
+    # 3 open long YES @ 44c marked at 42c -> -$0.06 unrealized
+    assert snap["unrealized_pnl_usd"] == pytest.approx(-0.06)
+    assert snap["fees_paid_usd"] == pytest.approx(0.01)
+    assert snap["net_pnl_usd"] == pytest.approx(0.03)
+    # Weighted markout vs 42c mid: (2*(+2c) + 2*(+3c) + 3*(-2c)) / 7 = +4/7 = +0.57c
+    assert snap["avg_markout_cents"] == pytest.approx(0.57, abs=0.01)
+
+    # 4. Passive penny-improve steps +1c inside wide >=4c spread, never crosses
+    wide_book = KalshiL2Book("KXWIDE")
+    wide_book.apply_snapshot([(4_000, 20)], [(5_400, 20)], seq=1)  # YES 40c / 46c (6c spread)
+    base_act = MmQuoteAction(action="QUOTE", yes_bid_ticks=4_000, yes_qty=2, no_bid_ticks=5_400, no_qty=2)
+    imp = apply_passive_penny_improve(base_act, wide_book, min_spread_ticks=400)
+    assert imp.yes_bid_ticks == 4_100
+    assert imp.no_bid_ticks == 5_500
+    assert (imp.yes_bid_ticks + imp.no_bid_ticks) < 10_000
+
+    # Narrow 2c book -> untouched
+    tight_book = KalshiL2Book("KXTIGHT")
+    tight_book.apply_snapshot([(4_400, 20)], [(5_400, 20)], seq=1)  # YES 44c / 46c (2c spread)
+    untouched = apply_passive_penny_improve(
+        MmQuoteAction(action="QUOTE", yes_bid_ticks=4_400, yes_qty=2, no_bid_ticks=5_400, no_qty=2),
+        tight_book,
+        min_spread_ticks=400,
+    )
+    assert untouched.yes_bid_ticks == 4_400
+    assert untouched.no_bid_ticks == 5_400
+
+    # 5. Own-quote subtraction prevents self-stepping penny-improve ping-pong
+    from schwab_bot.kalshi.demo_paper import book_excluding_own_orders
+
+    echoed = KalshiL2Book("KXWIDE")
+    # External 40c/46c + our own echoed +1c quotes at 41c (2 cts) and NO 55c (2 cts)
+    echoed.apply_snapshot([(4_100, 2), (4_000, 20)], [(5_500, 2), (5_400, 20)], seq=2)
+    ext = book_excluding_own_orders(echoed, own_yes=(4_100, 2), own_no=(5_500, 2))
+    assert ext.best_yes_bid() == (4_000, 20)
+    assert ext.best_yes_ask() == (4_600, 20)
+    # Re-evaluating penny-improve against ext produces identical 41c / NO 55c -> zero ping-pong!
+    imp2 = apply_passive_penny_improve(
+        MmQuoteAction(action="QUOTE", yes_bid_ticks=4_000, yes_qty=2, no_bid_ticks=5_400, no_qty=2),
+        ext,
+        min_spread_ticks=400,
+    )
+    assert imp2.yes_bid_ticks == 4_100
+    assert imp2.no_bid_ticks == 5_500
+
+
 
 
 

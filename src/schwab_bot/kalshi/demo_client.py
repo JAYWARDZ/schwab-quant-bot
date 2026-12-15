@@ -173,6 +173,22 @@ class KalshiDemoRestClient:
         data = self._request("GET", "/portfolio/positions")
         return list(data.get("market_positions") or [])
 
+    def get_fills(
+        self,
+        *,
+        ticker: str | None = None,
+        min_ts: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Read recent executed fills for reconciliation & realized P&L verification."""
+        params: dict[str, Any] = {"limit": max(1, min(1000, int(limit)))}
+        if ticker:
+            params["ticker"] = ticker.strip()
+        if min_ts is not None:
+            params["min_ts"] = int(min_ts)
+        data = self._request("GET", "/portfolio/fills", params=params)
+        return list(data.get("fills") or [])
+
     def place_passive_limit_order(
         self,
         ticker: str,

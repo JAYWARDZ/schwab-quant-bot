@@ -1240,6 +1240,7 @@ def _run_kalshi_demo_paper(args: argparse.Namespace) -> int:
         max_notional_usd=float(args.max_notional),
         min_spread_ticks=int(args.min_spread_ticks),
         cancel_jump_ticks=int(args.cancel_jump_ticks),
+        penny_improve_min_spread_ticks=int(getattr(args, "penny_improve_spread_ticks", 0)),
         duration_sec=float(args.duration_sec),
         max_tickers=int(args.max_tickers),
         dry_run=bool(getattr(args, "dry_run", False)),
@@ -1257,10 +1258,15 @@ def _run_kalshi_demo_paper(args: argparse.Namespace) -> int:
         print(f"Kalshi Demo paper session failed: {exc}", file=sys.stderr)
         return 1
 
+    markout_str = f"{rep.avg_markout_cents:+.2f}c" if rep.avg_markout_cents is not None else "n/a"
     print(
         f"Kalshi Demo Paper ({'DRY-RUN' if rep.dry_run else 'LIVE-DEMO'}, {len(rep.tickers)} tickers, "
         f"avg={rep.avg_decision_latency_us:.2f}us): WS={rep.ws_updates_processed} | "
         f"placed={rep.orders_placed} | canceled={rep.orders_canceled} | rejected={rep.orders_rejected} | "
+        f"fills={rep.fills_count} ({rep.volume_contracts} cts) | "
+        f"netPnL=${rep.net_pnl_usd:+.4f} (real=${rep.realized_pnl_usd:+.4f}, "
+        f"unreal=${rep.unrealized_pnl_usd:+.4f}, fees=${rep.fees_paid_usd:.4f}) | "
+        f"markout={markout_str} | inv={rep.net_yes_inventory} | "
         f"bal=${rep.balance_before_usd:.2f}->${rep.balance_after_usd:.2f} | "
         f"port=${rep.portfolio_before_usd:.2f}->${rep.portfolio_after_usd:.2f}"
     )
@@ -1479,6 +1485,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_kpaper.add_argument("--max-notional", type=float, default=25.0)
     p_kpaper.add_argument("--min-spread-ticks", type=int, default=200)
     p_kpaper.add_argument("--cancel-jump-ticks", type=int, default=300)
+    p_kpaper.add_argument(
+        "--penny-improve-spread-ticks",
+        type=int,
+        default=0,
+        help="Optional min spread in ticks (e.g. 400 = 4c) to step +1c inside queue while remaining post_only",
+    )
     p_kpaper.add_argument("--dry-run", action="store_true", help="Shadow-quote without placing Demo orders")
     p_kpaper.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
