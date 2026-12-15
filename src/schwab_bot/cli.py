@@ -1333,6 +1333,49 @@ def _run_kalshi_shadow_sim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
+    import asyncio
+    from schwab_bot.kalshi import KalshiFvShadowConfig, run_kalshi_fair_value_shadow_sim
+
+    data_dir = Path(args.data_dir)
+    series = tuple(s.strip().upper() for s in str(args.series).split(",") if s.strip())
+    cfg = KalshiFvShadowConfig(
+        series=series or ("KXBTCD", "KXBTC15M"),
+        spot_product=str(args.spot_product).strip().upper(),
+        initial_sigma=float(args.initial_sigma),
+        half_edge_ticks=int(args.half_edge_ticks),
+        quote_size=int(args.quote_size),
+        max_abs_inventory=int(args.max_inventory),
+        skew_ticks_per_contract=int(args.skew_ticks),
+        quote_latency_ms=int(args.quote_latency_ms),
+        min_seconds_to_expiry=int(args.min_expiry_sec),
+        max_tickers=int(args.max_tickers),
+        duration_sec=float(args.duration_sec),
+        poll_interval_sec=float(args.poll_interval_sec),
+    )
+    try:
+        rep = asyncio.run(run_kalshi_fair_value_shadow_sim(data_dir=data_dir, config=cfg))
+    except Exception as exc:
+        print(f"Kalshi Black-Scholes FV shadow sim failed: {exc}", file=sys.stderr)
+        return 1
+
+    mk = f"{rep.avg_markout_cents:+.2f}c" if rep.avg_markout_cents is not None else "n/a"
+    print(
+        f"Kalshi Black-Scholes FV Shadow ({rep.spot_product} ${rep.spot_start_usd:,.2f}->${rep.spot_end_usd:,.2f}, "
+        f"{len(rep.tickers)} brackets, avg={rep.avg_decision_latency_us:.2f}us): "
+        f"books={rep.book_snapshots_processed} | trades={rep.public_trades_processed} | "
+        f"fills={rep.fills_count} ({rep.volume_contracts} cts) | "
+        f"net0c=${rep.net_pnl_0c_maker_usd:+.4f} | net1.75%=${rep.net_pnl_parabolic_maker_usd:+.4f} "
+        f"(real=${rep.realized_pnl_usd:+.4f}, unreal=${rep.unrealized_pnl_usd:+.4f}, parabFee=${rep.fees_parabolic_maker_usd:.4f}) | "
+        f"markout={mk} | inv={rep.net_yes_inventory}"
+    )
+    print(f"  Calibrated IV: {rep.calibrated_sigma_by_ticker}")
+    print(f"  Last FV vs Mid (c): {rep.last_fv_vs_mid_cents}")
+    if rep.errors:
+        print(f"  Warnings ({len(rep.errors)}): {rep.errors[:3]}")
+    return 0
+
+
 def _run_schwab_auth(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     token_path = (
@@ -1572,6 +1615,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_kshadow.add_argument("--max-per-event", type=int, default=1, help="Max correlated tickers per underlying event")
     p_kshadow.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_kfv = sub.add_parser(
+        "kalshi-fv-sim",
+        help="Read-only Black-Scholes N(d2) fair-value shadow quoter (Coinbase spot -> Kalshi brackets, $0 risk)",
+    )
+    p_kfv.add_argument("--series", default="KXBTCD,KXBTC15M", help="Comma-separated Kalshi crypto series")
+    p_kfv.add_argument("--spot-product", default="BTC-USD", help="Coinbase spot product (BTC-USD, ETH-USD, SOL-USD)")
+    p_kfv.add_argument("--initial-sigma", type=float, default=0.55)
+    p_kfv.add_argument("--half-edge-ticks", type=int, default=100)
+    p_kfv.add_argument("--quote-size", type=int, default=2)
+    p_kfv.add_argument("--max-inventory", type=int, default=6)
+    p_kfv.add_argument("--skew-ticks", type=int, default=50)
+    p_kfv.add_argument("--quote-latency-ms", type=int, default=100)
+    p_kfv.add_argument("--min-expiry-sec", type=int, default=180)
+    p_kfv.add_argument("--max-tickers", type=int, default=3)
+    p_kfv.add_argument("--duration-sec", type=float, default=120.0)
+    p_kfv.add_argument("--poll-interval-sec", type=float, default=1.0)
+    p_kfv.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1607,6 +1668,7 @@ def main(argv: list[str] | None = None) -> int:
         "kalshi-demo-check": _run_kalshi_demo_check,
         "kalshi-demo-paper": _run_kalshi_demo_paper,
         "kalshi-shadow-sim": _run_kalshi_shadow_sim,
+        "kalshi-fv-sim": _run_kalshi_fv_sim,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }

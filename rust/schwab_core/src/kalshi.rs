@@ -387,6 +387,222 @@ pub fn scan_exhaustive_bracket_arb(
     None
 }
 
+pub const SECONDS_PER_YEAR: f64 = 31_557_600.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StrikeKind {
+    Greater(f64),
+    Less(f64),
+    Between { floor: f64, cap: f64 },
+}
+
+/// Pure-std Abramowitz & Stegun 7.1.26 approximation to erf(x) (max error < 1.5e-7).
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592)
+        * t;
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+#[inline]
+pub fn norm_cdf(x: f64) -> f64 {
+    0.5 * (1.0 + erf_approx(x / std::f64::consts::SQRT_2))
+}
+
+#[inline]
+fn digital_above_prob(spot: f64, strike: f64, sigma: f64, t_years: f64, rate: f64) -> f64 {
+    if spot <= 0.0 || strike <= 0.0 {
+        return 0.0;
+    }
+    if t_years <= 0.0 || sigma <= 0.0 {
+        return if spot >= strike { 1.0 } else { 0.0 };
+    }
+    let vol_sqrt_t = sigma * t_years.sqrt();
+    if vol_sqrt_t <= 1e-12 {
+        return if spot >= strike { 1.0 } else { 0.0 };
+    }
+    let d2 = ((spot / strike).ln() + (rate - 0.5 * sigma * sigma) * t_years) / vol_sqrt_t;
+    norm_cdf(d2).clamp(0.0, 1.0)
+}
+
+/// Black-Scholes cash-or-nothing digital option probability for Greater / Less / Between brackets.
+pub fn black_scholes_digital_prob(
+    spot: f64,
+    strike: StrikeKind,
+    sigma: f64,
+    seconds_to_expiry: f64,
+    rate: f64,
+) -> f64 {
+    let t_years = (seconds_to_expiry / SECONDS_PER_YEAR).max(0.0);
+    match strike {
+        StrikeKind::Greater(k) => digital_above_prob(spot, k, sigma, t_years, rate),
+        StrikeKind::Less(k) => (1.0 - digital_above_prob(spot, k, sigma, t_years, rate)).clamp(0.0, 1.0),
+        StrikeKind::Between { floor, cap } => {
+            if cap <= floor {
+                return 0.0;
+            }
+            let p_lo = digital_above_prob(spot, floor, sigma, t_years, rate);
+            let p_hi = digital_above_prob(spot, cap, sigma, t_years, rate);
+            (p_lo - p_hi).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Black-Scholes digital fair value snapped to Kalshi's 10,000-tick grid [MIN_CONTRACT_TICKS, MAX_CONTRACT_TICKS].
+pub fn black_scholes_digital_fair_ticks(
+    spot: f64,
+    strike: StrikeKind,
+    sigma: f64,
+    seconds_to_expiry: f64,
+    rate: f64,
+) -> i64 {
+    let prob = black_scholes_digital_prob(spot, strike, sigma, seconds_to_expiry, rate);
+    let raw = (prob * DOLLAR_TICKS as f64).round() as i64;
+    raw.clamp(MIN_CONTRACT_TICKS, MAX_CONTRACT_TICKS)
+}
+
+/// Solve single-strike digital implied volatility via bisection (returns None if out of range / insensitive).
+pub fn implied_vol_digital(
+    market_prob: f64,
+    spot: f64,
+    strike: StrikeKind,
+    seconds_to_expiry: f64,
+    rate: f64,
+) -> Option<f64> {
+    if !(0.02..=0.98).contains(&market_prob) || spot <= 0.0 || seconds_to_expiry <= 1.0 {
+        return None;
+    }
+    let k = match strike {
+        StrikeKind::Greater(k) | StrikeKind::Less(k) => k,
+        StrikeKind::Between { .. } => return None,
+    };
+    // Near ATM (|ln(S/K)| tiny), N(d2) is weakly sensitive to vol; skip noisy inversions
+    if (spot / k).ln().abs() < 1e-4 {
+        return None;
+    }
+    let mut lo = 0.05_f64;
+    let mut hi = 3.00_f64;
+    let f_lo = black_scholes_digital_prob(spot, strike, lo, seconds_to_expiry, rate) - market_prob;
+    let f_hi = black_scholes_digital_prob(spot, strike, hi, seconds_to_expiry, rate) - market_prob;
+    if f_lo * f_hi > 0.0 {
+        return None;
+    }
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let f_mid = black_scholes_digital_prob(spot, strike, mid, seconds_to_expiry, rate) - market_prob;
+        if f_mid.abs() < 1e-6 {
+            return Some(mid);
+        }
+        if f_lo * f_mid <= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairValueMmConfig {
+    pub half_edge_ticks: i64,
+    pub tick_step: i64,
+    pub quote_size: i64,
+    pub max_abs_inventory: i64,
+    pub skew_ticks_per_contract: i64,
+    pub max_fv_divergence_ticks: i64,
+}
+
+impl Default for FairValueMmConfig {
+    fn default() -> Self {
+        Self {
+            half_edge_ticks: 150,          // 1.5c minimum edge around Black-Scholes fair value
+            tick_step: 100,                // 1c standard Kalshi tick step (use 10 for 0.1c subpenny)
+            quote_size: 2,
+            max_abs_inventory: 6,
+            skew_ticks_per_contract: 50,   // 0.5c skew per open contract
+            max_fv_divergence_ticks: 1500, // 15c sanity circuit breaker (stale spot / bad strike guard)
+        }
+    }
+}
+
+/// Informed passive maker centered on live Black-Scholes fair value instead of stale book mid.
+pub struct FairValueMarketMaker {
+    pub config: FairValueMmConfig,
+}
+
+impl FairValueMarketMaker {
+    pub fn new(config: FairValueMmConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn quote_around_fair_value(
+        &self,
+        book: &KalshiL2Book,
+        fair_value_ticks: i64,
+        net_yes_inventory: i64,
+    ) -> MmQuoteAction {
+        let (Some((best_bid, _)), Some((best_ask, _))) = (book.best_yes_bid(), book.best_yes_ask()) else {
+            return MmQuoteAction::CancelAll {
+                reason: "incomplete_two_sided_book".to_string(),
+            };
+        };
+        if best_ask <= best_bid {
+            return MmQuoteAction::CancelAll {
+                reason: "crossed_or_locked_book".to_string(),
+            };
+        }
+        let book_mid = (best_bid + best_ask) / 2;
+        if (fair_value_ticks - book_mid).abs() > self.config.max_fv_divergence_ticks {
+            return MmQuoteAction::CancelAll {
+                reason: format!(
+                    "fv_divergence_guard (fv={} vs mid={})",
+                    fair_value_ticks, book_mid
+                ),
+            };
+        }
+
+        let step = self.config.tick_step.max(1);
+        let skew = net_yes_inventory * self.config.skew_ticks_per_contract;
+        let reservation = fair_value_ticks - skew;
+
+        // Strictly passive YES bid: <= reservation - half_edge AND < best_ask (never crosses)
+        let target_yes_bid = (reservation - self.config.half_edge_ticks).min(best_ask - step);
+        let snapped_yes_bid = ((target_yes_bid / step) * step)
+            .clamp(MIN_CONTRACT_TICKS, (best_ask - step).max(MIN_CONTRACT_TICKS));
+
+        // Strictly passive YES ask: >= reservation + half_edge AND > best_bid (never crosses)
+        let target_yes_ask = (reservation + self.config.half_edge_ticks).max(best_bid + step);
+        let snapped_yes_ask = (((target_yes_ask + step - 1) / step) * step)
+            .clamp((best_bid + step).min(MAX_CONTRACT_TICKS), MAX_CONTRACT_TICKS);
+
+        let no_bid_ticks = (DOLLAR_TICKS - snapped_yes_ask).clamp(MIN_CONTRACT_TICKS, MAX_CONTRACT_TICKS);
+
+        let can_buy_yes = net_yes_inventory < self.config.max_abs_inventory
+            && snapped_yes_bid < best_ask
+            && snapped_yes_bid < fair_value_ticks;
+        let can_buy_no = net_yes_inventory > -self.config.max_abs_inventory
+            && (DOLLAR_TICKS - no_bid_ticks) > best_bid
+            && (DOLLAR_TICKS - no_bid_ticks) > fair_value_ticks
+            && (snapped_yes_bid + no_bid_ticks) < DOLLAR_TICKS;
+
+        if !can_buy_yes && !can_buy_no {
+            return MmQuoteAction::CancelAll {
+                reason: "fv_edge_or_inventory_guard".to_string(),
+            };
+        }
+
+        MmQuoteAction::Quote {
+            yes_bid_ticks: if can_buy_yes { Some(snapped_yes_bid) } else { None },
+            yes_qty: if can_buy_yes { self.config.quote_size } else { 0 },
+            no_bid_ticks: if can_buy_no { Some(no_bid_ticks) } else { None },
+            no_qty: if can_buy_no { self.config.quote_size } else { 0 },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +688,52 @@ mod tests {
         assert_eq!(kalshi_fee_ticks(100, 5_000, 0), 0);
         // Select maker-fee series (1.75%): 100 contracts @ 50c -> $0.4375 -> $0.44 (4_400 ticks)
         assert_eq!(kalshi_fee_ticks(100, 5_000, KALSHI_MAKER_FEE_RATE_BPS), 4_400);
+    }
+
+    #[test]
+    fn test_black_scholes_digital_pricing_iv_and_fair_value_mm() {
+        // 1. BTC spot=45_000, strike=45_000, sigma=0.55, 18h=64_800s -> P slightly below 0.50 due to -0.5*sigma^2*T
+        let p_atm = black_scholes_digital_prob(45_000.0, StrikeKind::Greater(45_000.0), 0.55, 64_800.0, 0.0);
+        assert!(p_atm > 0.48 && p_atm < 0.50, "ATM digital prob expected ~0.495, got {p_atm}");
+
+        // 2. Partition identity: P(S < 44_000) + P(44_000 <= S < 46_000) + P(S >= 46_000) == 1.0
+        let p_lo = black_scholes_digital_prob(45_000.0, StrikeKind::Less(44_000.0), 0.55, 64_800.0, 0.0);
+        let p_mid = black_scholes_digital_prob(
+            45_000.0,
+            StrikeKind::Between {
+                floor: 44_000.0,
+                cap: 46_000.0,
+            },
+            0.55,
+            64_800.0,
+            0.0,
+        );
+        let p_hi = black_scholes_digital_prob(45_000.0, StrikeKind::Greater(46_000.0), 0.55, 64_800.0, 0.0);
+        assert!(((p_lo + p_mid + p_hi) - 1.0).abs() < 1e-6);
+
+        // 3. Implied volatility bisection recovers sigma cleanly on OTM strike
+        let strike_otm = StrikeKind::Greater(46_500.0);
+        let p_otm = black_scholes_digital_prob(45_000.0, strike_otm, 0.62, 64_800.0, 0.0);
+        let iv = implied_vol_digital(p_otm, 45_000.0, strike_otm, 64_800.0, 0.0).expect("expected IV");
+        assert!((iv - 0.62).abs() < 1e-3, "expected IV ~0.62, got {iv}");
+
+        // 4. FairValueMarketMaker pulls stale ask up when spot jumps BEFORE Kalshi book catches up!
+        let mut book = KalshiL2Book::new("KXBTCD-TEST");
+        book.apply_snapshot(&[(4_600, 20)], &[(5_000, 20)], 1); // Stale Kalshi book: 46c / 50c (mid 48c)
+        let mm = FairValueMarketMaker::new(FairValueMmConfig::default());
+        // Spot jumped -> live Black-Scholes FV is now 52c (5200 ticks), 4c above stale mid!
+        let act = mm.quote_around_fair_value(&book, 5_200, 0);
+        match act {
+            MmQuoteAction::Quote {
+                yes_bid_ticks: Some(yb),
+                no_bid_ticks: Some(nb),
+                ..
+            } => {
+                // Bid steps up strictly passive to 49c (< best_ask 50c), ask jumps to 54c (NO bid 46c) -> protects against sniper!
+                assert_eq!(yb, 4_900);
+                assert!(DOLLAR_TICKS - nb >= 5_300);
+            }
+            other => panic!("Expected informed FV quote, got {other:?}"),
+        }
     }
 }

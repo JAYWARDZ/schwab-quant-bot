@@ -642,6 +642,55 @@ def test_kalshi_shadow_mm_queue_priority_latency_and_tape_replay(tmp_path):
     assert sim_exp.expiry_cutoffs_triggered == 1
 
 
+def test_black_scholes_digital_pricing_iv_anchor_and_fv_mm():
+    from schwab_bot.kalshi import (
+        EwmaImpliedVolAnchor,
+        FairValueMarketMaker,
+        FairValueMmConfig,
+        StrikeSpec,
+        black_scholes_digital_fair_ticks,
+        black_scholes_digital_prob,
+        implied_vol_digital,
+    )
+
+    # 1. Exact partition sum == 1.0 across Less / Between / Greater
+    p_lo = black_scholes_digital_prob(45_000.0, StrikeSpec("less", cap_strike=44_000.0), 0.55, 64_800.0)
+    p_mid = black_scholes_digital_prob(
+        45_000.0, StrikeSpec("between", floor_strike=44_000.0, cap_strike=46_000.0), 0.55, 64_800.0
+    )
+    p_hi = black_scholes_digital_prob(45_000.0, StrikeSpec("greater", floor_strike=46_000.0), 0.55, 64_800.0)
+    assert (p_lo + p_mid + p_hi) == pytest.approx(1.0, abs=1e-6)
+
+    # 2. StrikeSpec parser handles Kalshi's greater_or_equal / between / less shapes
+    s_15m = StrikeSpec.from_kalshi_market({"strike_type": "greater_or_equal", "floor_strike": 44701.83})
+    assert s_15m == StrikeSpec(kind="greater", floor_strike=44701.83)
+
+    # 3. Implied vol inversion + EWMA anchor calibrates smoothly to true sigma=0.62
+    s_otm = StrikeSpec("greater", floor_strike=46_500.0)
+    true_fv_ticks = black_scholes_digital_fair_ticks(45_000.0, s_otm, 0.62, 64_800.0)
+    iv = implied_vol_digital(true_fv_ticks / 10_000.0, 45_000.0, s_otm, 64_800.0)
+    assert iv is not None and abs(iv - 0.62) < 2e-3
+
+    anchor = EwmaImpliedVolAnchor(initial_sigma=0.40, alpha=0.5)
+    cal = anchor.update(market_mid_ticks=true_fv_ticks, spot=45_000.0, strike=s_otm, seconds_to_expiry=64_800.0)
+    assert abs(cal - 0.62) < 2e-3  # First valid observation seeds anchor directly
+
+    # 4. Informed FairValueMarketMaker matches Rust 1:1 on stale-book protection
+    bk = KalshiL2Book("KXBTCD-TEST")
+    bk.apply_snapshot([(4_600, 20)], [(5_000, 20)], seq=1)  # Stale 46c/50c book (mid 48c)
+    mm = FairValueMarketMaker(FairValueMmConfig())
+    act = mm.quote_around_fair_value(bk, fair_value_ticks=5_200, net_yes_inventory=0)
+    assert act.action == "QUOTE"
+    assert act.yes_bid_ticks == 4_900  # Strictly passive (< 50c ask), stepped up toward 52c FV
+    assert act.no_bid_ticks is not None and (10_000 - act.no_bid_ticks) >= 5_300
+
+    # Extreme divergence (>15c) triggers safety circuit breaker instead of blind quoting
+    guard = mm.quote_around_fair_value(bk, fair_value_ticks=7_500, net_yes_inventory=0)
+    assert guard.action == "CANCEL_ALL"
+    assert "fv_divergence_guard" in guard.reason
+
+
+
 
 
 

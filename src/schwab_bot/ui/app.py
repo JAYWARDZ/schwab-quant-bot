@@ -396,6 +396,21 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
             f"Net Inv: {k_shadow.get('net_yes_inventory', {})}"
         )
 
+    k_fv = _read_json(data_dir / "kalshi_fv_shadow_state.json")
+    if k_fv:
+        st.subheader("Track B: Black-Scholes Fair-Value Quoter ($0 Risk, Live Spot -> Kalshi)")
+        f1, f2, f3, f4 = st.columns(4)
+        f1.metric("Spot Move", f"${float(k_fv.get('spot_end_usd', 0.0)):,.2f}")
+        f2.metric("Net P&L (0c / 1.75%)", f"${float(k_fv.get('net_pnl_0c_maker_usd', 0.0)):+.4f} / ${float(k_fv.get('net_pnl_parabolic_maker_usd', 0.0)):+.4f}")
+        f3.metric("Fills / Prod Trades", f"{int(k_fv.get('fills_count', 0))} / {int(k_fv.get('public_trades_processed', 0))}")
+        fmk = k_fv.get("avg_markout_cents")
+        f4.metric("Avg Markout", f"{float(fmk):+.2f}c" if fmk is not None else "n/a")
+        st.caption(
+            f"Brackets: {', '.join(k_fv.get('tickers', []))} | "
+            f"Calibrated IV: {k_fv.get('calibrated_sigma_by_ticker', {})} | "
+            f"Last FV vs Mid (c): {k_fv.get('last_fv_vs_mid_cents', {})}"
+        )
+
 
 def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Graduation Gate & Emergency Kill Switch")

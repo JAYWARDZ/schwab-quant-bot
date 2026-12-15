@@ -486,7 +486,7 @@ class ShadowMmSimulator:
         )
         self.tracker.apply_fill(fill, current_mid_ticks=self._book_mid_ticks(trade.ticker))
 
-    def on_public_trade(self, trade: KalshiPublicTrade) -> int:
+    def on_public_trade(self, trade: KalshiPublicTrade, *, re_evaluate_on_fill: bool = True) -> int:
         """Process one real production trade print against active shadow quotes with queue priority."""
         if trade.ticker not in self.books or trade.trade_id in self.seen_trade_ids:
             return 0
@@ -550,7 +550,7 @@ class ShadowMmSimulator:
                 if no_ord.qty <= 0:
                     self.resting[trade.ticker]["no"] = None
 
-        if fills_this_trade > 0:
+        if fills_this_trade > 0 and re_evaluate_on_fill:
             self._evaluate_ticker(trade.ticker, trade.ts_ms)
         return fills_this_trade
 
