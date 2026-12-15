@@ -1336,6 +1336,54 @@ def _run_kalshi_shadow_sim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_futures_sim(args: argparse.Namespace) -> int:
+    from schwab_bot.futures import FuturesRiskConfig, run_futures_strategy_suite
+
+    symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
+    strategies = tuple(s.strip().lower() for s in str(args.strategies).split(",") if s.strip())
+    risk = FuturesRiskConfig(
+        starting_equity_usd=float(args.equity),
+        max_contracts=max(1, int(args.max_contracts)),
+        max_daily_loss_usd=float(args.max_daily_loss),
+        max_trades_per_day=int(args.max_trades_per_day),
+        orb_minutes=int(args.orb_minutes),
+        stop_atr_mult=float(args.stop_atr_mult),
+        reward_risk_ratio=float(args.rr),
+        max_stop_usd=float(args.max_stop_usd),
+    )
+    try:
+        reports = run_futures_strategy_suite(
+            symbols=symbols or ("MES", "MNQ"),
+            strategies=strategies or ("orb", "vwap_pullback", "vwap_reversion"),  # type: ignore[arg-type]
+            data_dir=Path(args.data_dir),
+            risk=risk,
+            interval=str(args.interval),
+            range_str=str(args.range_str),
+            refresh=bool(args.refresh),
+        )
+    except Exception as exc:
+        print(f"CME Micro Futures Stage 1 sim failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"CME Micro Futures Stage 1 ({args.interval}, {args.range_str}, max_ct={risk.max_contracts}, "
+        f"daily_lock=-${risk.max_daily_loss_usd:.0f}, max_stop=${risk.max_stop_usd:.0f}, flat=15:55 ET):"
+    )
+    for r in reports:
+        f = r.full
+        i = r.in_sample
+        o = r.out_of_sample
+        verdict = "PASS" if (f.passed_stage1 and o.net_pnl_usd > 0) else "FAIL"
+        print(
+            f"  [{verdict}] {r.symbol:3s} {r.strategy:14s} | "
+            f"FULL: {f.trades:3d} tr, win={f.win_rate_pct:5.1f}%, net=${f.net_pnl_usd:+7.2f} "
+            f"(gross=${f.gross_pnl_usd:+7.2f}, cost=${f.total_costs_usd:6.2f}), PF={f.profit_factor:4.2f}, "
+            f"DD=${f.max_drawdown_usd:6.2f} ({f.max_drawdown_pct:4.1f}%), locks={f.daily_kill_hits} | "
+            f"IS=${i.net_pnl_usd:+7.2f} ({i.trades}t) | OOS=${o.net_pnl_usd:+7.2f} ({o.trades}t)"
+        )
+    return 0
+
+
 def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
     import asyncio
     from schwab_bot.kalshi import (
@@ -1394,6 +1442,54 @@ def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
         print(f"  Training Tape [{rep.session_window}]: {rep.tape_path} ({rep.tape_size_bytes / 1024:.1f} KB)")
     if rep.errors:
         print(f"  Warnings ({len(rep.errors)}): {rep.errors[:3]}")
+    return 0
+
+
+def _run_futures_sim(args: argparse.Namespace) -> int:
+    from schwab_bot.futures import FuturesRiskConfig, run_futures_strategy_suite
+
+    symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
+    strategies = tuple(s.strip().lower() for s in str(args.strategies).split(",") if s.strip())
+    risk = FuturesRiskConfig(
+        starting_equity_usd=float(args.equity),
+        max_contracts=max(1, int(args.max_contracts)),
+        max_daily_loss_usd=float(args.max_daily_loss),
+        max_trades_per_day=int(args.max_trades_per_day),
+        orb_minutes=int(args.orb_minutes),
+        stop_atr_mult=float(args.stop_atr_mult),
+        reward_risk_ratio=float(args.rr),
+        max_stop_usd=float(args.max_stop_usd),
+    )
+    try:
+        reports = run_futures_strategy_suite(
+            symbols=symbols or ("MES", "MNQ"),
+            strategies=strategies or ("orb", "vwap_pullback", "vwap_reversion"),  # type: ignore[arg-type]
+            data_dir=Path(args.data_dir),
+            risk=risk,
+            interval=str(args.interval),
+            range_str=str(args.range_str),
+            refresh=bool(args.refresh),
+        )
+    except Exception as exc:
+        print(f"CME Micro Futures Stage 1 sim failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"CME Micro Futures Stage 1 ({args.interval}, {args.range_str}, max_ct={risk.max_contracts}, "
+        f"daily_lock=-${risk.max_daily_loss_usd:.0f}, max_stop=${risk.max_stop_usd:.0f}, flat=15:55 ET):"
+    )
+    for r in reports:
+        f = r.full
+        i = r.in_sample
+        o = r.out_of_sample
+        verdict = "PASS" if (f.passed_stage1 and o.net_pnl_usd > 0) else "FAIL"
+        print(
+            f"  [{verdict}] {r.symbol:3s} {r.strategy:14s} | "
+            f"FULL: {f.trades:3d} tr, win={f.win_rate_pct:5.1f}%, net=${f.net_pnl_usd:+7.2f} "
+            f"(gross=${f.gross_pnl_usd:+7.2f}, cost=${f.total_costs_usd:6.2f}), PF={f.profit_factor:4.2f}, "
+            f"DD=${f.max_drawdown_usd:6.2f} ({f.max_drawdown_pct:4.1f}%), locks={f.daily_kill_hits} | "
+            f"IS=${i.net_pnl_usd:+7.2f} ({i.trades}t) | OOS=${o.net_pnl_usd:+7.2f} ({o.trades}t)"
+        )
     return 0
 
 
@@ -1670,6 +1766,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_kfv.add_argument("--no-record-tape", action="store_true", help="Disable compressed .jsonl.gz training tape capture")
     p_kfv.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_fut = sub.add_parser(
+        "futures-sim",
+        help="Run Track C CME Micro Futures (MES/MNQ) Stage 1 intraday backtest suite ($0 Yahoo data)",
+    )
+    p_fut.add_argument("--symbols", default="MES,MNQ", help="Comma-separated CME Micro symbols (MES,MNQ)")
+    p_fut.add_argument("--strategies", default="orb,vwap_pullback,vwap_reversion", help="Comma-separated strategies")
+    p_fut.add_argument("--interval", default="5m", help="Bar interval (default 5m)")
+    p_fut.add_argument("--range-str", default="60d", help="Yahoo Finance lookback range (default 60d)")
+    p_fut.add_argument("--equity", type=float, default=2000.0)
+    p_fut.add_argument("--max-contracts", type=int, default=1)
+    p_fut.add_argument("--max-daily-loss", type=float, default=100.0)
+    p_fut.add_argument("--max-stop-usd", type=float, default=100.0)
+    p_fut.add_argument("--max-trades-per-day", type=int, default=2)
+    p_fut.add_argument("--orb-minutes", type=int, default=15)
+    p_fut.add_argument("--stop-atr-mult", type=float, default=1.5)
+    p_fut.add_argument("--rr", type=float, default=2.0, help="Reward-to-risk target multiple")
+    p_fut.add_argument("--refresh", action="store_true", help="Force refresh Yahoo Finance cache")
+    p_fut.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1706,6 +1821,7 @@ def main(argv: list[str] | None = None) -> int:
         "kalshi-demo-paper": _run_kalshi_demo_paper,
         "kalshi-shadow-sim": _run_kalshi_shadow_sim,
         "kalshi-fv-sim": _run_kalshi_fv_sim,
+        "futures-sim": _run_futures_sim,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }
