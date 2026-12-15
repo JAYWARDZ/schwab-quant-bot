@@ -1366,6 +1366,8 @@ def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
         duration_sec=float(args.duration_sec),
         poll_interval_sec=float(args.poll_interval_sec),
         spot_poll_interval_sec=float(getattr(args, "spot_poll_interval_sec", 0.5)),
+        record_tape=not bool(getattr(args, "no_record_tape", False)),
+        session_window=str(getattr(args, "session_window", "ad_hoc")).strip().lower() or "ad_hoc",
     )
     try:
         rep = asyncio.run(run_kalshi_fair_value_shadow_sim(data_dir=data_dir, config=cfg))
@@ -1388,6 +1390,8 @@ def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
     print(f"  Underlyings: {rep.spot_by_symbol}")
     print(f"  Calibrated IV: {rep.calibrated_sigma_by_ticker} | Basis(c): {rep.basis_offset_cents_by_ticker}")
     print(f"  Last FV vs Mid (c): {rep.last_fv_vs_mid_cents}")
+    if rep.tape_path:
+        print(f"  Training Tape [{rep.session_window}]: {rep.tape_path} ({rep.tape_size_bytes / 1024:.1f} KB)")
     if rep.errors:
         print(f"  Warnings ({len(rep.errors)}): {rep.errors[:3]}")
     return 0
@@ -1658,6 +1662,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_kfv.add_argument("--duration-sec", type=float, default=120.0)
     p_kfv.add_argument("--poll-interval-sec", type=float, default=1.0)
     p_kfv.add_argument("--spot-poll-interval-sec", type=float, default=0.5)
+    p_kfv.add_argument(
+        "--session-window",
+        default="ad_hoc",
+        help="Training regime tag stored in SQLite catalog (open, midday, close, ad_hoc)",
+    )
+    p_kfv.add_argument("--no-record-tape", action="store_true", help="Disable compressed .jsonl.gz training tape capture")
     p_kfv.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")

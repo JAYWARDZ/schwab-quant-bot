@@ -76,6 +76,12 @@ from schwab_bot.kalshi.shadow_sim import (
     replay_kalshi_shadow_tape,
     run_kalshi_production_shadow_sim,
 )
+from schwab_bot.kalshi.tape_store import (
+    KalshiTrainingCatalog,
+    KalshiTrainingTapeWriter,
+    TrainingSessionSummary,
+    iter_training_tape,
+)
 from schwab_bot.kalshi.ws_client import (
     KalshiWsConfig,
     apply_kalshi_ws_message,
@@ -113,6 +119,8 @@ __all__ = [
     "KalshiScanReport",
     "KalshiShadowSimConfig",
     "KalshiShadowSimReport",
+    "KalshiTrainingCatalog",
+    "KalshiTrainingTapeWriter",
     "KalshiWsConfig",
     "MmQuoteAction",
     "PassiveMarketMaker",
@@ -121,6 +129,7 @@ __all__ = [
     "StrikeSpec",
     "TRADITIONAL_FINANCIAL_PREFIXES",
     "TRADITIONAL_SERIES_UNDERLYINGS",
+    "TrainingSessionSummary",
     "UnderlyingFeedSpec",
     "apply_kalshi_ws_message",
     "apply_passive_penny_improve",
@@ -136,6 +145,7 @@ __all__ = [
     "implied_vol_digital",
     "is_exhaustive_numeric_partition",
     "is_traditional_financial_ticker",
+    "iter_training_tape",
     "kalshi_fee_ticks",
     "parse_kalshi_fill_payload",
     "parse_kalshi_price_to_ticks",

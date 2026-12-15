@@ -48,6 +48,11 @@ from schwab_bot.kalshi.shadow_sim import (
     parse_public_trade,
     select_uncorrelated_tickers,
 )
+from schwab_bot.kalshi.tape_store import (
+    KalshiTrainingCatalog,
+    KalshiTrainingTapeWriter,
+    TrainingSessionSummary,
+)
 
 SECONDS_PER_YEAR: float = 31_557_600.0
 DEFAULT_YAHOO_CHART_BASE_URL = "https://query1.finance.yahoo.com/v8/finance/chart"
@@ -471,6 +476,8 @@ class KalshiFvShadowConfig:
     duration_sec: float = 120.0
     poll_interval_sec: float = 1.0
     spot_poll_interval_sec: float = 0.5
+    record_tape: bool = True
+    session_window: str = "ad_hoc"
 
 
 @dataclass
@@ -504,6 +511,9 @@ class KalshiFvShadowReport:
     avg_markout_5s_cents: float | None = None
     avg_markout_15s_cents: float | None = None
     avg_markout_30s_cents: float | None = None
+    session_window: str = "ad_hoc"
+    tape_path: str | None = None
+    tape_size_bytes: int = 0
     net_yes_inventory: dict[str, int] = field(default_factory=dict)
     fills: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -827,6 +837,35 @@ async def run_kalshi_fair_value_shadow_sim(
     min_ts_sec = int(time.time())
     deadline = time.monotonic() + max(5.0, float(cfg.duration_sec))
     stop_event = asyncio.Event()
+    tape_writer: KalshiTrainingTapeWriter | None = (
+        KalshiTrainingTapeWriter(
+            data_dir=Path(data_dir),
+            session_window=cfg.session_window,
+            started_at=started_at,
+        )
+        if cfg.record_tape
+        else None
+    )
+    if tape_writer is not None:
+        tape_writer.write_event(
+            "meta",
+            {
+                "started_at_utc": started_at.isoformat(),
+                "session_window": cfg.session_window,
+                "brackets": [
+                    {
+                        "ticker": b.ticker,
+                        "series_ticker": b.series_ticker,
+                        "spot_product": b.spot_product,
+                        "cash_reference_symbol": b.cash_reference_symbol,
+                        "expiry_ms": b.expiry_ms,
+                        "tick_step": b.tick_step,
+                        "strike": asdict(b.strike),
+                    }
+                    for b in brackets
+                ],
+            },
+        )
 
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
         # Initial spot + timestamp-aligned futures-to-cash ratio calibration
@@ -866,6 +905,16 @@ async def run_kalshi_fair_value_shadow_sim(
                                 cash_ratio_by_sym[sym] = cash_px / fut_prev
                             elif cash_prev is not None and fut_prev is not None and fut_prev > 0.0:
                                 cash_ratio_by_sym[sym] = cash_prev / fut_prev
+                        if tape_writer is not None:
+                            tape_writer.write_event(
+                                "spot",
+                                {
+                                    "ts_ms": int(time.time() * 1000),
+                                    "symbol": sym,
+                                    "price": px,
+                                    "cash_ratio": round(cash_ratio_by_sym.get(sym, 1.0), 6),
+                                },
+                            )
                         # Immediately re-quote resting books when spot ticks without mutating slow basis anchor
                         if prev is not None and abs(px - prev) > 0.0:
                             now_ms = int(time.time() * 1000)
@@ -925,7 +974,20 @@ async def run_kalshi_fair_value_shadow_sim(
                     parsed_trades = [pt for pt in (parse_public_trade(r) for r in raw_trades) if pt is not None]
                     parsed_trades.sort(key=lambda x: x.ts_ms)
                     for pt in parsed_trades:
+                        is_new_trade = pt.trade_id not in sim.seen_trade_ids
                         filled = sim.on_public_trade(pt, re_evaluate_on_fill=False)
+                        if is_new_trade and tape_writer is not None:
+                            tape_writer.write_event(
+                                "trade",
+                                {
+                                    "ts_ms": pt.ts_ms,
+                                    "ticker": pt.ticker,
+                                    "trade_id": pt.trade_id,
+                                    "yes_price_ticks": pt.yes_price_ticks,
+                                    "count": pt.count,
+                                    "taker_book_side": pt.taker_book_side,
+                                },
+                            )
                         if filled > 0:
                             _quote_ticker(t, pt.ts_ms, update_anchors=False)
 
@@ -940,6 +1002,23 @@ async def run_kalshi_fair_value_shadow_sim(
                     if bid is not None and ask is not None:
                         sim.tracker.record_mid_snapshot(t, now_ms, (bid[0] + ask[0]) // 2)
                     _quote_ticker(t, now_ms, update_anchors=True)
+                    if tape_writer is not None:
+                        snap_info = last_fv_vs_mid.get(t, {})
+                        tape_writer.write_event(
+                            "book",
+                            {
+                                "ts_ms": now_ms,
+                                "ticker": t,
+                                "best_yes_bid": list(bid) if bid is not None else None,
+                                "best_yes_ask": list(ask) if ask is not None else None,
+                                "yes_levels": sorted(bk.yes_bids.items(), reverse=True)[:5],
+                                "no_levels": sorted(bk.no_bids.items(), reverse=True)[:5],
+                                "fv": snap_info,
+                            },
+                        )
+
+                if tape_writer is not None:
+                    tape_writer.flush()
 
                 min_ts_sec = int(time.time())
                 elapsed = time.monotonic() - loop_start
@@ -956,6 +1035,7 @@ async def run_kalshi_fair_value_shadow_sim(
                 await spot_task
             except asyncio.CancelledError:
                 pass
+            tape_size_bytes = tape_writer.close() if tape_writer is not None else 0
 
     finished_at = datetime.now(timezone.utc)
     base_rep = sim.build_report(
@@ -1001,6 +1081,9 @@ async def run_kalshi_fair_value_shadow_sim(
         avg_markout_15s_cents=base_rep.avg_markout_15s_cents,
         avg_markout_30s_cents=base_rep.avg_markout_30s_cents,
         avg_decision_latency_us=base_rep.avg_decision_latency_us,
+        session_window=cfg.session_window,
+        tape_path=str(tape_writer.path) if tape_writer is not None else None,
+        tape_size_bytes=tape_size_bytes,
         spot_by_symbol=spot_summary,
         basis_offset_cents_by_ticker={t: round(a.bias_ticks / PENNY_TICKS, 2) for t, a in basis_anchors.items()},
         net_yes_inventory=base_rep.net_yes_inventory,
@@ -1008,4 +1091,30 @@ async def run_kalshi_fair_value_shadow_sim(
         errors=errors[-20:],
     )
     _write_json(Path(data_dir) / "kalshi_fv_shadow_state.json", report.to_dict())
+    if tape_writer is not None:
+        catalog = KalshiTrainingCatalog(Path(data_dir) / "training_catalog.db")
+        catalog.record_session(
+            TrainingSessionSummary(
+                session_id=tape_writer.session_id,
+                trade_date=tape_writer.trade_date,
+                session_window=tape_writer.session_window,
+                strategy="kalshi_fv_shadow",
+                started_at_utc=report.started_at_utc,
+                finished_at_utc=report.finished_at_utc,
+                tickers=list(report.tickers),
+                spot_symbols=sorted(unique_spot_specs.keys()),
+                book_snapshots=tape_writer.book_snapshots_written,
+                spot_ticks=tape_writer.spot_ticks_written,
+                public_trades=tape_writer.trades_written,
+                fills_count=report.fills_count,
+                volume_contracts=report.volume_contracts,
+                net_pnl_0c_usd=report.net_pnl_0c_maker_usd,
+                net_pnl_parabolic_usd=report.net_pnl_parabolic_maker_usd,
+                avg_markout_5s_cents=report.avg_markout_5s_cents,
+                avg_markout_15s_cents=report.avg_markout_15s_cents,
+                avg_markout_30s_cents=report.avg_markout_30s_cents,
+                file_path=str(tape_writer.path),
+                file_size_bytes=tape_size_bytes,
+            )
+        )
     return report

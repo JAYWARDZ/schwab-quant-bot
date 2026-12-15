@@ -769,6 +769,61 @@ def test_traditional_financial_defaults_basis_ewma_gamma_and_horizon_markouts():
     assert snap["avg_markout_cents"] == -2.0
 
 
+def test_training_tape_writer_and_sqlite_catalog(tmp_path: Path):
+    from datetime import datetime, timezone
+    from schwab_bot.kalshi import (
+        KalshiTrainingCatalog,
+        KalshiTrainingTapeWriter,
+        TrainingSessionSummary,
+        iter_training_tape,
+    )
+
+    ts = datetime(2026, 12, 15, 14, 30, 0, tzinfo=timezone.utc)
+    with KalshiTrainingTapeWriter(data_dir=tmp_path, session_window="open", started_at=ts) as writer:
+        writer.write_event("meta", {"session_window": "open"})
+        writer.write_event("spot", {"ts_ms": 1_000, "symbol": "ES=F", "price": 7105.5})
+        writer.write_event("book", {"ts_ms": 1_000, "ticker": "KXINXU-26DEC15H1600-T7000"})
+        writer.write_event("trade", {"ts_ms": 1_050, "ticker": "KXINXU-26DEC15H1600-T7000", "count": 5})
+
+    assert writer.path.exists()
+    assert writer.path.name.startswith("open_143000Z.jsonl.gz")
+    events = list(iter_training_tape(writer.path))
+    assert [e["kind"] for e in events] == ["meta", "spot", "book", "trade"]
+    assert writer.spot_ticks_written == 1
+    assert writer.book_snapshots_written == 1
+    assert writer.trades_written == 1
+
+    cat = KalshiTrainingCatalog(tmp_path / "training_catalog.db")
+    cat.record_session(
+        TrainingSessionSummary(
+            session_id=writer.session_id,
+            trade_date=writer.trade_date,
+            session_window="open",
+            strategy="kalshi_fv_shadow",
+            started_at_utc=ts.isoformat(),
+            finished_at_utc=ts.isoformat(),
+            tickers=["KXINXU-26DEC15H1600-T7000"],
+            spot_symbols=["ES=F"],
+            book_snapshots=1,
+            spot_ticks=1,
+            public_trades=1,
+            fills_count=0,
+            volume_contracts=0,
+            net_pnl_0c_usd=0.0,
+            net_pnl_parabolic_usd=0.0,
+            avg_markout_5s_cents=None,
+            avg_markout_15s_cents=None,
+            avg_markout_30s_cents=None,
+            file_path=str(writer.path),
+            file_size_bytes=writer.path.stat().st_size,
+        )
+    )
+    rows = cat.list_sessions(session_window="open")
+    assert len(rows) == 1
+    assert rows[0].session_id == "2026-12-15_open_143000Z"
+    assert rows[0].tickers == ["KXINXU-26DEC15H1600-T7000"]
+
+
 
 
 
