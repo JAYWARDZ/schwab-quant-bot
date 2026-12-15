@@ -1411,6 +1411,37 @@ def _run_options_sim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_macro_wheel_sim(args: argparse.Namespace) -> int:
+    from schwab_bot.options import run_macro_wheel_suite
+
+    wheel_syms = tuple(s.strip().upper() for s in str(args.wheel_symbols).split(",") if s.strip())
+    try:
+        res = run_macro_wheel_suite(
+            data_dir=Path(args.data_dir),
+            starting_equity_usd=float(args.equity),
+            wheel_symbols=wheel_syms or ("SPY", "XLF"),
+            refresh=bool(args.refresh),
+        )
+    except Exception as exc:
+        print(f"Method #3a / #4 simulation failed: {exc}", file=sys.stderr)
+        return 1
+
+    snap = res["macro_trend_snapshot"]
+    print(f"Method #3a Daily Macro Trend Snapshot (as of {snap['trade_date']}):")
+    print(f"  Target Weights: {snap['target_weights']} | SGOV Cash Sweep: {snap['sgov_cash_weight']:.1%}")
+    print(f"{'Portfolio / Strategy':52s} | {'CAGR':>6s} | {'MaxDD':>6s} | {'Shrp':>4s} | {'2008':>6s} | {'2020':>6s} | {'2022':>6s} | {'23-26':>6s}")
+    print("-" * 114)
+    for r in res["portfolios"]:
+        def _fmt(v: float | None) -> str:
+            return f"{v:+5.1f}%" if v is not None else "   n/a"
+        print(
+            f"{r['name'][:52]:52s} | {r['cagr_pct']:+5.2f}% | {r['max_drawdown_pct']:5.1f}% | {r['sharpe_raw']:4.2f} | "
+            f"{_fmt(r['ret_2008_gfc_pct'])} | {_fmt(r['ret_2020_covid_pct'])} | {_fmt(r['ret_2022_bear_pct'])} | "
+            f"{_fmt(r['ret_2023_2026_cagr_pct'])}"
+        )
+    return 0
+
+
 def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
     import asyncio
     from schwab_bot.kalshi import (
@@ -1543,6 +1574,37 @@ def _run_options_sim(args: argparse.Namespace) -> int:
             f"{r.name[:52]:52s} | {r.cagr_pct:+5.2f}% | {r.max_drawdown_pct:5.1f}% | {r.sharpe_raw:4.2f} | "
             f"{_fmt(r.ret_2008_gfc_pct)} | {_fmt(r.ret_2020_covid_pct)} | {_fmt(r.ret_2022_bear_pct)} | "
             f"{_fmt(r.ret_2023_2026_cagr_pct)} | ${r.ending_equity_usd:8,.0f}"
+        )
+    return 0
+
+
+def _run_macro_wheel_sim(args: argparse.Namespace) -> int:
+    from schwab_bot.options import run_macro_wheel_suite
+
+    wheel_syms = tuple(s.strip().upper() for s in str(args.wheel_symbols).split(",") if s.strip())
+    try:
+        res = run_macro_wheel_suite(
+            data_dir=Path(args.data_dir),
+            starting_equity_usd=float(args.equity),
+            wheel_symbols=wheel_syms or ("SPY", "XLF"),
+            refresh=bool(args.refresh),
+        )
+    except Exception as exc:
+        print(f"Method #3a / #4 simulation failed: {exc}", file=sys.stderr)
+        return 1
+
+    snap = res["macro_trend_snapshot"]
+    print(f"Method #3a Daily Macro Trend Snapshot (as of {snap['trade_date']}):")
+    print(f"  Target Weights: {snap['target_weights']} | SGOV Cash Sweep: {snap['sgov_cash_weight']:.1%}")
+    print(f"{'Portfolio / Strategy':52s} | {'CAGR':>6s} | {'MaxDD':>6s} | {'Shrp':>4s} | {'2008':>6s} | {'2020':>6s} | {'2022':>6s} | {'23-26':>6s}")
+    print("-" * 114)
+    for r in res["portfolios"]:
+        def _fmt(v: float | None) -> str:
+            return f"{v:+5.1f}%" if v is not None else "   n/a"
+        print(
+            f"{r['name'][:52]:52s} | {r['cagr_pct']:+5.2f}% | {r['max_drawdown_pct']:5.1f}% | {r['sharpe_raw']:4.2f} | "
+            f"{_fmt(r['ret_2008_gfc_pct'])} | {_fmt(r['ret_2020_covid_pct'])} | {_fmt(r['ret_2022_bear_pct'])} | "
+            f"{_fmt(r['ret_2023_2026_cagr_pct'])}"
         )
     return 0
 
@@ -1847,6 +1909,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--refresh-vix", action="store_true", help="Force refresh ^VIX and ^VIX3M from Yahoo Finance")
     p_opt.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_mw = sub.add_parser(
+        "macro-wheel-sim",
+        help="Run Method #3a (Daily Macro Trend) + Method #4 (1-Leg Cash-Secured Wheel) + Track A(VIX) blend ($0)",
+    )
+    p_mw.add_argument("--equity", type=float, default=2000.0)
+    p_mw.add_argument("--wheel-symbols", default="SPY,XLF", help="Comma-separated ETFs for Method #4 Wheel")
+    p_mw.add_argument("--refresh", action="store_true", help="Refresh cached daily ETF & VIX histories")
+    p_mw.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1885,6 +1956,7 @@ def main(argv: list[str] | None = None) -> int:
         "kalshi-fv-sim": _run_kalshi_fv_sim,
         "futures-sim": _run_futures_sim,
         "options-sim": _run_options_sim,
+        "macro-wheel-sim": _run_macro_wheel_sim,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }
