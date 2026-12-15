@@ -347,6 +347,79 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
             )
 
     st.divider()
+    st.subheader("Core Blend Paper Portfolio (50% Track A + 50% Daily Macro Trend + News Shield)")
+    core_blend = _read_json(data_dir / "core_blend_paper_state.json")
+    news_shield = _read_json(data_dir / "news_shield_latest.json")
+    if core_blend:
+        cb1, cb2, cb3, cb4 = st.columns(4)
+        cb_eq = float(core_blend.get("current_equity_usd", starting_equity))
+        cb1.metric("Core Blend Equity", f"${cb_eq:,.2f}")
+        cb2.metric("Cash", f"${float(core_blend.get('cash_usd', 0.0)):,.2f}")
+        cb3.metric("Paper Days", str(int(core_blend.get("trading_days_completed", 0))))
+        sh_info = core_blend.get("last_news_shield") or {}
+        sh_status = str(sh_info.get("status", "UNKNOWN"))
+        sh_scale = float(sh_info.get("risk_scale_factor", 1.0))
+        cb4.metric("News/VIX Shield", f"{sh_status} ({sh_scale:.2f}x)")
+
+        cb_weights = core_blend.get("target_weights") or {}
+        cb_pos = core_blend.get("positions") or {}
+        if cb_weights or cb_pos:
+            all_cb_syms = sorted(set(cb_weights) | set(cb_pos))
+            st.dataframe(
+                [
+                    {
+                        "Symbol": sym,
+                        "Target Weight": f"{float(cb_weights.get(sym, 0.0)):.1%}",
+                        "Held Paper Shares": int(cb_pos.get(sym, 0)),
+                    }
+                    for sym in all_cb_syms
+                ],
+                width="stretch",
+            )
+    else:
+        st.info("No Core Blend paper step recorded yet. Run `bot core-blend --refresh`.")
+
+    if news_shield:
+        st.subheader("Defensive Live News & Macro Shield (Polygon + VIX/VIX3M)")
+        ns_status = str(news_shield.get("status", "GREEN")).upper()
+        ns_banner = (
+            f"Shield {ns_status} ({float(news_shield.get('risk_scale_factor', 1.0)):.2f}x risk scale) | "
+            f"VIX={news_shield.get('vix')} vs VIX3M={news_shield.get('vix3m')} | "
+            f"Headlines={int(news_shield.get('headlines_analyzed', 0))} "
+            f"(neg={int(news_shield.get('negative_headlines', 0))}, severe={int(news_shield.get('severe_keyword_hits', 0))}) — "
+            f"{'; '.join(news_shield.get('reasons') or [])}"
+        )
+        if ns_status == "GREEN":
+            st.success(ns_banner)
+        elif ns_status == "AMBER":
+            st.warning(ns_banner)
+        else:
+            st.error(ns_banner)
+        top_h = news_shield.get("top_headlines") or []
+        if top_h:
+            st.dataframe(
+                [
+                    {
+                        "Time (UTC)": str(h.get("published_utc", ""))[:19],
+                        "Sentiment": h.get("sentiment"),
+                        "Publisher": h.get("publisher"),
+                        "Headline": h.get("title"),
+                        "Tickers": ", ".join(h.get("tickers") or []),
+                    }
+                    for h in top_h[:8]
+                ],
+                width="stretch",
+            )
+    else:
+        st.info("No Live News Shield snapshot yet. Run `bot news-shield --refresh-vix`.")
+
+    schwab_tok = data_dir / "schwab_token.json"
+    if schwab_tok.exists():
+        st.success(f"Schwab Live Auth: Linked (`{schwab_tok.name}` present — ready after Day 5 graduation)")
+    else:
+        st.info("Schwab Live Auth: Not linked yet — run `bot schwab-auth` interactively on `linux-vm` when ready for Stage 3.")
+
+    st.divider()
     st.subheader("Track B: Kalshi Demo L2 Passive MM (Play Money)")
     k_paper = _read_json(data_dir / "kalshi_demo_paper_state.json")
     if k_paper:
