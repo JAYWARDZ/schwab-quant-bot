@@ -1442,6 +1442,30 @@ def _run_macro_wheel_sim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dma_plan(args: argparse.Namespace) -> int:
+    from schwab_bot.analytics import BROKER_TIERS, project_dma_timeline
+
+    start = float(args.start)
+    target = float(args.target)
+    monthly = float(args.monthly)
+    cagr = float(args.cagr)
+    proj = project_dma_timeline(
+        starting_equity_usd=start,
+        target_equity_usd=target,
+        monthly_deposit_usd=monthly,
+        annual_cagr=cagr,
+    )
+    print(
+        f"DMA Flywheel (${start:,.0f} -> ${target:,.0f} @ {cagr*100:.1f}%/yr + ${monthly:,.0f}/mo): "
+        f"{proj.years_required:.2f} yrs ({proj.months_required} mos) | "
+        f"Contributed=${proj.total_contributed_usd:,.0f} | Trading Profit=${proj.total_trading_profit_usd:,.0f}"
+    )
+    for t in BROKER_TIERS:
+        status = "UNLOCKED" if start >= t.min_equity_usd else f"needs ${t.min_equity_usd:,.0f}"
+        print(f"  [{status:14s}] {t.tier_name} ({t.brokers}): {t.key_unlocks}")
+    return 0
+
+
 def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
     import asyncio
     from schwab_bot.kalshi import (
@@ -1606,6 +1630,30 @@ def _run_macro_wheel_sim(args: argparse.Namespace) -> int:
             f"{_fmt(r['ret_2008_gfc_pct'])} | {_fmt(r['ret_2020_covid_pct'])} | {_fmt(r['ret_2022_bear_pct'])} | "
             f"{_fmt(r['ret_2023_2026_cagr_pct'])}"
         )
+    return 0
+
+
+def _run_dma_plan(args: argparse.Namespace) -> int:
+    from schwab_bot.analytics import BROKER_TIERS, project_dma_timeline
+
+    start = float(args.start)
+    target = float(args.target)
+    monthly = float(args.monthly)
+    cagr = float(args.cagr)
+    proj = project_dma_timeline(
+        starting_equity_usd=start,
+        target_equity_usd=target,
+        monthly_deposit_usd=monthly,
+        annual_cagr=cagr,
+    )
+    print(
+        f"DMA Flywheel (${start:,.0f} -> ${target:,.0f} @ {cagr*100:.1f}%/yr + ${monthly:,.0f}/mo): "
+        f"{proj.years_required:.2f} yrs ({proj.months_required} mos) | "
+        f"Contributed=${proj.total_contributed_usd:,.0f} | Trading Profit=${proj.total_trading_profit_usd:,.0f}"
+    )
+    for t in BROKER_TIERS:
+        status = "UNLOCKED" if start >= t.min_equity_usd else f"needs ${t.min_equity_usd:,.0f}"
+        print(f"  [{status:14s}] {t.tier_name} ({t.brokers}): {t.key_unlocks}")
     return 0
 
 
@@ -1918,6 +1966,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mw.add_argument("--refresh", action="store_true", help="Refresh cached daily ETF & VIX histories")
     p_mw.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_dma = sub.add_parser("dma-plan", help="Project DMA flywheel timeline ($2k->$50k->$1M) & unlocked broker tiers")
+    p_dma.add_argument("--start", type=float, default=2000.0)
+    p_dma.add_argument("--target", type=float, default=50000.0)
+    p_dma.add_argument("--monthly", type=float, default=1000.0)
+    p_dma.add_argument("--cagr", type=float, default=0.12)
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1957,6 +2011,7 @@ def main(argv: list[str] | None = None) -> int:
         "futures-sim": _run_futures_sim,
         "options-sim": _run_options_sim,
         "macro-wheel-sim": _run_macro_wheel_sim,
+        "dma-plan": _run_dma_plan,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }
