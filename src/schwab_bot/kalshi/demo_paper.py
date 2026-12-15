@@ -417,12 +417,18 @@ def discover_active_demo_tickers(
     max_tickers: int = 2,
     min_spread_cents: float = 2.0,
     max_spread_cents: float = 35.0,
+    min_seconds_to_expiry: int = 300,
+    max_tickers_per_event: int = 1,
     max_pages: int = 15,
     timeout_sec: float = 10.0,
 ) -> list[str]:
-    """Find actively quoted single-market (non-MVE) Kalshi Demo tickers sorted by spread quality."""
-    scored: list[tuple[float, str]] = []
+    """Find actively quoted, uncorrelated, non-expiring Kalshi Demo tickers sorted by spread quality."""
+    from schwab_bot.kalshi.shadow_sim import extract_market_expiry_ms, select_uncorrelated_tickers
+
+    scored: list[tuple[float, str, str]] = []
     target_candidates = max(10, int(max_tickers) * 5)
+    now_ms = int(time.time() * 1000)
+    min_exp_ms = max(0, int(min_seconds_to_expiry)) * 1000
     cursor: str | None = None
     with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
         for _ in range(max(1, int(max_pages))):
@@ -443,6 +449,9 @@ def discover_active_demo_tickers(
                 ticker = str(m.get("ticker", "")).strip()
                 if not ticker:
                     continue
+                exp_ms = extract_market_expiry_ms(m)
+                if exp_ms is not None and (exp_ms - now_ms) < min_exp_ms:
+                    continue
                 try:
                     yb = float(m.get("yes_bid_dollars") or 0.0)
                     ya = float(m.get("yes_ask_dollars") or 0.0)
@@ -454,16 +463,19 @@ def discover_active_demo_tickers(
                 if not (min_spread_cents <= spread_c <= max_spread_cents):
                     continue
                 mid = (yb + ya) / 2.0
-                # Prefer tight-to-medium active spreads near 50c
                 score = 100.0 - abs(spread_c - 4.0) * 3.0 - abs(mid - 0.50) * 40.0
-                scored.append((score, ticker))
+                event_key = str(m.get("event_ticker") or ticker.rsplit("-", 1)[0])
+                scored.append((score, ticker, event_key))
 
             cursor = body.get("cursor") or None
             if not cursor or not page_items or len(scored) >= target_candidates:
                 break
 
-    scored.sort(reverse=True)
-    return [t for _, t in scored[: max(1, int(max_tickers))]]
+    return select_uncorrelated_tickers(
+        scored,
+        max_tickers=max_tickers,
+        max_tickers_per_event=max_tickers_per_event,
+    )
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

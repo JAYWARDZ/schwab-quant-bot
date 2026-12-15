@@ -594,6 +594,54 @@ def test_kalshi_shadow_mm_queue_priority_latency_and_tape_replay(tmp_path):
     assert rep.net_pnl_0c_maker_usd > rep.net_pnl_parabolic_maker_usd
     assert (tmp_path / "kalshi_shadow_sim_state.json").exists()
 
+    # 3. Pre-expiry gamma-cliff cutoff & 1-ticker-per-event deduplication
+    from schwab_bot.kalshi.shadow_sim import extract_market_expiry_ms, select_uncorrelated_tickers
+
+    exp_ms = extract_market_expiry_ms(
+        {
+            "close_time": "2026-12-22T03:00:00Z",
+            "expected_expiration_time": "2026-12-15T06:00:00Z",
+        }
+    )
+    assert exp_ms is not None
+    # Must pick the earlier expected_expiration_time, not the 7-day-later admin close_time
+    assert exp_ms == 1797314400000
+
+    picked = select_uncorrelated_tickers(
+        [
+            (100.0, "KXNCAAMBGAME-26DEC14MCNSSCU-SCU", "KXNCAAMBGAME-26DEC14MCNSSCU"),
+            (95.0, "KXNCAAMBGAME-26DEC14MCNSSCU-MCNS", "KXNCAAMBGAME-26DEC14MCNSSCU"),
+            (80.0, "KXBTC15M-26DEC142315-15", "KXBTC15M-26DEC142315"),
+            (70.0, "KXGOLDH-26DEC1500-T3200", "KXGOLDH-26DEC1500"),
+        ],
+        max_tickers=3,
+        max_tickers_per_event=1,
+    )
+    assert picked == [
+        "KXNCAAMBGAME-26DEC14MCNSSCU-SCU",
+        "KXBTC15M-26DEC142315-15",
+        "KXGOLDH-26DEC1500-T3200",
+    ]
+
+    # Auto-pulls resting quotes once inside min_seconds_to_expiry (300s = 300_000ms)
+    sim_exp = ShadowMmSimulator(
+        ["KXEXP-1"],
+        KalshiShadowSimConfig(quote_size=2, min_seconds_to_expiry=300),
+        expiry_ms_by_ticker={"KXEXP-1": 1_000_000},
+    )
+    bk_exp = KalshiL2Book("KXEXP-1")
+    bk_exp.apply_snapshot([(4_000, 10)], [(5_400, 10)], seq=1)
+    # 400s before expiry -> quotes normally
+    sim_exp.on_book_snapshot("KXEXP-1", bk_exp, now_ms=600_000)
+    assert sim_exp.resting["KXEXP-1"]["yes"] is not None
+    assert sim_exp.expiry_cutoffs_triggered == 0
+    # 250s before expiry (<= 300s cutoff) -> auto-pulls both resting sides immediately
+    sim_exp.on_book_snapshot("KXEXP-1", bk_exp, now_ms=750_000)
+    assert sim_exp.resting["KXEXP-1"]["yes"] is None
+    assert sim_exp.resting["KXEXP-1"]["no"] is None
+    assert sim_exp.expiry_cutoffs_triggered == 1
+
+
 
 
 

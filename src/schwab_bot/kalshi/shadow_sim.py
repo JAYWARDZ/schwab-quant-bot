@@ -62,6 +62,8 @@ class KalshiShadowSimConfig:
     penny_improve_min_spread_ticks: int = 400
     quote_latency_ms: int = 100
     maker_fee_rate_bps: int = 0
+    min_seconds_to_expiry: int = 300
+    max_tickers_per_event: int = 1
     duration_sec: float = 60.0
     poll_interval_sec: float = 1.0
     max_tickers: int = 3
@@ -103,6 +105,7 @@ class KalshiShadowSimReport:
     net_pnl_parabolic_maker_usd: float
     avg_markout_cents: float | None
     avg_decision_latency_us: float
+    expiry_cutoffs_triggered: int = 0
     net_yes_inventory: dict[str, int] = field(default_factory=dict)
     per_ticker_trades_seen: dict[str, int] = field(default_factory=dict)
     fills: list[dict[str, Any]] = field(default_factory=list)
@@ -112,7 +115,7 @@ class KalshiShadowSimReport:
         return asdict(self)
 
 
-def _parse_iso_to_ms(raw_ts: Any) -> int:
+def _parse_iso_to_ms(raw_ts: Any) -> int | None:
     if isinstance(raw_ts, (int, float)):
         v = float(raw_ts)
         return int(v if v > 1e12 else v * 1000.0)
@@ -121,8 +124,39 @@ def _parse_iso_to_ms(raw_ts: Any) -> int:
             dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
             return int(dt.timestamp() * 1000)
         except ValueError:
-            pass
-    return int(time.time() * 1000)
+            return None
+    return None
+
+
+def extract_market_expiry_ms(market: Mapping[str, Any]) -> int | None:
+    """Return earliest known settlement/close timestamp (ms) for conservative expiry-cliff protection."""
+    candidates: list[int] = []
+    for key in ("expected_expiration_time", "close_time", "expiration_time"):
+        ts = _parse_iso_to_ms(market.get(key))
+        if ts is not None and ts > 0:
+            candidates.append(ts)
+    return min(candidates) if candidates else None
+
+
+def select_uncorrelated_tickers(
+    scored_items: list[tuple[float, str, str]],
+    *,
+    max_tickers: int,
+    max_tickers_per_event: int = 1,
+) -> list[str]:
+    """Select top-scoring tickers while capping correlated markets sharing the same event_ticker."""
+    per_event_cap = max(1, int(max_tickers_per_event))
+    event_counts: Counter[str] = Counter()
+    chosen: list[str] = []
+    for _, ticker, event_key in sorted(scored_items, key=lambda x: x[0], reverse=True):
+        ek = event_key.strip().upper() if event_key else ticker.rsplit("-", 1)[0].upper()
+        if event_counts[ek] >= per_event_cap:
+            continue
+        event_counts[ek] += 1
+        chosen.append(ticker)
+        if len(chosen) >= max(1, int(max_tickers)):
+            break
+    return chosen
 
 
 def parse_public_trade(raw: Mapping[str, Any]) -> KalshiPublicTrade | None:
@@ -162,7 +196,8 @@ def parse_public_trade(raw: Mapping[str, Any]) -> KalshiPublicTrade | None:
     if raw.get("ts_ms") is not None:
         ts_ms = int(float(raw["ts_ms"]))
     else:
-        ts_ms = _parse_iso_to_ms(raw.get("created_time") or raw.get("ts"))
+        parsed_ts = _parse_iso_to_ms(raw.get("created_time") or raw.get("ts"))
+        ts_ms = parsed_ts if parsed_ts is not None else int(time.time() * 1000)
     return KalshiPublicTrade(
         trade_id=trade_id,
         ticker=ticker,
@@ -173,6 +208,34 @@ def parse_public_trade(raw: Mapping[str, Any]) -> KalshiPublicTrade | None:
     )
 
 
+def fetch_market_expiry_map(
+    tickers: list[str],
+    *,
+    base_url: str = DEFAULT_KALSHI_PUBLIC_BASE_URL,
+    timeout_sec: float = 10.0,
+) -> dict[str, int]:
+    """Batch-fetch earliest expiry timestamps (ms) for tickers via public `/markets?tickers=...`."""
+    clean = [t.strip() for t in tickers if t.strip()]
+    if not clean:
+        return {}
+    out: dict[str, int] = {}
+    with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+        try:
+            resp = client.get(
+                f"{base_url.rstrip('/')}/markets",
+                params={"tickers": ",".join(clean), "limit": max(20, len(clean))},
+            )
+            resp.raise_for_status()
+            for m in (resp.json() or {}).get("markets") or []:
+                tk = str(m.get("ticker", "")).strip()
+                exp_ms = extract_market_expiry_ms(m)
+                if tk and exp_ms is not None:
+                    out[tk] = exp_ms
+        except Exception:
+            pass
+    return out
+
+
 def discover_hot_production_tickers(
     *,
     base_url: str = DEFAULT_KALSHI_PUBLIC_BASE_URL,
@@ -180,11 +243,16 @@ def discover_hot_production_tickers(
     max_tickers: int = 3,
     min_spread_ticks: int = 200,
     max_spread_ticks: int = 2500,
+    min_seconds_to_expiry: int = 300,
+    max_tickers_per_event: int = 1,
     trades_sample_limit: int = 200,
     timeout_sec: float = 10.0,
 ) -> list[str]:
-    """Discover the most actively traded two-sided Kalshi production tickers right now."""
+    """Discover the most actively traded, uncorrelated, non-expiring Kalshi production tickers."""
     pref = prefix.strip().upper() if prefix else ""
+    now_ms = int(time.time() * 1000)
+    min_exp_ms = max(0, int(min_seconds_to_expiry)) * 1000
+
     with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
         resp = client.get(
             f"{base_url.rstrip('/')}/markets/trades",
@@ -202,8 +270,33 @@ def discover_hot_production_tickers(
                 continue
             counts[t.ticker] += 1
 
-        candidates: list[tuple[float, str]] = []
-        for ticker, trade_cnt in counts.most_common(25):
+        top_ranked = counts.most_common(30)
+        if not top_ranked:
+            return []
+
+        # Single batch metadata lookup for event_ticker dedup & pre-expiry cliff filtering
+        meta_by_ticker: dict[str, dict[str, Any]] = {}
+        try:
+            m_resp = client.get(
+                f"{base_url.rstrip('/')}/markets",
+                params={"tickers": ",".join(t for t, _ in top_ranked), "limit": 50},
+            )
+            m_resp.raise_for_status()
+            for m in (m_resp.json() or {}).get("markets") or []:
+                tk = str(m.get("ticker", "")).strip()
+                if tk:
+                    meta_by_ticker[tk] = m
+        except Exception:
+            pass
+
+        candidates: list[tuple[float, str, str]] = []
+        for ticker, trade_cnt in top_ranked:
+            meta = meta_by_ticker.get(ticker, {})
+            exp_ms = extract_market_expiry_ms(meta)
+            if exp_ms is not None and (exp_ms - now_ms) < min_exp_ms:
+                continue  # Skip gamma/expiry cliff markets
+            event_key = str(meta.get("event_ticker") or ticker.rsplit("-", 1)[0])
+
             try:
                 ob_resp = client.get(f"{base_url.rstrip('/')}/markets/{ticker}/orderbook")
                 ob_resp.raise_for_status()
@@ -219,22 +312,31 @@ def discover_hot_production_tickers(
                 continue
             if not (min_spread_ticks <= spread <= max_spread_ticks):
                 continue
-            # Prioritize live trade velocity first, with healthy 2c-10c spreads
             score = trade_cnt * 10.0 - abs(spread - 400) / 100.0
-            candidates.append((score, ticker))
-            if len(candidates) >= max(8, max_tickers * 3):
+            candidates.append((score, ticker, event_key))
+            if len(candidates) >= max(10, max_tickers * 4):
                 break
 
-    candidates.sort(reverse=True)
-    return [t for _, t in candidates[: max(1, int(max_tickers))]]
+    return select_uncorrelated_tickers(
+        candidates,
+        max_tickers=max_tickers,
+        max_tickers_per_event=max_tickers_per_event,
+    )
 
 
 class ShadowMmSimulator:
     """Queue-priority shadow passive market-making simulator driven by real L2 books & trade prints."""
 
-    def __init__(self, tickers: list[str], config: KalshiShadowSimConfig | None = None) -> None:
+    def __init__(
+        self,
+        tickers: list[str],
+        config: KalshiShadowSimConfig | None = None,
+        *,
+        expiry_ms_by_ticker: Mapping[str, int] | None = None,
+    ) -> None:
         self.config = config or KalshiShadowSimConfig()
         self.tickers = list(tickers)
+        self.expiry_ms_by_ticker: dict[str, int] = dict(expiry_ms_by_ticker or {})
         mm_cfg = PassiveMmConfig(
             min_spread_ticks=self.config.min_spread_ticks,
             quote_size=self.config.quote_size,
@@ -254,6 +356,7 @@ class ShadowMmSimulator:
         self.public_trades_processed = 0
         self.quote_decisions = 0
         self.cancel_decisions = 0
+        self.expiry_cutoffs_triggered = 0
         self.shadow_orders_placed = 0
         self.shadow_orders_canceled = 0
         self.total_decision_ns = 0
@@ -314,6 +417,16 @@ class ShadowMmSimulator:
         self.shadow_orders_placed += 1
 
     def _evaluate_ticker(self, ticker: str, now_ms: int) -> None:
+        # Hard pre-expiry gamma-cliff guard: pull all resting quotes before settlement window
+        exp_ms = self.expiry_ms_by_ticker.get(ticker)
+        cutoff_ms = max(0, int(self.config.min_seconds_to_expiry)) * 1000
+        if exp_ms is not None and cutoff_ms > 0 and (exp_ms - now_ms) <= cutoff_ms:
+            self.cancel_decisions += 1
+            self.expiry_cutoffs_triggered += 1
+            self._cancel_side(ticker, "yes")
+            self._cancel_side(ticker, "no")
+            return
+
         t0 = time.perf_counter_ns()
         act = self.makers[ticker].on_book_update(
             self.books[ticker],
@@ -480,6 +593,7 @@ class ShadowMmSimulator:
             net_pnl_parabolic_maker_usd=round(realized + unrealized - parab_fees, 4),
             avg_markout_cents=pnl["avg_markout_cents"],
             avg_decision_latency_us=round(avg_us, 2),
+            expiry_cutoffs_triggered=self.expiry_cutoffs_triggered,
             net_yes_inventory=dict(pnl["net_yes_inventory"]),
             per_ticker_trades_seen=dict(self.per_ticker_trades_seen),
             fills=list(pnl["fills"]),
@@ -513,12 +627,15 @@ async def run_kalshi_production_shadow_sim(
             prefix=prefix,
             max_tickers=cfg.max_tickers,
             min_spread_ticks=cfg.min_spread_ticks,
+            min_seconds_to_expiry=cfg.min_seconds_to_expiry,
+            max_tickers_per_event=cfg.max_tickers_per_event,
         )
     )
     if not chosen_tickers:
         raise RuntimeError("No actively traded two-sided Kalshi production tickers found.")
 
-    sim = ShadowMmSimulator(chosen_tickers, cfg)
+    expiry_map = fetch_market_expiry_map(chosen_tickers, base_url=base_url)
+    sim = ShadowMmSimulator(chosen_tickers, cfg, expiry_ms_by_ticker=expiry_map)
     tape_path = Path(data_dir) / "kalshi_shadow_tape.jsonl"
     tape_path.parent.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []

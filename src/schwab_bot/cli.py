@@ -1291,6 +1291,8 @@ def _run_kalshi_shadow_sim(args: argparse.Namespace) -> int:
         cancel_jump_ticks=int(args.cancel_jump_ticks),
         penny_improve_min_spread_ticks=int(args.penny_improve_spread_ticks),
         quote_latency_ms=int(args.quote_latency_ms),
+        min_seconds_to_expiry=int(getattr(args, "min_expiry_sec", 300)),
+        max_tickers_per_event=int(getattr(args, "max_per_event", 1)),
         duration_sec=float(args.duration_sec),
         poll_interval_sec=float(args.poll_interval_sec),
         max_tickers=int(args.max_tickers),
@@ -1566,6 +1568,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_kshadow.add_argument("--cancel-jump-ticks", type=int, default=300)
     p_kshadow.add_argument("--penny-improve-spread-ticks", type=int, default=400)
     p_kshadow.add_argument("--quote-latency-ms", type=int, default=100)
+    p_kshadow.add_argument("--min-expiry-sec", type=int, default=300, help="Auto-skip/cancel quotes within N seconds of settlement")
+    p_kshadow.add_argument("--max-per-event", type=int, default=1, help="Max correlated tickers per underlying event")
     p_kshadow.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
