@@ -35,7 +35,12 @@ from schwab_bot.kalshi.engine import (
     PassiveMmConfig,
     kalshi_fee_ticks,
 )
-from schwab_bot.kalshi.scanner import DEFAULT_KALSHI_PUBLIC_BASE_URL, parse_rest_orderbook
+from schwab_bot.kalshi.scanner import (
+    DEFAULT_FINANCIAL_SERIES,
+    DEFAULT_KALSHI_PUBLIC_BASE_URL,
+    is_traditional_financial_ticker,
+    parse_rest_orderbook,
+)
 from schwab_bot.kalshi.ws_client import parse_kalshi_price_to_ticks
 
 
@@ -64,6 +69,7 @@ class KalshiShadowSimConfig:
     maker_fee_rate_bps: int = 0
     min_seconds_to_expiry: int = 300
     max_tickers_per_event: int = 1
+    financial_only: bool = True
     duration_sec: float = 60.0
     poll_interval_sec: float = 1.0
     max_tickers: int = 3
@@ -105,6 +111,9 @@ class KalshiShadowSimReport:
     net_pnl_parabolic_maker_usd: float
     avg_markout_cents: float | None
     avg_decision_latency_us: float
+    avg_markout_5s_cents: float | None = None
+    avg_markout_15s_cents: float | None = None
+    avg_markout_30s_cents: float | None = None
     expiry_cutoffs_triggered: int = 0
     net_yes_inventory: dict[str, int] = field(default_factory=dict)
     per_ticker_trades_seen: dict[str, int] = field(default_factory=dict)
@@ -236,10 +245,43 @@ def fetch_market_expiry_map(
     return out
 
 
+async def fetch_public_trades_paginated(
+    client: httpx.AsyncClient,
+    base_url: str,
+    ticker: str,
+    min_ts_sec: int,
+    *,
+    page_limit: int = 200,
+    max_pages: int = 5,
+) -> list[dict[str, Any]]:
+    """Fetch public Kalshi trades since `min_ts_sec` following cursor pagination so bursts are never truncated."""
+    base = base_url.rstrip("/")
+    all_trades: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(max(1, int(max_pages))):
+        params: dict[str, Any] = {
+            "ticker": ticker,
+            "min_ts": max(0, int(min_ts_sec)),
+            "limit": max(1, min(1000, int(page_limit))),
+        }
+        if cursor:
+            params["cursor"] = cursor
+        resp = await client.get(f"{base}/markets/trades", params=params)
+        resp.raise_for_status()
+        body = resp.json() or {}
+        batch = list(body.get("trades") or [])
+        all_trades.extend(batch)
+        cursor = body.get("cursor") or None
+        if not cursor or len(batch) < params["limit"]:
+            break
+    return all_trades
+
+
 def discover_hot_production_tickers(
     *,
     base_url: str = DEFAULT_KALSHI_PUBLIC_BASE_URL,
     prefix: str | None = None,
+    financial_only: bool = True,
     max_tickers: int = 3,
     min_spread_ticks: int = 200,
     max_spread_ticks: int = 2500,
@@ -248,12 +290,85 @@ def discover_hot_production_tickers(
     trades_sample_limit: int = 200,
     timeout_sec: float = 10.0,
 ) -> list[str]:
-    """Discover the most actively traded, uncorrelated, non-expiring Kalshi production tickers."""
+    """Discover the most actively traded, uncorrelated, non-expiring Kalshi production tickers.
+
+    Defaults to `financial_only=True` (strictly traditional financial markets: S&P 500,
+    Nasdaq-100, WTI Crude, G10 FX, and Fed Rates — never sports betting or crypto).
+    """
     pref = prefix.strip().upper() if prefix else ""
     now_ms = int(time.time() * 1000)
     min_exp_ms = max(0, int(min_seconds_to_expiry)) * 1000
 
     with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+        candidates: list[tuple[float, str, str]] = []
+
+        if financial_only and not pref:
+            # Query traditional financial series directly so overnight runs never drift into sports/crypto
+            raw_markets: list[dict[str, Any]] = []
+            for ser in DEFAULT_FINANCIAL_SERIES:
+                try:
+                    m_resp = client.get(
+                        f"{base_url.rstrip('/')}/markets",
+                        params={"series_ticker": ser, "status": "open", "limit": 100},
+                    )
+                    m_resp.raise_for_status()
+                    raw_markets.extend(list((m_resp.json() or {}).get("markets") or []))
+                except Exception:
+                    continue
+
+            scored_meta: list[tuple[float, dict[str, Any]]] = []
+            for m in raw_markets:
+                tk = str(m.get("ticker") or "").strip()
+                if not tk or not is_traditional_financial_ticker(tk):
+                    continue
+                exp_ms = extract_market_expiry_ms(m)
+                if exp_ms is not None and (exp_ms - now_ms) < min_exp_ms:
+                    continue
+                try:
+                    yb = float(m.get("yes_bid_dollars") or 0.0)
+                    ya = float(m.get("yes_ask_dollars") or 0.0)
+                    vol = float(m.get("volume_24h_fp") or m.get("volume_24h") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if not (0.05 <= yb < ya <= 0.95):
+                    continue
+                spread_ticks = int(round((ya - yb) * DOLLAR_TICKS))
+                if not (min_spread_ticks <= spread_ticks <= max_spread_ticks):
+                    continue
+                mid = 0.5 * (yb + ya)
+                # Prefer active 24h volume + near-ATM + tight spread
+                pre_score = vol * 0.05 + (100.0 if vol > 0 else 0.0) - abs(mid - 0.50) * 80.0 - abs(spread_ticks - 400) / 100.0
+                scored_meta.append((pre_score, m))
+
+            scored_meta.sort(key=lambda x: x[0], reverse=True)
+            for pre_score, meta in scored_meta[: max(12, max_tickers * 6)]:
+                ticker = str(meta.get("ticker") or "").strip()
+                event_key = str(meta.get("event_ticker") or ticker.rsplit("-", 1)[0])
+                try:
+                    ob_resp = client.get(f"{base_url.rstrip('/')}/markets/{ticker}/orderbook")
+                    ob_resp.raise_for_status()
+                    bk = parse_rest_orderbook(ticker, ob_resp.json() or {})
+                except Exception:
+                    continue
+                bid = bk.best_yes_bid()
+                ask = bk.best_yes_ask()
+                if bid is None or ask is None:
+                    continue
+                spread = ask[0] - bid[0]
+                if bid[0] < 500 or ask[0] > 9_500:
+                    continue
+                if not (min_spread_ticks <= spread <= max_spread_ticks):
+                    continue
+                candidates.append((pre_score, ticker, event_key))
+                if len(candidates) >= max(10, max_tickers * 4):
+                    break
+
+            return select_uncorrelated_tickers(
+                candidates,
+                max_tickers=max_tickers,
+                max_tickers_per_event=max_tickers_per_event,
+            )
+
         resp = client.get(
             f"{base_url.rstrip('/')}/markets/trades",
             params={"limit": max(20, min(1000, int(trades_sample_limit)))},
@@ -267,6 +382,8 @@ def discover_hot_production_tickers(
             if t is None:
                 continue
             if pref and not t.ticker.upper().startswith(pref):
+                continue
+            if financial_only and not pref and not is_traditional_financial_ticker(t.ticker):
                 continue
             counts[t.ticker] += 1
 
@@ -289,7 +406,6 @@ def discover_hot_production_tickers(
         except Exception:
             pass
 
-        candidates: list[tuple[float, str, str]] = []
         for ticker, trade_cnt in top_ranked:
             meta = meta_by_ticker.get(ticker, {})
             exp_ms = extract_market_expiry_ms(meta)
@@ -458,6 +574,9 @@ class ShadowMmSimulator:
             return
         self.books[ticker] = book
         self.book_snapshots_processed += 1
+        mid = self._book_mid_ticks(ticker)
+        if mid is not None:
+            self.tracker.record_mid_snapshot(ticker, now_ms, mid)
         self._evaluate_ticker(ticker, now_ms)
 
     def _record_shadow_fill(
@@ -592,6 +711,9 @@ class ShadowMmSimulator:
             fees_parabolic_maker_usd=parab_fees,
             net_pnl_parabolic_maker_usd=round(realized + unrealized - parab_fees, 4),
             avg_markout_cents=pnl["avg_markout_cents"],
+            avg_markout_5s_cents=pnl.get("avg_markout_5s_cents"),
+            avg_markout_15s_cents=pnl.get("avg_markout_15s_cents"),
+            avg_markout_30s_cents=pnl.get("avg_markout_30s_cents"),
             avg_decision_latency_us=round(avg_us, 2),
             expiry_cutoffs_triggered=self.expiry_cutoffs_triggered,
             net_yes_inventory=dict(pnl["net_yes_inventory"]),
@@ -625,6 +747,7 @@ async def run_kalshi_production_shadow_sim(
         else discover_hot_production_tickers(
             base_url=base_url,
             prefix=prefix,
+            financial_only=cfg.financial_only,
             max_tickers=cfg.max_tickers,
             min_spread_ticks=cfg.min_spread_ticks,
             min_seconds_to_expiry=cfg.min_seconds_to_expiry,
@@ -652,15 +775,19 @@ async def run_kalshi_production_shadow_sim(
 
                 async def _fetch_ticker(t: str) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]], str | None]:
                     try:
-                        ob_req = client.get(f"{base}/markets/{t}/orderbook")
-                        tr_req = client.get(
-                            f"{base}/markets/trades",
-                            params={"ticker": t, "min_ts": max(0, min_ts_sec - 2), "limit": 100},
+                        ob_resp, raw_trades = await asyncio.gather(
+                            client.get(f"{base}/markets/{t}/orderbook"),
+                            fetch_public_trades_paginated(
+                                client,
+                                base,
+                                t,
+                                min_ts_sec=max(0, min_ts_sec - 2),
+                                page_limit=200,
+                                max_pages=5,
+                            ),
                         )
-                        ob_resp, tr_resp = await asyncio.gather(ob_req, tr_req)
                         ob_resp.raise_for_status()
-                        tr_resp.raise_for_status()
-                        return t, ob_resp.json() or {}, list((tr_resp.json() or {}).get("trades") or []), None
+                        return t, ob_resp.json() or {}, raw_trades, None
                     except Exception as exc:
                         return t, None, [], f"{t}: {exc}"
 

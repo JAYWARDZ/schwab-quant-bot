@@ -1293,6 +1293,7 @@ def _run_kalshi_shadow_sim(args: argparse.Namespace) -> int:
         quote_latency_ms=int(args.quote_latency_ms),
         min_seconds_to_expiry=int(getattr(args, "min_expiry_sec", 300)),
         max_tickers_per_event=int(getattr(args, "max_per_event", 1)),
+        financial_only=not bool(getattr(args, "allow_non_financial", False)),
         duration_sec=float(args.duration_sec),
         poll_interval_sec=float(args.poll_interval_sec),
         max_tickers=int(args.max_tickers),
@@ -1319,13 +1320,15 @@ def _run_kalshi_shadow_sim(args: argparse.Namespace) -> int:
         return 1
 
     mk = f"{rep.avg_markout_cents:+.2f}c" if rep.avg_markout_cents is not None else "n/a"
+    mk5 = f"{rep.avg_markout_5s_cents:+.2f}c" if rep.avg_markout_5s_cents is not None else "n/a"
+    mk15 = f"{rep.avg_markout_15s_cents:+.2f}c" if rep.avg_markout_15s_cents is not None else "n/a"
     print(
         f"Kalshi Prod Shadow ({rep.mode}, {len(rep.tickers)} tickers, avg={rep.avg_decision_latency_us:.2f}us): "
         f"books={rep.book_snapshots_processed} | prod_trades={rep.public_trades_processed} | "
         f"fills={rep.fills_count} ({rep.volume_contracts} cts) | "
         f"net0c=${rep.net_pnl_0c_maker_usd:+.4f} | net1.75%=${rep.net_pnl_parabolic_maker_usd:+.4f} "
         f"(real=${rep.realized_pnl_usd:+.4f}, unreal=${rep.unrealized_pnl_usd:+.4f}, parabFee=${rep.fees_parabolic_maker_usd:.4f}) | "
-        f"markout={mk} | inv={rep.net_yes_inventory}"
+        f"markout(end/5s/15s)={mk}/{mk5}/{mk15} | inv={rep.net_yes_inventory}"
     )
     print(f"  Tickers: {rep.tickers} | Trades/ticker: {rep.per_ticker_trades_seen}")
     if rep.errors:
@@ -1335,23 +1338,34 @@ def _run_kalshi_shadow_sim(args: argparse.Namespace) -> int:
 
 def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
     import asyncio
-    from schwab_bot.kalshi import KalshiFvShadowConfig, run_kalshi_fair_value_shadow_sim
+    from schwab_bot.kalshi import (
+        DEFAULT_FV_FINANCIAL_SERIES,
+        KalshiFvShadowConfig,
+        run_kalshi_fair_value_shadow_sim,
+    )
 
     data_dir = Path(args.data_dir)
     series = tuple(s.strip().upper() for s in str(args.series).split(",") if s.strip())
+    spot_prod = str(args.spot_product).strip().upper() if getattr(args, "spot_product", None) else None
+    init_sig = float(args.initial_sigma) if getattr(args, "initial_sigma", None) is not None else None
     cfg = KalshiFvShadowConfig(
-        series=series or ("KXBTCD", "KXBTC15M"),
-        spot_product=str(args.spot_product).strip().upper(),
-        initial_sigma=float(args.initial_sigma),
+        series=series or DEFAULT_FV_FINANCIAL_SERIES,
+        spot_product=spot_prod,
+        initial_sigma=init_sig,
         half_edge_ticks=int(args.half_edge_ticks),
         quote_size=int(args.quote_size),
         max_abs_inventory=int(args.max_inventory),
         skew_ticks_per_contract=int(args.skew_ticks),
+        quadratic_skew_ticks=int(getattr(args, "quad_skew_ticks", 15)),
+        gamma_widen_horizon_sec=float(getattr(args, "gamma_horizon_sec", 1800.0)),
+        max_gamma_extra_edge_ticks=int(getattr(args, "max_gamma_extra_edge", 150)),
+        basis_ewma_alpha=float(getattr(args, "basis_alpha", 0.15)),
         quote_latency_ms=int(args.quote_latency_ms),
         min_seconds_to_expiry=int(args.min_expiry_sec),
         max_tickers=int(args.max_tickers),
         duration_sec=float(args.duration_sec),
         poll_interval_sec=float(args.poll_interval_sec),
+        spot_poll_interval_sec=float(getattr(args, "spot_poll_interval_sec", 0.5)),
     )
     try:
         rep = asyncio.run(run_kalshi_fair_value_shadow_sim(data_dir=data_dir, config=cfg))
@@ -1360,16 +1374,19 @@ def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
         return 1
 
     mk = f"{rep.avg_markout_cents:+.2f}c" if rep.avg_markout_cents is not None else "n/a"
+    mk5 = f"{rep.avg_markout_5s_cents:+.2f}c" if rep.avg_markout_5s_cents is not None else "n/a"
+    mk15 = f"{rep.avg_markout_15s_cents:+.2f}c" if rep.avg_markout_15s_cents is not None else "n/a"
     print(
-        f"Kalshi Black-Scholes FV Shadow ({rep.spot_product} ${rep.spot_start_usd:,.2f}->${rep.spot_end_usd:,.2f}, "
+        f"Kalshi Black-Scholes FV Shadow ({rep.spot_product} {rep.spot_start_usd:,.4f}->{rep.spot_end_usd:,.4f}, "
         f"{len(rep.tickers)} brackets, avg={rep.avg_decision_latency_us:.2f}us): "
         f"books={rep.book_snapshots_processed} | trades={rep.public_trades_processed} | "
         f"fills={rep.fills_count} ({rep.volume_contracts} cts) | "
         f"net0c=${rep.net_pnl_0c_maker_usd:+.4f} | net1.75%=${rep.net_pnl_parabolic_maker_usd:+.4f} "
         f"(real=${rep.realized_pnl_usd:+.4f}, unreal=${rep.unrealized_pnl_usd:+.4f}, parabFee=${rep.fees_parabolic_maker_usd:.4f}) | "
-        f"markout={mk} | inv={rep.net_yes_inventory}"
+        f"markout(end/5s/15s)={mk}/{mk5}/{mk15} | inv={rep.net_yes_inventory}"
     )
-    print(f"  Calibrated IV: {rep.calibrated_sigma_by_ticker}")
+    print(f"  Underlyings: {rep.spot_by_symbol}")
+    print(f"  Calibrated IV: {rep.calibrated_sigma_by_ticker} | Basis(c): {rep.basis_offset_cents_by_ticker}")
     print(f"  Last FV vs Mid (c): {rep.last_fv_vs_mid_cents}")
     if rep.errors:
         print(f"  Warnings ({len(rep.errors)}): {rep.errors[:3]}")
@@ -1564,8 +1581,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_kalshi.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
     p_kscan = sub.add_parser("kalshi-scan", help="Read-only live scan of public Kalshi L2 order books and bracket arbs")
-    p_kscan.add_argument("--series", default=None, help="Optional Kalshi series ticker filter (e.g. KXFED, KXBTC, KXINX)")
-    p_kscan.add_argument("--financial", action="store_true", help="Scan short-dated financial series (KXINX, KXNASDAQ100, KXBTC, KXETH)")
+    p_kscan.add_argument("--series", default=None, help="Optional Kalshi series ticker filter (e.g. KXINXU, KXNASDAQ100, KXWTI, KXFED)")
+    p_kscan.add_argument("--financial", action="store_true", help="Scan traditional financial series (KXINXU, KXINX, KXNASDAQ100, KXWTI, KXEURUSD, KXFED)")
     p_kscan.add_argument("--max-days", type=float, default=14.0, help="Max days to contract expiry")
     p_kscan.add_argument("--max-events", type=int, default=12)
     p_kscan.add_argument("--max-markets-per-event", type=int, default=10)
@@ -1597,10 +1614,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_kshadow = sub.add_parser(
         "kalshi-shadow-sim",
-        help="Read-only Kalshi production-tape recorder & queue-priority passive MM simulator ($0 risk)",
+        help="Read-only Kalshi production-tape recorder & passive MM simulator (traditional financial markets by default, $0 risk)",
     )
-    p_kshadow.add_argument("--tickers", default=None, help="Comma-separated production tickers (auto-discovers hottest if omitted)")
-    p_kshadow.add_argument("--prefix", default=None, help="Optional ticker prefix filter (e.g. KXBTC, KXGOLD, KXINX, KXNBA)")
+    p_kshadow.add_argument("--tickers", default=None, help="Comma-separated production tickers (auto-discovers liquid financial markets if omitted)")
+    p_kshadow.add_argument("--prefix", default=None, help="Optional ticker prefix filter (e.g. KXINXU, KXNASDAQ100, KXWTI, KXEURUSD, KXFED)")
+    p_kshadow.add_argument("--allow-non-financial", action="store_true", help="Allow non-financial categories during auto-discovery (disabled by default)")
     p_kshadow.add_argument("--replay-tape", default=None, help="Optional path to recorded kalshi_shadow_tape.jsonl for offline replay")
     p_kshadow.add_argument("--duration-sec", type=float, default=60.0)
     p_kshadow.add_argument("--poll-interval-sec", type=float, default=1.0)
@@ -1617,20 +1635,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_kfv = sub.add_parser(
         "kalshi-fv-sim",
-        help="Read-only Black-Scholes N(d2) fair-value shadow quoter (Coinbase spot -> Kalshi brackets, $0 risk)",
+        help="Read-only Black-Scholes N(d2) + Basis-EWMA fair-value shadow quoter on Traditional Financials ($0 risk)",
     )
-    p_kfv.add_argument("--series", default="KXBTCD,KXBTC15M", help="Comma-separated Kalshi crypto series")
-    p_kfv.add_argument("--spot-product", default="BTC-USD", help="Coinbase spot product (BTC-USD, ETH-USD, SOL-USD)")
-    p_kfv.add_argument("--initial-sigma", type=float, default=0.55)
-    p_kfv.add_argument("--half-edge-ticks", type=int, default=100)
+    p_kfv.add_argument(
+        "--series",
+        default="KXINXU,KXINX,KXNASDAQ100U,KXNASDAQ100,KXWTI,KXEURUSD,KXUSDJPY",
+        help="Comma-separated Kalshi traditional financial series",
+    )
+    p_kfv.add_argument("--spot-product", default=None, help="Optional underlying override (auto-mapped per series: ES=F, NQ=F, CL=F, EURUSD=X)")
+    p_kfv.add_argument("--initial-sigma", type=float, default=None, help="Optional initial IV override (auto-mapped per asset class)")
+    p_kfv.add_argument("--half-edge-ticks", type=int, default=150)
     p_kfv.add_argument("--quote-size", type=int, default=2)
     p_kfv.add_argument("--max-inventory", type=int, default=6)
     p_kfv.add_argument("--skew-ticks", type=int, default=50)
+    p_kfv.add_argument("--quad-skew-ticks", type=int, default=15, help="Quadratic inventory skew ticks*inv^2 to aggressively flatten near cap")
+    p_kfv.add_argument("--gamma-horizon-sec", type=float, default=1800.0, help="Widen half-edge inside N seconds of expiry")
+    p_kfv.add_argument("--max-gamma-extra-edge", type=int, default=150, help="Max extra half-edge ticks right before expiry cutoff")
+    p_kfv.add_argument("--basis-alpha", type=float, default=0.15, help="EWMA alpha for futures-to-settlement-index basis offset")
     p_kfv.add_argument("--quote-latency-ms", type=int, default=100)
-    p_kfv.add_argument("--min-expiry-sec", type=int, default=180)
+    p_kfv.add_argument("--min-expiry-sec", type=int, default=300)
     p_kfv.add_argument("--max-tickers", type=int, default=3)
     p_kfv.add_argument("--duration-sec", type=float, default=120.0)
     p_kfv.add_argument("--poll-interval-sec", type=float, default=1.0)
+    p_kfv.add_argument("--spot-poll-interval-sec", type=float, default=0.5)
     p_kfv.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")

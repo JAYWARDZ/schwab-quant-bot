@@ -31,7 +31,12 @@ from schwab_bot.kalshi.engine import (
     PassiveMarketMaker,
     PassiveMmConfig,
 )
-from schwab_bot.kalshi.scanner import DEFAULT_KALSHI_DEMO_BASE_URL, parse_rest_orderbook
+from schwab_bot.kalshi.scanner import (
+    DEFAULT_FINANCIAL_SERIES,
+    DEFAULT_KALSHI_DEMO_BASE_URL,
+    is_traditional_financial_ticker,
+    parse_rest_orderbook,
+)
 from schwab_bot.kalshi.ws_client import (
     KalshiWsConfig,
     apply_kalshi_ws_message,
@@ -173,12 +178,32 @@ def parse_kalshi_fill_payload(raw_msg: Mapping[str, Any]) -> KalshiFillRecord | 
 
 
 class KalshiInventoryTracker:
-    """Real-time YES-space inventory, realized/unrealized P&L, and adverse-selection markout tracker."""
+    """Real-time YES-space inventory, realized/unrealized P&L, and fixed-horizon markout tracker."""
 
     def __init__(self) -> None:
         self._states: dict[str, _TickerInventoryState] = {}
         self._seen_trade_ids: set[str] = set()
         self.fills: list[KalshiFillRecord] = []
+        self._mid_history: dict[str, list[tuple[int, int]]] = {}
+
+    def record_mid_snapshot(self, ticker: str, ts_ms: int, mid_ticks: int) -> None:
+        """Record a chronological mid-price observation for fixed-horizon markout attribution."""
+        hist = self._mid_history.setdefault(ticker, [])
+        if hist and hist[-1][0] == ts_ms:
+            hist[-1] = (ts_ms, int(mid_ticks))
+        else:
+            hist.append((int(ts_ms), int(mid_ticks)))
+            if len(hist) > 10_000:
+                del hist[:2_000]
+
+    def _mid_at_or_after(self, ticker: str, target_ts_ms: int) -> int | None:
+        hist = self._mid_history.get(ticker)
+        if not hist:
+            return None
+        for ts_ms, mid in hist:
+            if ts_ms >= target_ts_ms:
+                return mid
+        return None
 
     def net_yes_inventory(self, ticker: str) -> int:
         st = self._states.get(ticker)
@@ -256,16 +281,29 @@ class KalshiInventoryTracker:
 
         markout_weighted_sum = 0.0
         markout_weight = 0
+        horizon_ms = ((5, 5_000), (15, 15_000), (30, 30_000))
+        horizon_sums: dict[int, float] = {h: 0.0 for h, _ in horizon_ms}
+        horizon_weights: dict[int, int] = {h: 0 for h, _ in horizon_ms}
         fill_dicts: list[dict[str, Any]] = []
         for f in self.fills:
+            sign = 1 if f.delta_yes > 0 else -1
             mark_mid = mids.get(f.ticker, f.mid_at_fill_ticks)
             markout_c: float | None = None
             if mark_mid is not None:
-                sign = 1 if f.delta_yes > 0 else -1
                 mk_ticks = sign * (mark_mid - f.yes_price_ticks)
                 markout_c = round(mk_ticks / PENNY_TICKS, 2)
                 markout_weighted_sum += mk_ticks * f.count
                 markout_weight += f.count
+            fill_horizons: dict[str, float | None] = {}
+            for sec, delta_ms in horizon_ms:
+                h_mid = self._mid_at_or_after(f.ticker, f.ts_ms + delta_ms)
+                if h_mid is not None:
+                    h_ticks = sign * (h_mid - f.yes_price_ticks)
+                    fill_horizons[f"markout_{sec}s_cents"] = round(h_ticks / PENNY_TICKS, 2)
+                    horizon_sums[sec] += h_ticks * f.count
+                    horizon_weights[sec] += f.count
+                else:
+                    fill_horizons[f"markout_{sec}s_cents"] = None
             fill_dicts.append(
                 {
                     "trade_id": f.trade_id,
@@ -279,6 +317,7 @@ class KalshiInventoryTracker:
                     "fee_usd": round(f.fee_usd, 6),
                     "is_taker": f.is_taker,
                     "markout_cents": markout_c,
+                    **fill_horizons,
                 }
             )
 
@@ -287,6 +326,14 @@ class KalshiInventoryTracker:
             if markout_weight > 0
             else None
         )
+        avg_h = {
+            sec: (
+                round((horizon_sums[sec] / horizon_weights[sec]) / PENNY_TICKS, 2)
+                if horizon_weights[sec] > 0
+                else None
+            )
+            for sec, _ in horizon_ms
+        }
         net_pnl = realized_total + unrealized_total - fees_total
         return {
             "fills_count": fills_total,
@@ -296,6 +343,9 @@ class KalshiInventoryTracker:
             "fees_paid_usd": round(fees_total, 4),
             "net_pnl_usd": round(net_pnl, 4),
             "avg_markout_cents": avg_markout_c,
+            "avg_markout_5s_cents": avg_h[5],
+            "avg_markout_15s_cents": avg_h[15],
+            "avg_markout_30s_cents": avg_h[30],
             "net_yes_inventory": inv_by_ticker,
             "fills": fill_dicts[-50:],
         }
@@ -414,6 +464,7 @@ def discover_active_demo_tickers(
     *,
     base_url: str = DEFAULT_KALSHI_DEMO_BASE_URL,
     series_ticker: str | None = None,
+    financial_only: bool = True,
     max_tickers: int = 2,
     min_spread_cents: float = 2.0,
     max_spread_cents: float = 35.0,
@@ -422,54 +473,79 @@ def discover_active_demo_tickers(
     max_pages: int = 15,
     timeout_sec: float = 10.0,
 ) -> list[str]:
-    """Find actively quoted, uncorrelated, non-expiring Kalshi Demo tickers sorted by spread quality."""
+    """Find actively quoted, uncorrelated, non-expiring Kalshi Demo tickers (traditional financials by default)."""
     from schwab_bot.kalshi.shadow_sim import extract_market_expiry_ms, select_uncorrelated_tickers
 
     scored: list[tuple[float, str, str]] = []
     target_candidates = max(10, int(max_tickers) * 5)
     now_ms = int(time.time() * 1000)
     min_exp_ms = max(0, int(min_seconds_to_expiry)) * 1000
-    cursor: str | None = None
-    with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
-        for _ in range(max(1, int(max_pages))):
-            params: dict[str, Any] = {
-                "status": "open",
-                "mve_filter": "exclude",
-                "limit": 200,
-            }
-            if series_ticker:
-                params["series_ticker"] = series_ticker.strip().upper()
-            if cursor:
-                params["cursor"] = cursor
-            resp = client.get(f"{base_url.rstrip('/')}/markets", params=params)
-            resp.raise_for_status()
-            body = resp.json() or {}
-            page_items = list(body.get("markets") or [])
-            for m in page_items:
-                ticker = str(m.get("ticker", "")).strip()
-                if not ticker:
-                    continue
-                exp_ms = extract_market_expiry_ms(m)
-                if exp_ms is not None and (exp_ms - now_ms) < min_exp_ms:
-                    continue
-                try:
-                    yb = float(m.get("yes_bid_dollars") or 0.0)
-                    ya = float(m.get("yes_ask_dollars") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-                if yb <= 0.02 or ya >= 0.98 or ya <= yb:
-                    continue
-                spread_c = (ya - yb) * 100.0
-                if not (min_spread_cents <= spread_c <= max_spread_cents):
-                    continue
-                mid = (yb + ya) / 2.0
-                score = 100.0 - abs(spread_c - 4.0) * 3.0 - abs(mid - 0.50) * 40.0
-                event_key = str(m.get("event_ticker") or ticker.rsplit("-", 1)[0])
-                scored.append((score, ticker, event_key))
 
-            cursor = body.get("cursor") or None
-            if not cursor or not page_items or len(scored) >= target_candidates:
-                break
+    def _ingest_markets(page_items: list[Mapping[str, Any]], *, enforce_financial: bool) -> None:
+        for m in page_items:
+            ticker = str(m.get("ticker", "")).strip()
+            if not ticker:
+                continue
+            if enforce_financial and not is_traditional_financial_ticker(ticker):
+                continue
+            exp_ms = extract_market_expiry_ms(m)
+            if exp_ms is not None and (exp_ms - now_ms) < min_exp_ms:
+                continue
+            try:
+                yb = float(m.get("yes_bid_dollars") or 0.0)
+                ya = float(m.get("yes_ask_dollars") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if yb <= 0.02 or ya >= 0.98 or ya <= yb:
+                continue
+            spread_c = (ya - yb) * 100.0
+            if not (min_spread_cents <= spread_c <= max_spread_cents):
+                continue
+            mid = (yb + ya) / 2.0
+            score = 100.0 - abs(spread_c - 4.0) * 3.0 - abs(mid - 0.50) * 40.0
+            event_key = str(m.get("event_ticker") or ticker.rsplit("-", 1)[0])
+            scored.append((score, ticker, event_key))
+
+    with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+        if series_ticker:
+            series_list: tuple[str, ...] = (series_ticker.strip().upper(),)
+        elif financial_only:
+            series_list = DEFAULT_FINANCIAL_SERIES
+        else:
+            series_list = ()
+
+        if series_list:
+            for ser in series_list:
+                try:
+                    resp = client.get(
+                        f"{base_url.rstrip('/')}/markets",
+                        params={"status": "open", "series_ticker": ser, "limit": 200},
+                    )
+                    resp.raise_for_status()
+                    body = resp.json() or {}
+                    _ingest_markets(list(body.get("markets") or []), enforce_financial=False)
+                except Exception:
+                    continue
+                if len(scored) >= target_candidates:
+                    break
+        else:
+            cursor: str | None = None
+            for _ in range(max(1, int(max_pages))):
+                params: dict[str, Any] = {
+                    "status": "open",
+                    "mve_filter": "exclude",
+                    "limit": 200,
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                resp = client.get(f"{base_url.rstrip('/')}/markets", params=params)
+                resp.raise_for_status()
+                body = resp.json() or {}
+                page_items = list(body.get("markets") or [])
+                _ingest_markets(page_items, enforce_financial=financial_only)
+                cursor = body.get("cursor") or None
+                if not cursor or not page_items or len(scored) >= target_candidates:
+                    break
 
     return select_uncorrelated_tickers(
         scored,

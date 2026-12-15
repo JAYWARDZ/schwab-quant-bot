@@ -1,10 +1,18 @@
-"""Black-Scholes digital-option fair-value quoter & live Coinbase->Kalshi shadow simulator.
+"""Black-Scholes digital-option fair-value quoter & live Traditional Financials shadow simulator.
 
 1:1 Python twin of `rust/schwab_core/src/kalshi.rs` (`black_scholes_digital_prob`,
-`black_scholes_digital_fair_ticks`, `implied_vol_digital`, and `FairValueMarketMaker`).
-Streams real-time public underlying spot prices (Coinbase Exchange `BTC-USD` / `ETH-USD` /
-`SOL-USD`, zero API key) to price Kalshi financial/crypto brackets continuously via N(d2),
-calibrate implied volatility with an EWMA anchor, and quote passively around live fair value.
+`black_scholes_digital_fair_ticks`, `implied_vol_digital`, `EwmaBasisAnchor`, and
+`FairValueMarketMaker`).
+
+Targets regulated traditional financial brackets on Kalshi by default:
+- Equity Indices: S&P 500 (`KXINXU`, `KXINX`, `KXINXY`) via E-mini S&P Futures (`ES=F`) + `^GSPC`
+- Tech Indices: Nasdaq-100 (`KXNASDAQ100U`, `KXNASDAQ100`) via E-mini Nasdaq Futures (`NQ=F`) + `^NDX`
+- Commodities: WTI Crude (`KXWTI`) via `CL=F`
+- G10 FX: EUR/USD (`KXEURUSD`), USD/JPY (`KXUSDJPY`) via `EURUSD=X`, `USDJPY=X`
+
+Calibrates implied volatility (`EwmaImpliedVolAnchor`) AND futures-to-settlement-index basis
+(`EwmaBasisAnchor`) so live underlying spot deltas move passive quotes immediately without
+fighting static settlement-index basis. Zero sports betting, zero crypto by default.
 """
 
 from __future__ import annotations
@@ -23,23 +31,88 @@ import httpx
 
 from schwab_bot.engine.ticks import DOLLAR_TICKS, PENNY_TICKS
 from schwab_bot.kalshi.engine import (
-    KALSHI_MAKER_FEE_RATE_BPS,
     MAX_CONTRACT_TICKS,
     MIN_CONTRACT_TICKS,
     KalshiL2Book,
     MmQuoteAction,
-    kalshi_fee_ticks,
 )
-from schwab_bot.kalshi.scanner import DEFAULT_KALSHI_PUBLIC_BASE_URL, parse_rest_orderbook
+from schwab_bot.kalshi.scanner import (
+    DEFAULT_KALSHI_PUBLIC_BASE_URL,
+    parse_rest_orderbook,
+)
 from schwab_bot.kalshi.shadow_sim import (
-    KalshiPublicTrade,
+    KalshiShadowSimConfig,
     ShadowMmSimulator,
     extract_market_expiry_ms,
+    fetch_public_trades_paginated,
     parse_public_trade,
+    select_uncorrelated_tickers,
 )
 
 SECONDS_PER_YEAR: float = 31_557_600.0
+DEFAULT_YAHOO_CHART_BASE_URL = "https://query1.finance.yahoo.com/v8/finance/chart"
 DEFAULT_COINBASE_BASE_URL = "https://api.exchange.coinbase.com"
+
+# Default Kalshi traditional financial series with numeric Black-Scholes strikes
+DEFAULT_FV_FINANCIAL_SERIES: tuple[str, ...] = (
+    "KXINXU",
+    "KXINX",
+    "KXNASDAQ100U",
+    "KXNASDAQ100",
+    "KXWTI",
+    "KXEURUSD",
+    "KXUSDJPY",
+)
+
+
+@dataclass(frozen=True)
+class UnderlyingFeedSpec:
+    """Maps a Kalshi financial series to its live traditional underlying feed and prior IV."""
+
+    spot_symbol: str
+    cash_reference_symbol: str | None
+    initial_sigma: float
+    spot_source: Literal["yahoo", "coinbase"] = "yahoo"
+
+
+# Live 23h/day traditional futures & FX underlying mappings (zero API key required via Yahoo v8)
+TRADITIONAL_SERIES_UNDERLYINGS: dict[str, UnderlyingFeedSpec] = {
+    "KXINXU": UnderlyingFeedSpec("ES=F", "^GSPC", 0.16, "yahoo"),
+    "KXINX": UnderlyingFeedSpec("ES=F", "^GSPC", 0.16, "yahoo"),
+    "KXINXY": UnderlyingFeedSpec("ES=F", "^GSPC", 0.16, "yahoo"),
+    "KXNASDAQ100U": UnderlyingFeedSpec("NQ=F", "^NDX", 0.22, "yahoo"),
+    "KXNASDAQ100": UnderlyingFeedSpec("NQ=F", "^NDX", 0.22, "yahoo"),
+    "KXWTI": UnderlyingFeedSpec("CL=F", None, 0.35, "yahoo"),
+    "KXGOLD": UnderlyingFeedSpec("GC=F", None, 0.16, "yahoo"),
+    "KXEURUSD": UnderlyingFeedSpec("EURUSD=X", None, 0.08, "yahoo"),
+    "KXEURUSDW": UnderlyingFeedSpec("EURUSD=X", None, 0.08, "yahoo"),
+    "KXUSDJPY": UnderlyingFeedSpec("USDJPY=X", None, 0.10, "yahoo"),
+    "KXGBPUSD": UnderlyingFeedSpec("GBPUSD=X", None, 0.09, "yahoo"),
+    "KXGBPUSD15M": UnderlyingFeedSpec("GBPUSD=X", None, 0.09, "yahoo"),
+}
+
+
+def resolve_underlying_spec(
+    series_ticker: str,
+    *,
+    override_spot_product: str | None = None,
+    override_initial_sigma: float | None = None,
+) -> UnderlyingFeedSpec:
+    """Resolve the underlying spot feed spec for a Kalshi series (traditional financials first)."""
+    ser = series_ticker.strip().upper()
+    base = TRADITIONAL_SERIES_UNDERLYINGS.get(ser)
+    if base is not None:
+        sym = override_spot_product.strip().upper() if override_spot_product else base.spot_symbol
+        sigma = float(override_initial_sigma) if override_initial_sigma is not None else base.initial_sigma
+        src: Literal["yahoo", "coinbase"] = "coinbase" if sym.endswith("-USD") else base.spot_source
+        cash_ref = base.cash_reference_symbol if sym == base.spot_symbol else None
+        return UnderlyingFeedSpec(sym, cash_ref, sigma, src)
+
+    # Fallback only if caller explicitly passes a custom series + spot product
+    sym = (override_spot_product or "ES=F").strip().upper()
+    src = "coinbase" if sym.endswith("-USD") else "yahoo"
+    sigma = float(override_initial_sigma) if override_initial_sigma is not None else 0.20
+    return UnderlyingFeedSpec(sym, None, sigma, src)
 
 
 @dataclass(frozen=True)
@@ -138,7 +211,7 @@ def implied_vol_digital(
     if abs(math.log(spot / k)) < 1e-4:
         return None
 
-    lo, hi = 0.05, 3.00
+    lo, hi = 0.03, 3.00
     f_lo = black_scholes_digital_prob(spot, strike, lo, seconds_to_expiry, rate) - market_prob
     f_hi = black_scholes_digital_prob(spot, strike, hi, seconds_to_expiry, rate) - market_prob
     if f_lo * f_hi > 0.0:
@@ -160,10 +233,10 @@ class EwmaImpliedVolAnchor:
 
     def __init__(
         self,
-        initial_sigma: float = 0.55,
+        initial_sigma: float = 0.20,
         *,
         alpha: float = 0.08,
-        min_sigma: float = 0.15,
+        min_sigma: float = 0.04,
         max_sigma: float = 2.25,
     ) -> None:
         self.sigma = float(initial_sigma)
@@ -198,9 +271,50 @@ class EwmaImpliedVolAnchor:
         return self.sigma
 
 
+class EwmaBasisAnchor:
+    """1:1 Python twin of Rust `EwmaBasisAnchor`.
+
+    Tracks the slow EWMA tick offset between Kalshi's settlement-index mid and raw
+    Black-Scholes `N(d2)` (e.g., E-mini futures carry or reference-index basis).
+    Applying `adjusted_fv = raw_fv + bias_ticks` eliminates systematic directional
+    quoting bias while passing 100% of instant spot moves straight through to quotes.
+    """
+
+    def __init__(
+        self,
+        *,
+        alpha: float = 0.15,
+        max_abs_bias_ticks: int = 600,
+    ) -> None:
+        self.alpha = max(0.0, min(1.0, float(alpha)))
+        self.max_abs_bias_ticks = max(0, int(max_abs_bias_ticks))
+        self.bias_ticks: float = 0.0
+        self.updates: int = 0
+
+    def update(self, raw_fv_ticks: int, market_mid_ticks: int) -> float:
+        """Update basis offset using a fresh Kalshi book mid and return current bias_ticks."""
+        err = float(
+            max(
+                -self.max_abs_bias_ticks,
+                min(self.max_abs_bias_ticks, int(market_mid_ticks) - int(raw_fv_ticks)),
+            )
+        )
+        if self.updates == 0:
+            self.bias_ticks = err
+        else:
+            self.bias_ticks = (1.0 - self.alpha) * self.bias_ticks + self.alpha * err
+        self.updates += 1
+        return self.bias_ticks
+
+    def adjusted_fair_ticks(self, raw_fv_ticks: int) -> int:
+        """Return basis-adjusted fair value clamped to Kalshi's valid contract tick grid."""
+        adj = int(raw_fv_ticks) + int(round(self.bias_ticks))
+        return max(MIN_CONTRACT_TICKS, min(MAX_CONTRACT_TICKS, adj))
+
+
 @dataclass(frozen=True)
 class FairValueMmConfig:
-    """1:1 Python twin of Rust `FairValueMmConfig`."""
+    """1:1 Python twin of Rust `FairValueMmConfig` with gamma-aware widening & quadratic skew."""
 
     half_edge_ticks: int = 150
     tick_step: int = 100
@@ -208,6 +322,9 @@ class FairValueMmConfig:
     max_abs_inventory: int = 6
     skew_ticks_per_contract: int = 50
     max_fv_divergence_ticks: int = 1500
+    gamma_widen_horizon_sec: float = 1800.0
+    max_gamma_extra_edge_ticks: int = 150
+    quadratic_skew_ticks: int = 15
 
 
 class FairValueMarketMaker:
@@ -216,11 +333,36 @@ class FairValueMarketMaker:
     def __init__(self, config: FairValueMmConfig | None = None) -> None:
         self.config = config or FairValueMmConfig()
 
+    def effective_half_edge_ticks(self, seconds_to_expiry: float | None = None) -> int:
+        """Widen passive half-edge linearly inside `gamma_widen_horizon_sec` of settlement."""
+        base = max(0, int(self.config.half_edge_ticks))
+        if (
+            seconds_to_expiry is None
+            or self.config.gamma_widen_horizon_sec <= 0.0
+            or self.config.max_gamma_extra_edge_ticks <= 0
+        ):
+            return base
+        sec = max(0.0, float(seconds_to_expiry))
+        if sec >= self.config.gamma_widen_horizon_sec:
+            return base
+        frac = 1.0 - (sec / self.config.gamma_widen_horizon_sec)
+        extra = int(round(frac * self.config.max_gamma_extra_edge_ticks))
+        return base + max(0, extra)
+
+    def effective_skew_ticks(self, net_yes_inventory: int) -> int:
+        """Linear + quadratic inventory skew so quotes flatten aggressively near inventory caps."""
+        inv = int(net_yes_inventory)
+        linear = inv * int(self.config.skew_ticks_per_contract)
+        quad_mag = abs(inv) * abs(inv) * max(0, int(self.config.quadratic_skew_ticks))
+        quad = quad_mag if inv > 0 else (-quad_mag if inv < 0 else 0)
+        return linear + quad
+
     def quote_around_fair_value(
         self,
         book: KalshiL2Book,
         fair_value_ticks: int,
         net_yes_inventory: int,
+        seconds_to_expiry: float | None = None,
     ) -> MmQuoteAction:
         best_bid_pair = book.best_yes_bid()
         best_ask_pair = book.best_yes_ask()
@@ -239,16 +381,17 @@ class FairValueMarketMaker:
             )
 
         step = max(1, self.config.tick_step)
-        skew = net_yes_inventory * self.config.skew_ticks_per_contract
+        half_edge = self.effective_half_edge_ticks(seconds_to_expiry)
+        skew = self.effective_skew_ticks(net_yes_inventory)
         reservation = fair_value_ticks - skew
 
-        target_yes_bid = min(best_ask - step, reservation - self.config.half_edge_ticks)
+        target_yes_bid = min(best_ask - step, reservation - half_edge)
         snapped_yes_bid = max(
             MIN_CONTRACT_TICKS,
             min(max(MIN_CONTRACT_TICKS, best_ask - step), (target_yes_bid // step) * step),
         )
 
-        target_yes_ask = max(best_bid + step, reservation + self.config.half_edge_ticks)
+        target_yes_ask = max(best_bid + step, reservation + half_edge)
         snapped_yes_ask = min(
             MAX_CONTRACT_TICKS,
             max(
@@ -259,16 +402,24 @@ class FairValueMarketMaker:
 
         no_bid_ticks = max(MIN_CONTRACT_TICKS, min(MAX_CONTRACT_TICKS, DOLLAR_TICKS - snapped_yes_ask))
 
+        # Allow strictly passive inventory-flattening quotes up to reservation when holding opposite inventory
         can_buy_yes = (
             net_yes_inventory < self.config.max_abs_inventory
             and snapped_yes_bid < best_ask
-            and snapped_yes_bid < fair_value_ticks
+            and (
+                snapped_yes_bid < fair_value_ticks
+                or (net_yes_inventory < 0 and snapped_yes_bid <= reservation)
+            )
         )
+        yes_ask_from_no = DOLLAR_TICKS - no_bid_ticks
         can_buy_no = (
             net_yes_inventory > -self.config.max_abs_inventory
-            and (DOLLAR_TICKS - no_bid_ticks) > best_bid
-            and (DOLLAR_TICKS - no_bid_ticks) > fair_value_ticks
-            and (snapped_yes_bid + no_bid_ticks) < DOLLAR_TICKS
+            and yes_ask_from_no > best_bid
+            and (
+                yes_ask_from_no > fair_value_ticks
+                or (net_yes_inventory > 0 and yes_ask_from_no >= reservation)
+            )
+            and (not can_buy_yes or (snapped_yes_bid + no_bid_ticks) < DOLLAR_TICKS)
         )
         if not can_buy_yes and not can_buy_no:
             return MmQuoteAction(action="CANCEL_ALL", reason="fv_edge_or_inventory_guard")
@@ -284,7 +435,7 @@ class FairValueMarketMaker:
 
 @dataclass(frozen=True)
 class KalshiFairValueBracket:
-    """Resolved Kalshi crypto/financial bracket ready for Black-Scholes quoting."""
+    """Resolved Kalshi traditional financial bracket ready for Black-Scholes quoting."""
 
     ticker: str
     series_ticker: str
@@ -292,24 +443,34 @@ class KalshiFairValueBracket:
     strike: StrikeSpec
     expiry_ms: int
     tick_step: int = 100
+    cash_reference_symbol: str | None = None
+    initial_sigma: float = 0.16
+    spot_source: Literal["yahoo", "coinbase"] = "yahoo"
 
 
 @dataclass(frozen=True)
 class KalshiFvShadowConfig:
-    """Configuration for live Coinbase-spot + Kalshi Black-Scholes shadow simulation."""
+    """Configuration for live Traditional Financials Black-Scholes shadow simulation."""
 
-    series: tuple[str, ...] = ("KXBTCD", "KXBTC15M")
-    spot_product: str = "BTC-USD"
-    initial_sigma: float = 0.55
-    half_edge_ticks: int = 100
+    series: tuple[str, ...] = DEFAULT_FV_FINANCIAL_SERIES
+    spot_product: str | None = None  # Auto-resolved per series (ES=F, NQ=F, CL=F, EURUSD=X, USDJPY=X)
+    initial_sigma: float | None = None  # Auto-resolved per series when None
+    half_edge_ticks: int = 150
     quote_size: int = 2
     max_abs_inventory: int = 6
     skew_ticks_per_contract: int = 50
+    quadratic_skew_ticks: int = 15
+    gamma_widen_horizon_sec: float = 1800.0
+    max_gamma_extra_edge_ticks: int = 150
+    basis_ewma_alpha: float = 0.15
+    max_abs_basis_ticks: int = 600
     quote_latency_ms: int = 100
-    min_seconds_to_expiry: int = 180
+    min_seconds_to_expiry: int = 300
+    max_tickers_per_event: int = 1
     max_tickers: int = 3
     duration_sec: float = 120.0
     poll_interval_sec: float = 1.0
+    spot_poll_interval_sec: float = 0.5
 
 
 @dataclass
@@ -338,6 +499,11 @@ class KalshiFvShadowReport:
     net_pnl_parabolic_maker_usd: float
     avg_markout_cents: float | None
     avg_decision_latency_us: float
+    spot_by_symbol: dict[str, dict[str, float]] = field(default_factory=dict)
+    basis_offset_cents_by_ticker: dict[str, float] = field(default_factory=dict)
+    avg_markout_5s_cents: float | None = None
+    avg_markout_15s_cents: float | None = None
+    avg_markout_30s_cents: float | None = None
     net_yes_inventory: dict[str, int] = field(default_factory=dict)
     fills: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -346,26 +512,101 @@ class KalshiFvShadowReport:
         return asdict(self)
 
 
-def discover_live_crypto_brackets(
+async def fetch_live_spot_quote(
+    client: httpx.AsyncClient,
+    symbol: str,
     *,
-    series: tuple[str, ...] = ("KXBTCD", "KXBTC15M"),
-    spot_product: str = "BTC-USD",
+    source: Literal["yahoo", "coinbase"] = "yahoo",
+    yahoo_base_url: str = DEFAULT_YAHOO_CHART_BASE_URL,
+    coinbase_base_url: str = DEFAULT_COINBASE_BASE_URL,
+) -> tuple[float | None, float | None, int | None]:
+    """Return `(live_price, prev_close, market_time_sec)` from Yahoo Finance or Coinbase."""
+    if source == "coinbase":
+        resp = await client.get(f"{coinbase_base_url.rstrip('/')}/products/{symbol}/ticker")
+        resp.raise_for_status()
+        data = resp.json() or {}
+        s_bid = float(data.get("bid") or data.get("price") or 0.0)
+        s_ask = float(data.get("ask") or data.get("price") or 0.0)
+        px = 0.5 * (s_bid + s_ask) if (s_bid > 0 and s_ask > 0) else float(data.get("price") or 0.0)
+        return (px if px > 0.0 else None), None, int(time.time())
+
+    resp = await client.get(
+        f"{yahoo_base_url.rstrip('/')}/{symbol}",
+        params={"interval": "1m", "range": "1d"},
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    resp.raise_for_status()
+    chart = (resp.json() or {}).get("chart") or {}
+    results = chart.get("result") or []
+    if not results:
+        return None, None, None
+    meta = results[0].get("meta") or {}
+    raw_px = meta.get("regularMarketPrice") or meta.get("previousClose")
+    raw_prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+    raw_ts = meta.get("regularMarketTime")
+    try:
+        px = float(raw_px) if raw_px is not None else 0.0
+    except (TypeError, ValueError):
+        px = 0.0
+    try:
+        prev = float(raw_prev) if raw_prev is not None else None
+    except (TypeError, ValueError):
+        prev = None
+    try:
+        mkt_ts = int(raw_ts) if raw_ts is not None else None
+    except (TypeError, ValueError):
+        mkt_ts = None
+    return (px if px > 0.0 else None), (prev if prev and prev > 0.0 else None), mkt_ts
+
+
+async def fetch_live_spot_price(
+    client: httpx.AsyncClient,
+    symbol: str,
+    *,
+    source: Literal["yahoo", "coinbase"] = "yahoo",
+    yahoo_base_url: str = DEFAULT_YAHOO_CHART_BASE_URL,
+    coinbase_base_url: str = DEFAULT_COINBASE_BASE_URL,
+) -> float | None:
+    """Fetch latest live underlying spot/futures price from Yahoo Finance (traditional) or Coinbase."""
+    px, _, _ = await fetch_live_spot_quote(
+        client,
+        symbol,
+        source=source,
+        yahoo_base_url=yahoo_base_url,
+        coinbase_base_url=coinbase_base_url,
+    )
+    return px
+
+
+def discover_live_financial_brackets(
+    *,
+    series: tuple[str, ...] = DEFAULT_FV_FINANCIAL_SERIES,
+    spot_product: str | None = None,
+    initial_sigma: float | None = None,
     max_tickers: int = 3,
-    min_seconds_to_expiry: int = 180,
+    max_tickers_per_event: int = 1,
+    min_seconds_to_expiry: int = 300,
     kalshi_base_url: str = DEFAULT_KALSHI_PUBLIC_BASE_URL,
     timeout_sec: float = 10.0,
 ) -> list[KalshiFairValueBracket]:
-    """Discover liquid, near-the-money, non-expiring Kalshi crypto brackets with numeric strikes."""
+    """Discover liquid, near-ATM, uncorrelated Kalshi traditional financial brackets with numeric strikes."""
     now_ms = int(time.time() * 1000)
     min_exp_ms = max(60, int(min_seconds_to_expiry)) * 1000
-    scored: list[tuple[float, KalshiFairValueBracket]] = []
+    scored_items: list[tuple[float, str, str]] = []
+    bracket_by_ticker: dict[str, KalshiFairValueBracket] = {}
 
     with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
         for ser in series:
+            ser_up = ser.strip().upper()
+            spec = resolve_underlying_spec(
+                ser_up,
+                override_spot_product=spot_product,
+                override_initial_sigma=initial_sigma,
+            )
             try:
                 resp = client.get(
                     f"{kalshi_base_url.rstrip('/')}/markets",
-                    params={"series_ticker": ser.strip().upper(), "status": "open", "limit": 200},
+                    params={"series_ticker": ser_up, "status": "open", "limit": 200},
                 )
                 resp.raise_for_status()
                 markets = list((resp.json() or {}).get("markets") or [])
@@ -382,13 +623,15 @@ def discover_live_crypto_brackets(
                 try:
                     yb = float(m.get("yes_bid_dollars") or 0.0)
                     ya = float(m.get("yes_ask_dollars") or 0.0)
-                    vol = float(m.get("volume_24h_fp") or 0.0)
+                    vol = float(m.get("volume_24h_fp") or m.get("volume_24h") or 0.0)
                 except (TypeError, ValueError):
                     continue
                 if not (0.08 <= yb < ya <= 0.92):
                     continue
                 mid = 0.5 * (yb + ya)
-                # Detect subpenny step (0.0010 -> 10 ticks) vs standard penny (0.0100 -> 100 ticks)
+                spread_c = (ya - yb) * 100.0
+                if spread_c > 25.0:
+                    continue
                 tick_step = 100
                 ranges = m.get("price_ranges")
                 if isinstance(ranges, list) and ranges and isinstance(ranges[0], Mapping):
@@ -397,24 +640,34 @@ def discover_live_crypto_brackets(
                         tick_step = max(1, int(round(step_d * DOLLAR_TICKS)))
                     except (TypeError, ValueError):
                         tick_step = 100
-                # Prefer high-volume near-ATM contracts (mid close to 0.50)
-                score = math.log1p(max(0.0, vol)) * 10.0 - abs(mid - 0.50) * 60.0
-                scored.append(
-                    (
-                        score,
-                        KalshiFairValueBracket(
-                            ticker=str(m["ticker"]).strip(),
-                            series_ticker=ser.strip().upper(),
-                            spot_product=spot_product,
-                            strike=strike,
-                            expiry_ms=exp_ms,
-                            tick_step=tick_step,
-                        ),
-                    )
+
+                ticker = str(m["ticker"]).strip()
+                event_key = str(m.get("event_ticker") or ticker.rsplit("-", 1)[0])
+                # Prefer high-volume near-ATM contracts with tight spreads
+                score = math.log1p(max(0.0, vol)) * 12.0 - abs(mid - 0.50) * 60.0 - spread_c * 1.5
+                scored_items.append((score, ticker, event_key))
+                bracket_by_ticker[ticker] = KalshiFairValueBracket(
+                    ticker=ticker,
+                    series_ticker=ser_up,
+                    spot_product=spec.spot_symbol,
+                    strike=strike,
+                    expiry_ms=exp_ms,
+                    tick_step=tick_step,
+                    cash_reference_symbol=spec.cash_reference_symbol,
+                    initial_sigma=spec.initial_sigma,
+                    spot_source=spec.spot_source,
                 )
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [b for _, b in scored[: max(1, int(max_tickers))]]
+    chosen = select_uncorrelated_tickers(
+        scored_items,
+        max_tickers=max_tickers,
+        max_tickers_per_event=max_tickers_per_event,
+    )
+    return [bracket_by_ticker[tk] for tk in chosen if tk in bracket_by_ticker]
+
+
+# Backwards-compatible alias
+discover_live_crypto_brackets = discover_live_financial_brackets
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -429,22 +682,26 @@ async def run_kalshi_fair_value_shadow_sim(
     data_dir: Path,
     config: KalshiFvShadowConfig | None = None,
     kalshi_base_url: str = DEFAULT_KALSHI_PUBLIC_BASE_URL,
+    yahoo_base_url: str = DEFAULT_YAHOO_CHART_BASE_URL,
     coinbase_base_url: str = DEFAULT_COINBASE_BASE_URL,
 ) -> KalshiFvShadowReport:
-    """Run live Coinbase-spot -> Kalshi Black-Scholes N(d2) shadow quoting at $0 risk."""
+    """Run live Traditional Financials Black-Scholes N(d2) + Basis-EWMA shadow quoting at $0 risk."""
     cfg = config or KalshiFvShadowConfig()
     started_at = datetime.now(timezone.utc)
 
-    brackets = discover_live_crypto_brackets(
+    brackets = discover_live_financial_brackets(
         series=cfg.series,
         spot_product=cfg.spot_product,
+        initial_sigma=cfg.initial_sigma,
         max_tickers=cfg.max_tickers,
+        max_tickers_per_event=cfg.max_tickers_per_event,
         min_seconds_to_expiry=cfg.min_seconds_to_expiry,
         kalshi_base_url=kalshi_base_url,
     )
     if not brackets:
         raise RuntimeError(
-            f"No liquid near-ATM Kalshi brackets found for series={cfg.series} with >={cfg.min_seconds_to_expiry}s to expiry."
+            f"No liquid near-ATM Kalshi financial brackets found for series={cfg.series} "
+            f"with >={cfg.min_seconds_to_expiry}s to expiry."
         )
 
     tickers = [b.ticker for b in brackets]
@@ -457,14 +714,21 @@ async def run_kalshi_fair_value_shadow_sim(
                 quote_size=cfg.quote_size,
                 max_abs_inventory=cfg.max_abs_inventory,
                 skew_ticks_per_contract=cfg.skew_ticks_per_contract,
+                gamma_widen_horizon_sec=cfg.gamma_widen_horizon_sec,
+                max_gamma_extra_edge_ticks=cfg.max_gamma_extra_edge_ticks,
+                quadratic_skew_ticks=cfg.quadratic_skew_ticks,
             )
         )
         for b in brackets
     }
-    iv_anchors = {b.ticker: EwmaImpliedVolAnchor(initial_sigma=cfg.initial_sigma) for b in brackets}
-
-    # Reuse ShadowMmSimulator's exact queue-priority resting-order & fill accounting
-    from schwab_bot.kalshi.shadow_sim import KalshiShadowSimConfig
+    iv_anchors = {b.ticker: EwmaImpliedVolAnchor(initial_sigma=b.initial_sigma) for b in brackets}
+    basis_anchors = {
+        b.ticker: EwmaBasisAnchor(
+            alpha=cfg.basis_ewma_alpha,
+            max_abs_bias_ticks=cfg.max_abs_basis_ticks,
+        )
+        for b in brackets
+    }
 
     sim = ShadowMmSimulator(
         tickers,
@@ -479,127 +743,219 @@ async def run_kalshi_fair_value_shadow_sim(
     )
 
     k_base = kalshi_base_url.rstrip("/")
-    cb_url = f"{coinbase_base_url.rstrip('/')}/products/{cfg.spot_product}/ticker"
     errors: list[str] = []
-    spot_start = 0.0
-    spot_last = 0.0
+    spot_start_by_sym: dict[str, float] = {}
+    spot_last_by_sym: dict[str, float] = {}
+    cash_ratio_by_sym: dict[str, float] = {}
     last_fv_vs_mid: dict[str, dict[str, float]] = {}
+
+    unique_spot_specs: dict[str, tuple[Literal["yahoo", "coinbase"], str | None]] = {}
+    for b in brackets:
+        unique_spot_specs[b.spot_product] = (b.spot_source, b.cash_reference_symbol)
+
+    def _effective_spot(b: KalshiFairValueBracket) -> float | None:
+        raw = spot_last_by_sym.get(b.spot_product)
+        if raw is None or raw <= 0.0:
+            return None
+        return raw * cash_ratio_by_sym.get(b.spot_product, 1.0)
+
+    def _quote_ticker(
+        t: str,
+        now_ms: int,
+        *,
+        update_anchors: bool,
+    ) -> None:
+        bk = sim.books[t]
+        br = by_ticker[t]
+        spot = _effective_spot(br)
+        if spot is None:
+            return
+        sec_left = (br.expiry_ms - now_ms) / 1000.0
+        if sec_left <= cfg.min_seconds_to_expiry:
+            sim.cancel_decisions += 1
+            sim.expiry_cutoffs_triggered += 1
+            sim._cancel_side(t, "yes")
+            sim._cancel_side(t, "no")
+            return
+
+        bid = bk.best_yes_bid()
+        ask = bk.best_yes_ask()
+        if bid is None or ask is None:
+            return
+        mid_ticks = (bid[0] + ask[0]) // 2
+
+        if update_anchors:
+            sigma = iv_anchors[t].update(
+                market_mid_ticks=mid_ticks,
+                spot=spot,
+                strike=br.strike,
+                seconds_to_expiry=sec_left,
+            )
+            raw_fv_for_bias = black_scholes_digital_fair_ticks(spot, br.strike, sigma, sec_left, rate=0.0)
+            basis_anchors[t].update(raw_fv_for_bias, mid_ticks)
+        else:
+            sigma = iv_anchors[t].sigma
+
+        t0 = time.perf_counter_ns()
+        raw_fv_ticks = black_scholes_digital_fair_ticks(spot, br.strike, sigma, sec_left, rate=0.0)
+        fv_ticks = basis_anchors[t].adjusted_fair_ticks(raw_fv_ticks)
+        act = fv_makers[t].quote_around_fair_value(
+            bk,
+            fair_value_ticks=fv_ticks,
+            net_yes_inventory=sim.tracker.net_yes_inventory(t),
+            seconds_to_expiry=sec_left,
+        )
+        sim.total_decision_ns += time.perf_counter_ns() - t0
+        sim.decision_count += 1
+        last_fv_vs_mid[t] = {
+            "raw_fv_cents": round(raw_fv_ticks / PENNY_TICKS, 2),
+            "fv_cents": round(fv_ticks / PENNY_TICKS, 2),
+            "basis_cents": round(basis_anchors[t].bias_ticks / PENNY_TICKS, 2),
+            "mid_cents": round(mid_ticks / PENNY_TICKS, 2),
+            "edge_cents": round((fv_ticks - mid_ticks) / PENNY_TICKS, 2),
+            "sigma": round(sigma, 4),
+        }
+        if act.action == "CANCEL_ALL":
+            sim.cancel_decisions += 1
+            sim._cancel_side(t, "yes")
+            sim._cancel_side(t, "no")
+        else:
+            sim.quote_decisions += 1
+            sim._reconcile_side(t, "yes", act.yes_bid_ticks, act.yes_qty, now_ms)
+            sim._reconcile_side(t, "no", act.no_bid_ticks, act.no_qty, now_ms)
 
     min_ts_sec = int(time.time())
     deadline = time.monotonic() + max(5.0, float(cfg.duration_sec))
+    stop_event = asyncio.Event()
 
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        while time.monotonic() < deadline:
-            loop_start = time.monotonic()
-            now_ms = int(time.time() * 1000)
-
-            try:
-                cb_resp = await client.get(cb_url)
-                cb_resp.raise_for_status()
-                cb_data = cb_resp.json() or {}
-                s_bid = float(cb_data.get("bid") or cb_data.get("price") or 0.0)
-                s_ask = float(cb_data.get("ask") or cb_data.get("price") or 0.0)
-                spot = 0.5 * (s_bid + s_ask) if (s_bid > 0 and s_ask > 0) else float(cb_data.get("price") or 0.0)
-            except Exception as exc:
-                errors.append(f"coinbase_spot: {exc}")
-                await asyncio.sleep(max(0.5, cfg.poll_interval_sec))
-                continue
-
-            if spot <= 0.0:
-                await asyncio.sleep(max(0.5, cfg.poll_interval_sec))
-                continue
-            if spot_start <= 0.0:
-                spot_start = spot
-            spot_last = spot
-
-            async def _fetch_one(t: str) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]], str | None]:
+        # Initial spot + timestamp-aligned futures-to-cash ratio calibration
+        async def _refresh_spots(*, calibrate_cash_ratio: bool = False) -> None:
+            for sym, (src, cash_sym) in unique_spot_specs.items():
                 try:
-                    ob_r, tr_r = await asyncio.gather(
-                        client.get(f"{k_base}/markets/{t}/orderbook"),
-                        client.get(
-                            f"{k_base}/markets/trades",
-                            params={"ticker": t, "min_ts": max(0, min_ts_sec - 2), "limit": 100},
-                        ),
+                    px, fut_prev, fut_ts = await fetch_live_spot_quote(
+                        client,
+                        sym,
+                        source=src,
+                        yahoo_base_url=yahoo_base_url,
+                        coinbase_base_url=coinbase_base_url,
                     )
-                    ob_r.raise_for_status()
-                    tr_r.raise_for_status()
-                    return t, ob_r.json() or {}, list((tr_r.json() or {}).get("trades") or []), None
+                    if px is not None and px > 0.0:
+                        prev = spot_last_by_sym.get(sym)
+                        if sym not in spot_start_by_sym:
+                            spot_start_by_sym[sym] = px
+                        spot_last_by_sym[sym] = px
+                        if calibrate_cash_ratio and cash_sym:
+                            cash_px, cash_prev, cash_ts = await fetch_live_spot_quote(
+                                client,
+                                cash_sym,
+                                source="yahoo",
+                                yahoo_base_url=yahoo_base_url,
+                            )
+                            # Only use live cash/futures ratio when both timestamps are fresh (cash market open).
+                            # Overnight/pre-market, align using prior-close ratio so overnight futures moves are preserved!
+                            cash_is_live = (
+                                cash_ts is not None
+                                and fut_ts is not None
+                                and abs(fut_ts - cash_ts) <= 300
+                            )
+                            if cash_is_live and cash_px is not None and cash_px > 0.0:
+                                cash_ratio_by_sym[sym] = cash_px / px
+                            elif cash_px is not None and fut_prev is not None and fut_prev > 0.0:
+                                # Outside RTH, cash_px is the latest cash close; pair it with futures prev close
+                                cash_ratio_by_sym[sym] = cash_px / fut_prev
+                            elif cash_prev is not None and fut_prev is not None and fut_prev > 0.0:
+                                cash_ratio_by_sym[sym] = cash_prev / fut_prev
+                        # Immediately re-quote resting books when spot ticks without mutating slow basis anchor
+                        if prev is not None and abs(px - prev) > 0.0:
+                            now_ms = int(time.time() * 1000)
+                            for b in brackets:
+                                if b.spot_product == sym and sim.book_snapshots_processed > 0:
+                                    _quote_ticker(b.ticker, now_ms, update_anchors=False)
                 except Exception as exc:
-                    return t, None, [], f"{t}: {exc}"
+                    errors.append(f"spot({sym}): {exc}")
 
-            results = await asyncio.gather(*(_fetch_one(t) for t in tickers))
-            hit_429 = False
-            for t, ob_json, raw_trades, err in results:
-                if err:
-                    if "429" in err:
-                        hit_429 = True
-                    errors.append(err)
-                    continue
+        await _refresh_spots(calibrate_cash_ratio=True)
 
-                # 1. Zero-lookahead: process trades from BEFORE `now_ms` against resting quotes
-                parsed_trades = [pt for pt in (parse_public_trade(r) for r in raw_trades) if pt is not None]
-                parsed_trades.sort(key=lambda x: x.ts_ms)
-                for pt in parsed_trades:
-                    sim.on_public_trade(pt, re_evaluate_on_fill=False)
+        async def _spot_bg_loop() -> None:
+            interval = max(0.2, float(cfg.spot_poll_interval_sec))
+            while not stop_event.is_set() and time.monotonic() < deadline:
+                t_s = time.monotonic()
+                await _refresh_spots(calibrate_cash_ratio=False)
+                wait_s = max(0.05, interval - (time.monotonic() - t_s))
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
 
-                # 2. Update L2 book, calibrate IV anchor, compute live Black-Scholes fair value, and quote
-                if ob_json is None:
-                    continue
-                bk = parse_rest_orderbook(t, ob_json)
-                sim.books[t] = bk
-                sim.book_snapshots_processed += 1
+        spot_task = asyncio.create_task(_spot_bg_loop())
+        try:
+            while time.monotonic() < deadline:
+                loop_start = time.monotonic()
+                now_ms = int(time.time() * 1000)
 
-                br = by_ticker[t]
-                sec_left = (br.expiry_ms - now_ms) / 1000.0
-                if sec_left <= cfg.min_seconds_to_expiry:
-                    sim.cancel_decisions += 1
-                    sim.expiry_cutoffs_triggered += 1
-                    sim._cancel_side(t, "yes")
-                    sim._cancel_side(t, "no")
-                    continue
+                async def _fetch_one(t: str) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]], str | None]:
+                    try:
+                        ob_r, raw_trades = await asyncio.gather(
+                            client.get(f"{k_base}/markets/{t}/orderbook"),
+                            fetch_public_trades_paginated(
+                                client,
+                                k_base,
+                                t,
+                                min_ts_sec=max(0, min_ts_sec - 2),
+                                page_limit=200,
+                                max_pages=5,
+                            ),
+                        )
+                        ob_r.raise_for_status()
+                        return t, ob_r.json() or {}, raw_trades, None
+                    except Exception as exc:
+                        return t, None, [], f"{t}: {exc}"
 
-                bid = bk.best_yes_bid()
-                ask = bk.best_yes_ask()
-                if bid is not None and ask is not None:
-                    mid_ticks = (bid[0] + ask[0]) // 2
-                    sigma = iv_anchors[t].update(
-                        market_mid_ticks=mid_ticks,
-                        spot=spot,
-                        strike=br.strike,
-                        seconds_to_expiry=sec_left,
-                    )
-                    t0 = time.perf_counter_ns()
-                    fv_ticks = black_scholes_digital_fair_ticks(spot, br.strike, sigma, sec_left, rate=0.0)
-                    act = fv_makers[t].quote_around_fair_value(
-                        bk,
-                        fair_value_ticks=fv_ticks,
-                        net_yes_inventory=sim.tracker.net_yes_inventory(t),
-                    )
-                    sim.total_decision_ns += time.perf_counter_ns() - t0
-                    sim.decision_count += 1
-                    last_fv_vs_mid[t] = {
-                        "fv_cents": round(fv_ticks / PENNY_TICKS, 2),
-                        "mid_cents": round(mid_ticks / PENNY_TICKS, 2),
-                        "edge_cents": round((fv_ticks - mid_ticks) / PENNY_TICKS, 2),
-                        "sigma": round(sigma, 4),
-                    }
-                    if act.action == "CANCEL_ALL":
-                        sim.cancel_decisions += 1
-                        sim._cancel_side(t, "yes")
-                        sim._cancel_side(t, "no")
-                    else:
-                        sim.quote_decisions += 1
-                        sim._reconcile_side(t, "yes", act.yes_bid_ticks, act.yes_qty, now_ms)
-                        sim._reconcile_side(t, "no", act.no_bid_ticks, act.no_qty, now_ms)
+                results = await asyncio.gather(*(_fetch_one(t) for t in tickers))
+                hit_429 = False
+                for t, ob_json, raw_trades, err in results:
+                    if err:
+                        if "429" in err:
+                            hit_429 = True
+                        errors.append(err)
+                        continue
 
-            min_ts_sec = int(time.time())
-            elapsed = time.monotonic() - loop_start
-            wait_s = max(float(cfg.poll_interval_sec), 1.5) if hit_429 else float(cfg.poll_interval_sec)
-            sleep_for = max(0.05, wait_s - elapsed)
-            if time.monotonic() + sleep_for < deadline:
-                await asyncio.sleep(sleep_for)
-            else:
-                break
+                    # 1. Zero-lookahead: process trades chronologically; re-quote immediately on fill to avoid steamrolling
+                    parsed_trades = [pt for pt in (parse_public_trade(r) for r in raw_trades) if pt is not None]
+                    parsed_trades.sort(key=lambda x: x.ts_ms)
+                    for pt in parsed_trades:
+                        filled = sim.on_public_trade(pt, re_evaluate_on_fill=False)
+                        if filled > 0:
+                            _quote_ticker(t, pt.ts_ms, update_anchors=False)
+
+                    # 2. Update L2 book, record mid snapshot for fixed-horizon markouts, update IV + basis anchors, and quote
+                    if ob_json is None:
+                        continue
+                    bk = parse_rest_orderbook(t, ob_json)
+                    sim.books[t] = bk
+                    sim.book_snapshots_processed += 1
+                    bid = bk.best_yes_bid()
+                    ask = bk.best_yes_ask()
+                    if bid is not None and ask is not None:
+                        sim.tracker.record_mid_snapshot(t, now_ms, (bid[0] + ask[0]) // 2)
+                    _quote_ticker(t, now_ms, update_anchors=True)
+
+                min_ts_sec = int(time.time())
+                elapsed = time.monotonic() - loop_start
+                wait_s = max(float(cfg.poll_interval_sec), 1.5) if hit_429 else float(cfg.poll_interval_sec)
+                sleep_for = max(0.05, wait_s - elapsed)
+                if time.monotonic() + sleep_for < deadline:
+                    await asyncio.sleep(sleep_for)
+                else:
+                    break
+        finally:
+            stop_event.set()
+            spot_task.cancel()
+            try:
+                await spot_task
+            except asyncio.CancelledError:
+                pass
 
     finished_at = datetime.now(timezone.utc)
     base_rep = sim.build_report(
@@ -610,12 +966,21 @@ async def run_kalshi_fair_value_shadow_sim(
         tape_path=Path(data_dir) / "kalshi_fv_shadow_state.json",
         errors=errors,
     )
+    primary_sym = brackets[0].spot_product
+    spot_summary = {
+        sym: {
+            "start": round(spot_start_by_sym.get(sym, 0.0), 4),
+            "end": round(spot_last_by_sym.get(sym, 0.0), 4),
+            "cash_ratio": round(cash_ratio_by_sym.get(sym, 1.0), 6),
+        }
+        for sym in unique_spot_specs
+    }
     report = KalshiFvShadowReport(
         started_at_utc=started_at.isoformat(),
         finished_at_utc=finished_at.isoformat(),
-        spot_product=cfg.spot_product,
-        spot_start_usd=round(spot_start, 2),
-        spot_end_usd=round(spot_last, 2),
+        spot_product=primary_sym,
+        spot_start_usd=round(spot_start_by_sym.get(primary_sym, 0.0), 4),
+        spot_end_usd=round(spot_last_by_sym.get(primary_sym, 0.0), 4),
         tickers=tickers,
         calibrated_sigma_by_ticker={t: round(a.sigma, 4) for t, a in iv_anchors.items()},
         last_fv_vs_mid_cents=last_fv_vs_mid,
@@ -632,7 +997,12 @@ async def run_kalshi_fair_value_shadow_sim(
         fees_parabolic_maker_usd=base_rep.fees_parabolic_maker_usd,
         net_pnl_parabolic_maker_usd=base_rep.net_pnl_parabolic_maker_usd,
         avg_markout_cents=base_rep.avg_markout_cents,
+        avg_markout_5s_cents=base_rep.avg_markout_5s_cents,
+        avg_markout_15s_cents=base_rep.avg_markout_15s_cents,
+        avg_markout_30s_cents=base_rep.avg_markout_30s_cents,
         avg_decision_latency_us=base_rep.avg_decision_latency_us,
+        spot_by_symbol=spot_summary,
+        basis_offset_cents_by_ticker={t: round(a.bias_ticks / PENNY_TICKS, 2) for t, a in basis_anchors.items()},
         net_yes_inventory=base_rep.net_yes_inventory,
         fills=base_rep.fills,
         errors=errors[-20:],

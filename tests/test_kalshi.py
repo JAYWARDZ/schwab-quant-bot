@@ -690,6 +690,85 @@ def test_black_scholes_digital_pricing_iv_anchor_and_fv_mm():
     assert "fv_divergence_guard" in guard.reason
 
 
+def test_traditional_financial_defaults_basis_ewma_gamma_and_horizon_markouts():
+    from schwab_bot.kalshi import (
+        DEFAULT_FINANCIAL_SERIES,
+        DEFAULT_FV_FINANCIAL_SERIES,
+        EwmaBasisAnchor,
+        FairValueMarketMaker,
+        FairValueMmConfig,
+        KalshiFillRecord,
+        KalshiInventoryTracker,
+        KalshiL2Book,
+        is_traditional_financial_ticker,
+        resolve_underlying_spec,
+    )
+
+    # 1. Strict traditional financials defaults — zero sports or crypto
+    for ser in (*DEFAULT_FINANCIAL_SERIES, *DEFAULT_FV_FINANCIAL_SERIES):
+        assert is_traditional_financial_ticker(ser), f"Expected traditional financial series: {ser}"
+        assert not ser.startswith(("KXBTC", "KXETH", "KXSOL", "KXNBA", "KXNCAA", "KXNFL"))
+
+    assert is_traditional_financial_ticker("KXINXU-26DEC15H1600-T7000")
+    assert is_traditional_financial_ticker("KXWTI-26DEC1514-T77.49")
+    assert is_traditional_financial_ticker("KXEURUSD-26DEC1510-B1.073")
+    assert is_traditional_financial_ticker("KXFEDDECISION-27JAN-H0")
+    assert not is_traditional_financial_ticker("KXNBASPREAD-26DEC14ATLPHX-PHX22")
+    assert not is_traditional_financial_ticker("KXNCAAMBTOTAL-26DEC14ASUORST-160")
+    assert not is_traditional_financial_ticker("KXBTC15M-26DEC142345-45")
+
+    spx_spec = resolve_underlying_spec("KXINXU")
+    assert spx_spec.spot_symbol == "ES=F"
+    assert spx_spec.cash_reference_symbol == "^GSPC"
+    assert spx_spec.spot_source == "yahoo"
+    assert resolve_underlying_spec("KXWTI").spot_symbol == "CL=F"
+    assert resolve_underlying_spec("KXEURUSD").spot_symbol == "EURUSD=X"
+
+    # 2. EwmaBasisAnchor removes static futures-vs-cash basis while passing instant spot deltas through
+    basis = EwmaBasisAnchor(alpha=0.15, max_abs_bias_ticks=600)
+    basis.update(raw_fv_ticks=4_800, market_mid_ticks=5_050)
+    assert basis.adjusted_fair_ticks(4_800) == 5_050
+    assert basis.adjusted_fair_ticks(5_100) == 5_350
+
+    # 3. Gamma-aware half-edge widening & quadratic inventory flattening (1:1 with Rust)
+    mm = FairValueMarketMaker(FairValueMmConfig())
+    assert mm.effective_half_edge_ticks(3_600.0) == 150
+    assert mm.effective_half_edge_ticks(900.0) == 225
+    assert mm.effective_skew_ticks(-6) == -840
+    bk_flat = KalshiL2Book("KXINXU-26DEC15H1600-T7000")
+    bk_flat.apply_snapshot([(5_700, 20)], [(4_100, 20)], seq=1)  # 57c / 59c
+    flat_act = mm.quote_around_fair_value(bk_flat, fair_value_ticks=5_800, net_yes_inventory=-6, seconds_to_expiry=900.0)
+    assert flat_act.action == "QUOTE"
+    assert flat_act.yes_bid_ticks == 5_800  # Actively flattens short -6 without crossing 59c ask
+    assert flat_act.no_bid_ticks is None
+
+    # 4. Fixed-horizon post-fill markouts (+5s, +15s, +30s) separated from end-of-run trend
+    tracker = KalshiInventoryTracker()
+    tracker.record_mid_snapshot("KXINXU-1", 10_000, 5_000)
+    tracker.apply_fill(
+        KalshiFillRecord(
+            trade_id="t1",
+            order_id="o1",
+            ticker="KXINXU-1",
+            ts_ms=10_000,
+            delta_yes=2,
+            count=2,
+            yes_price_ticks=4_900,
+        ),
+        current_mid_ticks=5_000,
+    )
+    tracker.record_mid_snapshot("KXINXU-1", 15_000, 5_100)  # +5s -> +2.0c
+    tracker.record_mid_snapshot("KXINXU-1", 25_000, 5_050)  # +15s -> +1.5c
+    tracker.record_mid_snapshot("KXINXU-1", 40_000, 4_700)  # +30s -> -2.0c
+    bk_end = KalshiL2Book("KXINXU-1")
+    bk_end.apply_snapshot([(4_600, 10)], [(5_200, 10)], seq=2)  # end mid 47c -> -2.0c
+    snap = tracker.snapshot_pnl({"KXINXU-1": bk_end})
+    assert snap["avg_markout_5s_cents"] == 2.0
+    assert snap["avg_markout_15s_cents"] == 1.5
+    assert snap["avg_markout_30s_cents"] == -2.0
+    assert snap["avg_markout_cents"] == -2.0
+
+
 
 
 

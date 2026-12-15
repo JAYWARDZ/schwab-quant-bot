@@ -23,14 +23,51 @@ from schwab_bot.kalshi.ws_client import parse_kalshi_price_to_ticks
 
 DEFAULT_KALSHI_PUBLIC_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
 DEFAULT_KALSHI_DEMO_BASE_URL = "https://demo-api.kalshi.co/trade-api/v2"
+# Strict traditional financial markets only (equity indices, energy/commodities, G10 FX, rates).
+# Excludes sports betting and crypto by default.
 DEFAULT_FINANCIAL_SERIES: tuple[str, ...] = (
-    "KXINX",
     "KXINXU",
+    "KXINX",
+    "KXINXY",
+    "KXNASDAQ100U",
     "KXNASDAQ100",
-    "KXBTC",
-    "KXBTCD",
-    "KXETH",
+    "KXWTI",
+    "KXEURUSD",
+    "KXUSDJPY",
+    "KXFED",
+    "KXFEDDECISION",
 )
+
+TRADITIONAL_FINANCIAL_PREFIXES: tuple[str, ...] = (
+    "KXINX",
+    "KXNASDAQ100",
+    "KXSPX",
+    "KXNDX",
+    "KXDOW",
+    "KXRUT",
+    "KXWTI",
+    "KXGOLD",
+    "KXSILVER",
+    "KXNGAS",
+    "KXEURUSD",
+    "KXUSDJPY",
+    "KXGBPUSD",
+    "KXFED",
+    "KXTNOTE",
+    "KX5YRRATE",
+    "KX10Y",
+    "KXCPI",
+    "KXGDP",
+    "KXPCE",
+    "KXNFP",
+    "KXUNRATE",
+)
+
+
+def is_traditional_financial_ticker(ticker: str) -> bool:
+    """Return True if a Kalshi ticker belongs to regulated traditional financial/macro markets."""
+    up = str(ticker or "").strip().upper()
+    return any(up.startswith(pref) for pref in TRADITIONAL_FINANCIAL_PREFIXES)
 
 
 def is_exhaustive_numeric_partition(raw_markets: list[Mapping[str, Any]]) -> bool:

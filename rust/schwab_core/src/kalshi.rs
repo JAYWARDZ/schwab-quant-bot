@@ -483,7 +483,7 @@ pub fn implied_vol_digital(
     if (spot / k).ln().abs() < 1e-4 {
         return None;
     }
-    let mut lo = 0.05_f64;
+    let mut lo = 0.03_f64;
     let mut hi = 3.00_f64;
     let f_lo = black_scholes_digital_prob(spot, strike, lo, seconds_to_expiry, rate) - market_prob;
     let f_hi = black_scholes_digital_prob(spot, strike, hi, seconds_to_expiry, rate) - market_prob;
@@ -505,7 +505,46 @@ pub fn implied_vol_digital(
     Some(0.5 * (lo + hi))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 1:1 Rust twin of Python `EwmaBasisAnchor`: tracks slow EWMA tick offset between
+/// Kalshi's settlement-index mid and raw Black-Scholes N(d2) fair value so live underlying
+/// spot deltas pass cleanly into quotes without fighting futures-vs-cash basis.
+#[derive(Debug, Clone, Copy)]
+pub struct EwmaBasisAnchor {
+    pub alpha: f64,
+    pub max_abs_bias_ticks: i64,
+    pub bias_ticks: f64,
+    pub updates: usize,
+}
+
+impl EwmaBasisAnchor {
+    pub fn new(alpha: f64, max_abs_bias_ticks: i64) -> Self {
+        Self {
+            alpha: alpha.clamp(0.0, 1.0),
+            max_abs_bias_ticks: max_abs_bias_ticks.max(0),
+            bias_ticks: 0.0,
+            updates: 0,
+        }
+    }
+
+    pub fn update(&mut self, raw_fv_ticks: i64, market_mid_ticks: i64) -> f64 {
+        let err = (market_mid_ticks - raw_fv_ticks)
+            .clamp(-self.max_abs_bias_ticks, self.max_abs_bias_ticks) as f64;
+        if self.updates == 0 {
+            self.bias_ticks = err;
+        } else {
+            self.bias_ticks = (1.0 - self.alpha) * self.bias_ticks + self.alpha * err;
+        }
+        self.updates += 1;
+        self.bias_ticks
+    }
+
+    pub fn adjusted_fair_ticks(&self, raw_fv_ticks: i64) -> i64 {
+        (raw_fv_ticks + self.bias_ticks.round() as i64)
+            .clamp(MIN_CONTRACT_TICKS, MAX_CONTRACT_TICKS)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FairValueMmConfig {
     pub half_edge_ticks: i64,
     pub tick_step: i64,
@@ -513,17 +552,23 @@ pub struct FairValueMmConfig {
     pub max_abs_inventory: i64,
     pub skew_ticks_per_contract: i64,
     pub max_fv_divergence_ticks: i64,
+    pub gamma_widen_horizon_sec: f64,
+    pub max_gamma_extra_edge_ticks: i64,
+    pub quadratic_skew_ticks: i64,
 }
 
 impl Default for FairValueMmConfig {
     fn default() -> Self {
         Self {
-            half_edge_ticks: 150,          // 1.5c minimum edge around Black-Scholes fair value
-            tick_step: 100,                // 1c standard Kalshi tick step (use 10 for 0.1c subpenny)
+            half_edge_ticks: 150,            // 1.5c minimum edge around Black-Scholes fair value
+            tick_step: 100,                  // 1c standard Kalshi tick step (use 10 for 0.1c subpenny)
             quote_size: 2,
             max_abs_inventory: 6,
-            skew_ticks_per_contract: 50,   // 0.5c skew per open contract
-            max_fv_divergence_ticks: 1500, // 15c sanity circuit breaker (stale spot / bad strike guard)
+            skew_ticks_per_contract: 50,     // 0.5c linear skew per open contract
+            max_fv_divergence_ticks: 1500,   // 15c sanity circuit breaker (stale spot / bad strike guard)
+            gamma_widen_horizon_sec: 1800.0, // Widen half-edge inside 30 min of settlement
+            max_gamma_extra_edge_ticks: 150, // Up to +1.5c extra half-edge near expiry
+            quadratic_skew_ticks: 15,        // Extra sign(inv)*inv^2*15 ticks to flatten near cap
         }
     }
 }
@@ -538,11 +583,52 @@ impl FairValueMarketMaker {
         Self { config }
     }
 
+    pub fn effective_half_edge_ticks(&self, seconds_to_expiry: Option<f64>) -> i64 {
+        let base = self.config.half_edge_ticks.max(0);
+        let Some(sec_raw) = seconds_to_expiry else {
+            return base;
+        };
+        if self.config.gamma_widen_horizon_sec <= 0.0 || self.config.max_gamma_extra_edge_ticks <= 0 {
+            return base;
+        }
+        let sec = sec_raw.max(0.0);
+        if sec >= self.config.gamma_widen_horizon_sec {
+            return base;
+        }
+        let frac = 1.0 - (sec / self.config.gamma_widen_horizon_sec);
+        let extra = (frac * self.config.max_gamma_extra_edge_ticks as f64).round() as i64;
+        base + extra.max(0)
+    }
+
+    pub fn effective_skew_ticks(&self, net_yes_inventory: i64) -> i64 {
+        let linear = net_yes_inventory * self.config.skew_ticks_per_contract;
+        let quad_mag =
+            net_yes_inventory.abs() * net_yes_inventory.abs() * self.config.quadratic_skew_ticks.max(0);
+        let quad = if net_yes_inventory > 0 {
+            quad_mag
+        } else if net_yes_inventory < 0 {
+            -quad_mag
+        } else {
+            0
+        };
+        linear + quad
+    }
+
     pub fn quote_around_fair_value(
         &self,
         book: &KalshiL2Book,
         fair_value_ticks: i64,
         net_yes_inventory: i64,
+    ) -> MmQuoteAction {
+        self.quote_around_fair_value_with_expiry(book, fair_value_ticks, net_yes_inventory, None)
+    }
+
+    pub fn quote_around_fair_value_with_expiry(
+        &self,
+        book: &KalshiL2Book,
+        fair_value_ticks: i64,
+        net_yes_inventory: i64,
+        seconds_to_expiry: Option<f64>,
     ) -> MmQuoteAction {
         let (Some((best_bid, _)), Some((best_ask, _))) = (book.best_yes_bid(), book.best_yes_ask()) else {
             return MmQuoteAction::CancelAll {
@@ -565,16 +651,17 @@ impl FairValueMarketMaker {
         }
 
         let step = self.config.tick_step.max(1);
-        let skew = net_yes_inventory * self.config.skew_ticks_per_contract;
+        let half_edge = self.effective_half_edge_ticks(seconds_to_expiry);
+        let skew = self.effective_skew_ticks(net_yes_inventory);
         let reservation = fair_value_ticks - skew;
 
         // Strictly passive YES bid: <= reservation - half_edge AND < best_ask (never crosses)
-        let target_yes_bid = (reservation - self.config.half_edge_ticks).min(best_ask - step);
+        let target_yes_bid = (reservation - half_edge).min(best_ask - step);
         let snapped_yes_bid = ((target_yes_bid / step) * step)
             .clamp(MIN_CONTRACT_TICKS, (best_ask - step).max(MIN_CONTRACT_TICKS));
 
         // Strictly passive YES ask: >= reservation + half_edge AND > best_bid (never crosses)
-        let target_yes_ask = (reservation + self.config.half_edge_ticks).max(best_bid + step);
+        let target_yes_ask = (reservation + half_edge).max(best_bid + step);
         let snapped_yes_ask = (((target_yes_ask + step - 1) / step) * step)
             .clamp((best_bid + step).min(MAX_CONTRACT_TICKS), MAX_CONTRACT_TICKS);
 
@@ -582,11 +669,14 @@ impl FairValueMarketMaker {
 
         let can_buy_yes = net_yes_inventory < self.config.max_abs_inventory
             && snapped_yes_bid < best_ask
-            && snapped_yes_bid < fair_value_ticks;
+            && (snapped_yes_bid < fair_value_ticks
+                || (net_yes_inventory < 0 && snapped_yes_bid <= reservation));
+        let yes_ask_from_no = DOLLAR_TICKS - no_bid_ticks;
         let can_buy_no = net_yes_inventory > -self.config.max_abs_inventory
-            && (DOLLAR_TICKS - no_bid_ticks) > best_bid
-            && (DOLLAR_TICKS - no_bid_ticks) > fair_value_ticks
-            && (snapped_yes_bid + no_bid_ticks) < DOLLAR_TICKS;
+            && yes_ask_from_no > best_bid
+            && (yes_ask_from_no > fair_value_ticks
+                || (net_yes_inventory > 0 && yes_ask_from_no >= reservation))
+            && (!can_buy_yes || (snapped_yes_bid + no_bid_ticks) < DOLLAR_TICKS);
 
         if !can_buy_yes && !can_buy_no {
             return MmQuoteAction::CancelAll {
@@ -734,6 +824,32 @@ mod tests {
                 assert!(DOLLAR_TICKS - nb >= 5_300);
             }
             other => panic!("Expected informed FV quote, got {other:?}"),
+        }
+
+        // 5. EwmaBasisAnchor removes static futures-vs-cash basis while passing live spot jumps through
+        let mut basis = EwmaBasisAnchor::new(0.15, 600);
+        basis.update(4_800, 5_050); // +2.5c basis between ES=F BS model and SPX settlement mid
+        assert_eq!(basis.adjusted_fair_ticks(4_800), 5_050);
+        // Spot jumps +3c -> adjusted FV jumps +3c immediately to 53.5c
+        assert_eq!(basis.adjusted_fair_ticks(5_100), 5_350);
+
+        // 6. Gamma-aware half-edge widening & quadratic inventory flattening at max short (-6)
+        assert_eq!(mm.effective_half_edge_ticks(Some(3_600.0)), 150);
+        assert_eq!(mm.effective_half_edge_ticks(Some(900.0)), 225); // halfway into 30-min horizon
+        assert_eq!(mm.effective_skew_ticks(-6), -840); // -300 linear + -540 quadratic
+        let mut book_flat = KalshiL2Book::new("KXINXU-26DEC15H1600-T7000");
+        book_flat.apply_snapshot(&[(5_700, 20)], &[(4_100, 20)], 1); // 57c / 59c
+        let flat_act = mm.quote_around_fair_value_with_expiry(&book_flat, 5_800, -6, Some(900.0));
+        match flat_act {
+            MmQuoteAction::Quote {
+                yes_bid_ticks: Some(yb),
+                no_bid_ticks: None,
+                ..
+            } => {
+                // At max short (-6), must actively bid 58c (<= reservation, < best_ask 59c) to flatten, no NO bid
+                assert_eq!(yb, 5_800);
+            }
+            other => panic!("Expected inventory-flattening YES bid only, got {other:?}"),
         }
     }
 }
