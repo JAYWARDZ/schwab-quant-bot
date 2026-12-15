@@ -64,6 +64,23 @@ def test_kalshi_ws_snapshot_and_delta_parser():
     assert parse_kalshi_price_to_ticks("0.0125") == 125
     assert parse_kalshi_price_to_ticks(52) == 5_200
 
+    # 2026 Kalshi v2 WebSocket fixed-point snapshot keys (yes_dollars_fp / no_dollars_fp)
+    assert apply_kalshi_ws_message(
+        book,
+        {
+            "type": "orderbook_snapshot",
+            "seq": 3,
+            "msg": {
+                "market_ticker": "KXSPX-26DEC14-T6000",
+                "yes_dollars_fp": [["0.4400", "15.00"], ["0.4200", "20.00"]],
+                "no_dollars_fp": [["0.5200", "18.00"]],
+            },
+        },
+    )
+    assert book.best_yes_bid() == (4_400, 15)
+    assert book.best_yes_ask() == (4_800, 18)
+    assert book.yes_spread_ticks() == 400
+
 
 def test_kalshi_passive_mm_skew_and_cancel_on_news():
     book = KalshiL2Book("KXBTC-26DEC14-T100K")
@@ -211,5 +228,105 @@ def test_kalshi_rsa_pss_signing_and_demo_live_lock(tmp_path: Path):
         KalshiDemoRestClient("key-123", key_file, use_demo=False, allow_live=False, env={})
     with pytest.raises(KalshiLiveLockedError):
         KalshiDemoRestClient("key-123", key_file, use_demo=False, allow_live=True, env={"LIVE_TRADING_CONFIRMED": "false"})
+
+
+def test_kalshi_demo_quote_controller_diffing_and_cancel_on_shutdown():
+    from schwab_bot.kalshi.demo_paper import KalshiDemoPaperConfig, _TickerQuoteController
+    from schwab_bot.kalshi.engine import MmQuoteAction
+
+    class _FakeDemoClient:
+        def __init__(self) -> None:
+            self.placed: list[dict] = []
+            self.canceled: list[str] = []
+
+        def place_passive_limit_order(self, ticker, side, count, price_cents, post_only=True, client_order_id=None):
+            assert post_only is True
+            oid = f"demo-{len(self.placed) + 1}"
+            self.placed.append({"order_id": oid, "ticker": ticker, "side": side, "count": count, "price_cents": price_cents})
+            return {"order": {"order_id": oid, "status": "resting"}}
+
+        def cancel_order(self, order_id, *, market_ticker=None):
+            self.canceled.append((order_id, market_ticker))
+            return {"canceled": order_id}
+
+    fake = _FakeDemoClient()
+    ctrl = _TickerQuoteController("KXTEST-1", fake, KalshiDemoPaperConfig(quote_size=2, max_notional_usd=25.0))
+
+    # First quote places passive YES & NO orders
+    act1 = MmQuoteAction(action="QUOTE", yes_bid_ticks=4_000, yes_qty=2, no_bid_ticks=5_500, no_qty=2)
+    ctrl.apply_action(act1)
+    assert len(fake.placed) == 2
+    assert len(fake.canceled) == 0
+
+    # Same prices again -> zero duplicate cancels/orders (preserves queue priority!)
+    ctrl.apply_action(act1)
+    assert len(fake.placed) == 2
+    assert len(fake.canceled) == 0
+
+    # Reprice YES only -> cancels old YES, leaves NO untouched
+    act2 = MmQuoteAction(action="QUOTE", yes_bid_ticks=4_100, yes_qty=2, no_bid_ticks=5_500, no_qty=2)
+    ctrl.apply_action(act2)
+    assert len(fake.canceled) == 1
+    assert len(fake.placed) == 3
+
+    # CancelAll (news jump / shutdown) pulls both resting orders cleanly
+    ctrl.apply_action(MmQuoteAction(action="CANCEL_ALL", reason="adverse_selection_jump"))
+    assert len(fake.canceled) == 3
+    assert all(ticker == "KXTEST-1" for _, ticker in fake.canceled)
+    assert ctrl.resting["yes"] is None and ctrl.resting["no"] is None
+
+
+def test_kalshi_v2_event_order_payload_and_cancel_routing(tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    key_file = tmp_path / "kalshi_demo.pem"
+    key_file.write_bytes(pem)
+
+    client = KalshiDemoRestClient("key-v2", key_file, use_demo=True)
+    calls: list[dict] = []
+
+    def _fake_request(method, endpoint, *, params=None, json_body=None):
+        calls.append({"method": method, "endpoint": endpoint, "params": params, "json_body": json_body})
+        return {"order": {"order_id": "ord-123", "status": "resting", "remaining_count": "2"}}
+
+    client._request = _fake_request  # type: ignore[method-assign]
+
+    # BUY YES @ 34c -> V2 single-book bid @ 0.3400
+    client.place_passive_limit_order("KXTEST-1", "yes", 2, 34, post_only=True, client_order_id="cid-1")
+    assert calls[-1]["method"] == "POST"
+    assert calls[-1]["endpoint"] == "/portfolio/events/orders"
+    assert calls[-1]["json_body"] == {
+        "ticker": "KXTEST-1",
+        "side": "bid",
+        "count": "2",
+        "price": "0.3400",
+        "time_in_force": "good_till_canceled",
+        "post_only": True,
+        "self_trade_prevention_type": "taker_at_cross",
+        "client_order_id": "cid-1",
+    }
+
+    # BUY NO @ 63c -> V2 single-book ask @ 0.3700 (1.00 - 0.63)
+    client.place_passive_limit_order("KXTEST-1", "no", 3, 63, post_only=True, client_order_id="cid-2")
+    assert calls[-1]["method"] == "POST"
+    assert calls[-1]["endpoint"] == "/portfolio/events/orders"
+    assert calls[-1]["json_body"]["side"] == "ask"
+    assert calls[-1]["json_body"]["price"] == "0.3700"
+    assert calls[-1]["json_body"]["count"] == "3"
+
+    # Cancel Order V2 passes market_ticker query param for shard auto-routing
+    client.cancel_order("ord-123", market_ticker="KXTEST-1")
+    assert calls[-1]["method"] == "DELETE"
+    assert calls[-1]["endpoint"] == "/portfolio/events/orders/ord-123"
+    assert calls[-1]["params"] == {"market_ticker": "KXTEST-1"}
+
+
 
 

@@ -76,8 +76,18 @@ def apply_kalshi_ws_message(book: KalshiL2Book, message: Mapping[str, Any]) -> b
         return False
 
     if msg_type == "orderbook_snapshot":
-        yes_raw = payload.get("yes_dollars") or payload.get("yes") or []
-        no_raw = payload.get("no_dollars") or payload.get("no") or []
+        yes_raw = (
+            payload.get("yes_dollars_fp")
+            or payload.get("yes_dollars")
+            or payload.get("yes")
+            or []
+        )
+        no_raw = (
+            payload.get("no_dollars_fp")
+            or payload.get("no_dollars")
+            or payload.get("no")
+            or []
+        )
         book.apply_snapshot(_parse_levels(yes_raw), _parse_levels(no_raw), seq=seq)
         return True
 

@@ -148,7 +148,13 @@ class KalshiDemoRestClient:
         url = f"{self.base_url}{ep}"
         with httpx.Client(timeout=self.timeout_sec, follow_redirects=True) as client:
             resp = client.request(method.upper(), url, params=params, json=json_body, headers=headers)
-            resp.raise_for_status()
+            if resp.is_error:
+                detail = resp.text.strip()[:300]
+                raise httpx.HTTPStatusError(
+                    f"Kalshi HTTP {resp.status_code} for {method.upper()} {ep}: {detail}",
+                    request=resp.request,
+                    response=resp,
+                )
             return dict(resp.json() or {})
 
     def get_balance(self) -> dict[str, Any]:
@@ -177,30 +183,50 @@ class KalshiDemoRestClient:
         post_only: bool = True,
         client_order_id: str | None = None,
     ) -> dict[str, Any]:
-        """Submit a strictly passive LIMIT order (post_only=True enforces 0c maker treatment)."""
+        """Submit a strictly passive V2 single-book LIMIT order (`post_only=True`).
+
+        Uses Kalshi's V2 `/portfolio/events/orders` endpoint:
+        - BUY YES at ``p`` cents -> ``side="bid"``, ``price=f"{p/100:.4f}"``
+        - BUY NO  at ``p`` cents -> ``side="ask"``, ``price=f"{(100-p)/100:.4f}"``
+        """
         if count <= 0:
             raise ValueError("count must be positive")
         if not (1 <= int(price_cents) <= 99):
             raise ValueError(f"price_cents must be in [1, 99] (got {price_cents})")
+        if side == "yes":
+            book_side = "bid"
+            price_dollars = f"{int(price_cents) / 100.0:.4f}"
+        elif side == "no":
+            book_side = "ask"
+            price_dollars = f"{(100 - int(price_cents)) / 100.0:.4f}"
+        else:
+            raise ValueError(f"side must be 'yes' or 'no' (got {side!r})")
+
         body: dict[str, Any] = {
             "ticker": ticker.strip(),
-            "action": "buy",
-            "side": side,
-            "type": "limit",
-            "count": int(count),
+            "side": book_side,
+            "count": str(int(count)),
+            "price": price_dollars,
+            "time_in_force": "good_till_canceled",
             "post_only": bool(post_only),
+            "self_trade_prevention_type": "taker_at_cross",
         }
-        if side == "yes":
-            body["yes_price"] = int(price_cents)
-        else:
-            body["no_price"] = int(price_cents)
         if client_order_id:
             body["client_order_id"] = client_order_id
-        return self._request("POST", "/portfolio/orders", json_body=body)
+        return self._request("POST", "/portfolio/events/orders", json_body=body)
 
-    def cancel_order(self, order_id: str) -> dict[str, Any]:
-        """Cancel a resting order (Kalshi charges $0 cancel fees)."""
-        return self._request("DELETE", f"/portfolio/orders/{order_id.strip()}")
+    def cancel_order(self, order_id: str, *, market_ticker: str | None = None) -> dict[str, Any]:
+        """Cancel a resting V2 event-market order (Kalshi charges $0 cancel fees).
+
+        Passing ``market_ticker`` enables Kalshi shard auto-routing so cancellations
+        do not return 404 when the order rests on a non-default exchange shard.
+        """
+        params = {"market_ticker": market_ticker.strip()} if market_ticker else None
+        return self._request(
+            "DELETE",
+            f"/portfolio/events/orders/{order_id.strip()}",
+            params=params,
+        )
 
 
 async def stream_kalshi_ws_l2(

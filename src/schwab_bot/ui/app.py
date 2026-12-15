@@ -346,6 +346,28 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
                 width="stretch",
             )
 
+    st.divider()
+    st.subheader("Track B: Kalshi Demo L2 Passive MM (Play Money)")
+    k_paper = _read_json(data_dir / "kalshi_demo_paper_state.json")
+    if k_paper:
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Demo Balance", f"${float(k_paper.get('balance_after_usd', 0.0)):,.2f}")
+        k2.metric("Demo Portfolio", f"${float(k_paper.get('portfolio_after_usd', 0.0)):,.2f}")
+        k3.metric(
+            "Quotes Placed / Canceled",
+            f"{int(k_paper.get('orders_placed', 0))} / {int(k_paper.get('orders_canceled', 0))}",
+        )
+        k4.metric("Avg Decision Latency", f"{float(k_paper.get('avg_decision_latency_us', 0.0)):.2f} us")
+        st.caption(
+            f"Tickers: {', '.join(k_paper.get('tickers', []))} | "
+            f"WS Updates: {int(k_paper.get('ws_updates_processed', 0))} | "
+            f"Last Run: {k_paper.get('finished_at_utc', '')}"
+        )
+        if k_paper.get("events"):
+            st.dataframe(k_paper["events"][-15:], width="stretch")
+    else:
+        st.info("No Kalshi Demo paper session recorded yet. Run `bot kalshi-demo-paper`.")
+
 
 def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Graduation Gate & Emergency Kill Switch")

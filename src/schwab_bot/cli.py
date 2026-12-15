@@ -1224,6 +1224,51 @@ def _run_kalshi_demo_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_kalshi_demo_paper(args: argparse.Namespace) -> int:
+    import asyncio
+    from schwab_bot.kalshi import KalshiDemoPaperConfig, run_kalshi_demo_paper_session
+
+    data_dir = Path(args.data_dir)
+    tickers = (
+        [t.strip() for t in args.tickers.split(",") if t.strip()]
+        if getattr(args, "tickers", None)
+        else None
+    )
+    cfg = KalshiDemoPaperConfig(
+        quote_size=int(args.quote_size),
+        max_abs_inventory=int(args.max_inventory),
+        max_notional_usd=float(args.max_notional),
+        min_spread_ticks=int(args.min_spread_ticks),
+        cancel_jump_ticks=int(args.cancel_jump_ticks),
+        duration_sec=float(args.duration_sec),
+        max_tickers=int(args.max_tickers),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    try:
+        rep = asyncio.run(
+            run_kalshi_demo_paper_session(
+                data_dir=data_dir,
+                tickers=tickers,
+                series_ticker=getattr(args, "series", None),
+                paper_config=cfg,
+            )
+        )
+    except Exception as exc:
+        print(f"Kalshi Demo paper session failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Kalshi Demo Paper ({'DRY-RUN' if rep.dry_run else 'LIVE-DEMO'}, {len(rep.tickers)} tickers, "
+        f"avg={rep.avg_decision_latency_us:.2f}us): WS={rep.ws_updates_processed} | "
+        f"placed={rep.orders_placed} | canceled={rep.orders_canceled} | rejected={rep.orders_rejected} | "
+        f"bal=${rep.balance_before_usd:.2f}->${rep.balance_after_usd:.2f} | "
+        f"port=${rep.portfolio_before_usd:.2f}->${rep.portfolio_after_usd:.2f}"
+    )
+    if rep.errors:
+        print(f"  Warnings/errors ({len(rep.errors)}): {rep.errors[:3]}")
+    return 0
+
+
 def _run_schwab_auth(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     token_path = (
@@ -1424,6 +1469,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_kdemo = sub.add_parser("kalshi-demo-check", help="Verify RSA-PSS Kalshi Demo sandbox credentials (read-only)")
 
+    p_kpaper = sub.add_parser("kalshi-demo-paper", help="Run Stage 2 Kalshi Demo WebSocket L2 passive MM session (play money)")
+    p_kpaper.add_argument("--tickers", default=None, help="Comma-separated Demo tickers (auto-discovers if omitted)")
+    p_kpaper.add_argument("--series", default=None, help="Optional series filter for auto-discovery")
+    p_kpaper.add_argument("--duration-sec", type=float, default=30.0)
+    p_kpaper.add_argument("--max-tickers", type=int, default=2)
+    p_kpaper.add_argument("--quote-size", type=int, default=2)
+    p_kpaper.add_argument("--max-inventory", type=int, default=6)
+    p_kpaper.add_argument("--max-notional", type=float, default=25.0)
+    p_kpaper.add_argument("--min-spread-ticks", type=int, default=200)
+    p_kpaper.add_argument("--cancel-jump-ticks", type=int, default=300)
+    p_kpaper.add_argument("--dry-run", action="store_true", help="Shadow-quote without placing Demo orders")
+    p_kpaper.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1457,6 +1515,7 @@ def main(argv: list[str] | None = None) -> int:
         "kalshi-sim": _run_kalshi_sim,
         "kalshi-scan": _run_kalshi_scan,
         "kalshi-demo-check": _run_kalshi_demo_check,
+        "kalshi-demo-paper": _run_kalshi_demo_paper,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }

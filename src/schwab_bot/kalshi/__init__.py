@@ -7,6 +7,12 @@ from schwab_bot.kalshi.demo_client import (
     sign_kalshi_request,
     stream_kalshi_ws_l2,
 )
+from schwab_bot.kalshi.demo_paper import (
+    KalshiDemoPaperConfig,
+    KalshiDemoPaperReport,
+    discover_active_demo_tickers,
+    run_kalshi_demo_paper_session,
+)
 from schwab_bot.kalshi.engine import (
     KALSHI_MAKER_FEE_RATE_BPS,
     KALSHI_TAKER_FEE_RATE_BPS,
@@ -48,6 +54,8 @@ __all__ = [
     "KALSHI_MAKER_FEE_RATE_BPS",
     "KALSHI_TAKER_FEE_RATE_BPS",
     "KalshiBracketEventScan",
+    "KalshiDemoPaperConfig",
+    "KalshiDemoPaperReport",
     "KalshiDemoRestClient",
     "KalshiL2Book",
     "KalshiLiveLockedError",
@@ -61,11 +69,13 @@ __all__ = [
     "PassiveMmConfig",
     "apply_kalshi_ws_message",
     "build_kalshi_auth_headers",
+    "discover_active_demo_tickers",
     "evaluate_bracket_event_exact_fees",
     "is_exhaustive_numeric_partition",
     "kalshi_fee_ticks",
     "parse_kalshi_price_to_ticks",
     "parse_rest_orderbook",
+    "run_kalshi_demo_paper_session",
     "run_kalshi_paper_sim",
     "scan_exhaustive_bracket_arb",
     "sign_kalshi_request",
