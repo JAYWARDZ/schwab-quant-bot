@@ -1384,6 +1384,33 @@ def _run_futures_sim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_options_sim(args: argparse.Namespace) -> int:
+    from schwab_bot.options import run_combined_mission_gate_suite
+
+    try:
+        results = run_combined_mission_gate_suite(
+            data_dir=Path(args.data_dir),
+            starting_equity_usd=float(args.equity),
+            refresh_vix=bool(args.refresh_vix),
+        )
+    except Exception as exc:
+        print(f"Options / Mission Gate Stage 1 sim failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"19-Year Stage 1 Comparison (Starting Equity=${float(args.equity):,.0f}, Schwab $0.65/leg + $5/spread slip):")
+    print(f"{'Portfolio / Strategy':52s} | {'CAGR':>6s} | {'MaxDD':>6s} | {'Shrp':>4s} | {'2008':>6s} | {'2020':>6s} | {'2022':>6s} | {'23-26':>6s} | {'End$':>9s}")
+    print("-" * 124)
+    for r in results:
+        def _fmt(v: float | None) -> str:
+            return f"{v:+5.1f}%" if v is not None else "   n/a"
+        print(
+            f"{r.name[:52]:52s} | {r.cagr_pct:+5.2f}% | {r.max_drawdown_pct:5.1f}% | {r.sharpe_raw:4.2f} | "
+            f"{_fmt(r.ret_2008_gfc_pct)} | {_fmt(r.ret_2020_covid_pct)} | {_fmt(r.ret_2022_bear_pct)} | "
+            f"{_fmt(r.ret_2023_2026_cagr_pct)} | ${r.ending_equity_usd:8,.0f}"
+        )
+    return 0
+
+
 def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
     import asyncio
     from schwab_bot.kalshi import (
@@ -1489,6 +1516,33 @@ def _run_futures_sim(args: argparse.Namespace) -> int:
             f"(gross=${f.gross_pnl_usd:+7.2f}, cost=${f.total_costs_usd:6.2f}), PF={f.profit_factor:4.2f}, "
             f"DD=${f.max_drawdown_usd:6.2f} ({f.max_drawdown_pct:4.1f}%), locks={f.daily_kill_hits} | "
             f"IS=${i.net_pnl_usd:+7.2f} ({i.trades}t) | OOS=${o.net_pnl_usd:+7.2f} ({o.trades}t)"
+        )
+    return 0
+
+
+def _run_options_sim(args: argparse.Namespace) -> int:
+    from schwab_bot.options import run_combined_mission_gate_suite
+
+    try:
+        results = run_combined_mission_gate_suite(
+            data_dir=Path(args.data_dir),
+            starting_equity_usd=float(args.equity),
+            refresh_vix=bool(args.refresh_vix),
+        )
+    except Exception as exc:
+        print(f"Options / Mission Gate Stage 1 sim failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"19-Year Stage 1 Comparison (Starting Equity=${float(args.equity):,.0f}, Schwab $0.65/leg + $5/spread slip):")
+    print(f"{'Portfolio / Strategy':52s} | {'CAGR':>6s} | {'MaxDD':>6s} | {'Shrp':>4s} | {'2008':>6s} | {'2020':>6s} | {'2022':>6s} | {'23-26':>6s} | {'End$':>9s}")
+    print("-" * 124)
+    for r in results:
+        def _fmt(v: float | None) -> str:
+            return f"{v:+5.1f}%" if v is not None else "   n/a"
+        print(
+            f"{r.name[:52]:52s} | {r.cagr_pct:+5.2f}% | {r.max_drawdown_pct:5.1f}% | {r.sharpe_raw:4.2f} | "
+            f"{_fmt(r.ret_2008_gfc_pct)} | {_fmt(r.ret_2020_covid_pct)} | {_fmt(r.ret_2022_bear_pct)} | "
+            f"{_fmt(r.ret_2023_2026_cagr_pct)} | ${r.ending_equity_usd:8,.0f}"
         )
     return 0
 
@@ -1785,6 +1839,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_fut.add_argument("--refresh", action="store_true", help="Force refresh Yahoo Finance cache")
     p_fut.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_opt = sub.add_parser(
+        "options-sim",
+        help="Run 19-year Stage 1 zero-leverage XSP options overlay, VIX/VIX3M filter, and Turn-of-Month comparison ($0)",
+    )
+    p_opt.add_argument("--equity", type=float, default=2000.0)
+    p_opt.add_argument("--refresh-vix", action="store_true", help="Force refresh ^VIX and ^VIX3M from Yahoo Finance")
+    p_opt.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1822,6 +1884,7 @@ def main(argv: list[str] | None = None) -> int:
         "kalshi-shadow-sim": _run_kalshi_shadow_sim,
         "kalshi-fv-sim": _run_kalshi_fv_sim,
         "futures-sim": _run_futures_sim,
+        "options-sim": _run_options_sim,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }
