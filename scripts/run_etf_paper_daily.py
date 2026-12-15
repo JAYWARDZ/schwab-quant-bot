@@ -88,7 +88,21 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.force:
         cli_args.append("--force")
-    return bot_main(cli_args)
+    rc = bot_main(cli_args)
+
+    # Also advance the parallel Core Blend (50% Track A + 50% Macro Trend + Defensive News/VIX Shield)
+    blend_args = [
+        "core-blend",
+        "--equity",
+        str(args.equity),
+        "--data-dir",
+        str(data_dir),
+        "--refresh",
+    ]
+    if args.force:
+        blend_args.append("--force")
+    rc_blend = bot_main(blend_args)
+    return rc if rc != 0 else rc_blend
 
 
 if __name__ == "__main__":

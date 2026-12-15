@@ -1466,6 +1466,63 @@ def _run_dma_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_news_shield(args: argparse.Namespace) -> int:
+    from schwab_bot.data.news_shield import fetch_live_news_shield
+    from schwab_bot.options import fetch_or_load_vix_series
+
+    data_dir = Path(args.data_dir)
+    etf_dir = data_dir / "cache" / "etf_daily"
+    vix_map = fetch_or_load_vix_series("^VIX", cache_dir=etf_dir, refresh=bool(args.refresh_vix))
+    vix3m_map = fetch_or_load_vix_series("^VIX3M", cache_dir=etf_dir, refresh=bool(args.refresh_vix))
+    vix_val = list(vix_map.values())[-1] if vix_map else None
+    vix3m_val = list(vix3m_map.values())[-1] if vix3m_map else None
+
+    shield = fetch_live_news_shield(
+        lookback_hours=int(args.hours),
+        vix=vix_val,
+        vix3m=vix3m_val,
+        data_dir=data_dir,
+    )
+    print(
+        f"Defensive News/Macro Shield [{shield.status}] (risk_scale={shield.risk_scale_factor:.2f}x, "
+        f"VIX={shield.vix} vs VIX3M={shield.vix3m}, headlines={shield.headlines_analyzed}, "
+        f"neg={shield.negative_headlines}, severe={shield.severe_keyword_hits}):"
+    )
+    for r in shield.reasons:
+        print(f"  Reason: {r}")
+    for h in shield.top_headlines[:5]:
+        print(f"  - [{h['sentiment']:8s}] ({h['publisher']}) {h['title']}")
+    if shield.error:
+        print(f"  Warning: {shield.error}")
+    return 0
+
+
+def _run_core_blend(args: argparse.Namespace) -> int:
+    from schwab_bot.options import run_core_blend_paper_step
+
+    try:
+        res = run_core_blend_paper_step(
+            data_dir=Path(args.data_dir),
+            starting_equity_usd=float(args.equity),
+            refresh=bool(args.refresh),
+            slippage_bps=float(args.slippage_bps),
+            force=bool(args.force),
+            use_live_news=not bool(args.no_news),
+        )
+    except Exception as exc:
+        print(f"Core Blend paper runner failed: {exc}", file=sys.stderr)
+        return 1
+
+    status_tag = "SKIPPED-DUP" if res.skipped_duplicate else "PAPER-EXECUTED"
+    print(
+        f"Core Blend [{status_tag}] ({res.trade_date}, Day {res.trading_days_completed}): "
+        f"equity=${res.equity_before_usd:,.2f}->${res.equity_after_usd:,.2f} | cash=${res.cash_after_usd:,.2f} | "
+        f"regime={res.track_a_regime} | shield={res.news_shield_status} ({res.news_risk_scale:.2f}x, VIX={res.vix}/{res.vix3m})"
+    )
+    print(f"  Target Weights: {res.target_weights} | Positions: {res.positions_after} | Orders: {len(res.orders)}")
+    return 0
+
+
 def _run_kalshi_fv_sim(args: argparse.Namespace) -> int:
     import asyncio
     from schwab_bot.kalshi import (
@@ -1654,6 +1711,63 @@ def _run_dma_plan(args: argparse.Namespace) -> int:
     for t in BROKER_TIERS:
         status = "UNLOCKED" if start >= t.min_equity_usd else f"needs ${t.min_equity_usd:,.0f}"
         print(f"  [{status:14s}] {t.tier_name} ({t.brokers}): {t.key_unlocks}")
+    return 0
+
+
+def _run_news_shield(args: argparse.Namespace) -> int:
+    from schwab_bot.data.news_shield import fetch_live_news_shield
+    from schwab_bot.options import fetch_or_load_vix_series
+
+    data_dir = Path(args.data_dir)
+    etf_dir = data_dir / "cache" / "etf_daily"
+    vix_map = fetch_or_load_vix_series("^VIX", cache_dir=etf_dir, refresh=bool(args.refresh_vix))
+    vix3m_map = fetch_or_load_vix_series("^VIX3M", cache_dir=etf_dir, refresh=bool(args.refresh_vix))
+    vix_val = list(vix_map.values())[-1] if vix_map else None
+    vix3m_val = list(vix3m_map.values())[-1] if vix3m_map else None
+
+    shield = fetch_live_news_shield(
+        lookback_hours=int(args.hours),
+        vix=vix_val,
+        vix3m=vix3m_val,
+        data_dir=data_dir,
+    )
+    print(
+        f"Defensive News/Macro Shield [{shield.status}] (risk_scale={shield.risk_scale_factor:.2f}x, "
+        f"VIX={shield.vix} vs VIX3M={shield.vix3m}, headlines={shield.headlines_analyzed}, "
+        f"neg={shield.negative_headlines}, severe={shield.severe_keyword_hits}):"
+    )
+    for r in shield.reasons:
+        print(f"  Reason: {r}")
+    for h in shield.top_headlines[:5]:
+        print(f"  - [{h['sentiment']:8s}] ({h['publisher']}) {h['title']}")
+    if shield.error:
+        print(f"  Warning: {shield.error}")
+    return 0
+
+
+def _run_core_blend(args: argparse.Namespace) -> int:
+    from schwab_bot.options import run_core_blend_paper_step
+
+    try:
+        res = run_core_blend_paper_step(
+            data_dir=Path(args.data_dir),
+            starting_equity_usd=float(args.equity),
+            refresh=bool(args.refresh),
+            slippage_bps=float(args.slippage_bps),
+            force=bool(args.force),
+            use_live_news=not bool(args.no_news),
+        )
+    except Exception as exc:
+        print(f"Core Blend paper runner failed: {exc}", file=sys.stderr)
+        return 1
+
+    status_tag = "SKIPPED-DUP" if res.skipped_duplicate else "PAPER-EXECUTED"
+    print(
+        f"Core Blend [{status_tag}] ({res.trade_date}, Day {res.trading_days_completed}): "
+        f"equity=${res.equity_before_usd:,.2f}->${res.equity_after_usd:,.2f} | cash=${res.cash_after_usd:,.2f} | "
+        f"regime={res.track_a_regime} | shield={res.news_shield_status} ({res.news_risk_scale:.2f}x, VIX={res.vix}/{res.vix3m})"
+    )
+    print(f"  Target Weights: {res.target_weights} | Positions: {res.positions_after} | Orders: {len(res.orders)}")
     return 0
 
 
@@ -1972,6 +2086,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_dma.add_argument("--monthly", type=float, default=1000.0)
     p_dma.add_argument("--cagr", type=float, default=0.12)
 
+    p_ns = sub.add_parser("news-shield", help="Evaluate live Polygon financial news + VIX/VIX3M defensive risk shield")
+    p_ns.add_argument("--hours", type=int, default=24, help="Headline lookback window in hours")
+    p_ns.add_argument("--refresh-vix", action="store_true")
+    p_ns.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
+    p_cb = sub.add_parser("core-blend", help="Run parallel daily Stage 2 paper step for Core Blend (Track A + Macro Trend + News Shield)")
+    p_cb.add_argument("--equity", type=float, default=2000.0)
+    p_cb.add_argument("--refresh", action="store_true")
+    p_cb.add_argument("--slippage-bps", type=float, default=5.0)
+    p_cb.add_argument("--force", action="store_true")
+    p_cb.add_argument("--no-news", action="store_true", help="Use VIX/VIX3M only without querying Polygon news")
+    p_cb.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -2012,6 +2139,8 @@ def main(argv: list[str] | None = None) -> int:
         "options-sim": _run_options_sim,
         "macro-wheel-sim": _run_macro_wheel_sim,
         "dma-plan": _run_dma_plan,
+        "news-shield": _run_news_shield,
+        "core-blend": _run_core_blend,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }

@@ -1,0 +1,309 @@
+"""Stage 2 parallel daily paper runner for Core Blend (50% Track A + 50% Method #3a Macro Trend) + News Shield.
+
+Runs cleanly alongside Track A (`etf_paper_state.json`) in its own isolated state files
+(`data/core_blend_paper_state.json` & `data/core_blend_rebalance_log.jsonl`) so Track A's
+5-day graduation is never disturbed while Core Blend builds its own audited daily paper record.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from schwab_bot.data.etf_daily import EtfDailyDataLoader
+from schwab_bot.data.news_shield import NewsShieldAssessment, fetch_live_news_shield
+from schwab_bot.engine.etf_swing import (
+    DEFAULT_CASH_ETF,
+    DEFAULT_ETF_UNIVERSE,
+    EtfSwingConfig,
+    EtfSwingPortfolioEngine,
+)
+from schwab_bot.options.macro_wheel import (
+    DEFAULT_MACRO_TREND_UNIVERSE,
+    DailyMacroTrendConfig,
+    compute_macro_trend_weights,
+    load_or_fetch_macro_daily_bars,
+)
+from schwab_bot.options.xsp_overlay import fetch_or_load_vix_series
+
+# Defensive safe-haven ETFs that should NOT be trimmed into SGOV when News/VIX Shield fires
+SAFE_HAVEN_ETFS: frozenset[str] = frozenset({DEFAULT_CASH_ETF, "TLT", "GLD", "UUP", "SHY"})
+
+
+@dataclass
+class CoreBlendPaperResult:
+    trade_date: str
+    executed_at_utc: str
+    skipped_duplicate: bool
+    equity_before_usd: float
+    equity_after_usd: float
+    cash_after_usd: float
+    trading_days_completed: int
+    track_a_regime: str
+    news_shield_status: str
+    news_risk_scale: float
+    vix: float | None
+    vix3m: float | None
+    target_weights: dict[str, float]
+    positions_after: dict[str, int]
+    orders: list[dict[str, Any]] = field(default_factory=list)
+    shield_reasons: list[str] = field(default_factory=list)
+    top_headlines: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def compute_shielded_core_blend_weights(
+    *,
+    track_a_weights: dict[str, float],
+    macro_trend_weights: dict[str, float],
+    risk_scale_factor: float = 1.0,
+    track_a_share: float = 0.50,
+    macro_share: float = 0.50,
+) -> dict[str, float]:
+    """Blend Track A + Method #3a Macro Trend (zero leverage) and apply Defensive News/VIX Shield."""
+    raw: dict[str, float] = {}
+    for s, w in track_a_weights.items():
+        if s != DEFAULT_CASH_ETF and w > 0.0:
+            raw[s] = raw.get(s, 0.0) + w * track_a_share
+    for s, w in macro_trend_weights.items():
+        if s != DEFAULT_CASH_ETF and w > 0.0:
+            raw[s] = raw.get(s, 0.0) + w * macro_share
+
+    scale = max(0.0, min(1.0, float(risk_scale_factor)))
+    scaled: dict[str, float] = {}
+    for s, w in raw.items():
+        # Only trim risky equity/cyclical sleeves when shield is AMBER/RED; preserve safe havens (TLT/GLD/UUP)
+        eff_w = w if s in SAFE_HAVEN_ETFS else (w * scale)
+        if eff_w > 1e-4:
+            scaled[s] = eff_w
+
+    tot = sum(scaled.values())
+    if tot > 1.0:
+        scaled = {s: w / tot for s, w in scaled.items()}
+        tot = 1.0
+
+    sgov_w = max(0.0, 1.0 - tot)
+    out = {s: round(w, 6) for s, w in sorted(scaled.items())}
+    if sgov_w > 1e-4:
+        out[DEFAULT_CASH_ETF] = round(sgov_w, 6)
+    return out
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def run_core_blend_paper_step(
+    *,
+    data_dir: Path,
+    starting_equity_usd: float = 2000.0,
+    refresh: bool = True,
+    slippage_bps: float = 5.0,
+    force: bool = False,
+    use_live_news: bool = True,
+    shield_override: NewsShieldAssessment | None = None,
+) -> CoreBlendPaperResult:
+    """Execute one idempotent EOD paper step for Core Blend + VIX/VIX3M + Defensive Live News Shield."""
+    data_dir = Path(data_dir)
+    etf_dir = data_dir / "cache" / "etf_daily"
+    all_syms = sorted(set(DEFAULT_ETF_UNIVERSE) | set(DEFAULT_MACRO_TREND_UNIVERSE) | {DEFAULT_CASH_ETF})
+
+    # Refresh/load daily bars
+    loader = EtfDailyDataLoader(etf_dir)
+    frames: dict[str, list[Any]] = {}
+    for sym in all_syms:
+        if sym in DEFAULT_ETF_UNIVERSE or sym == DEFAULT_CASH_ETF:
+            bars = loader.load_symbol(sym, refresh=refresh, source="yahoo" if refresh else "cache")
+            if not bars:
+                bars = load_or_fetch_macro_daily_bars(sym, cache_dir=etf_dir, refresh=refresh)
+        else:
+            bars = load_or_fetch_macro_daily_bars(sym, cache_dir=etf_dir, refresh=refresh)
+        if bars:
+            frames[sym] = bars
+
+    vix_map = fetch_or_load_vix_series("^VIX", cache_dir=etf_dir, refresh=refresh)
+    vix3m_map = fetch_or_load_vix_series("^VIX3M", cache_dir=etf_dir, refresh=refresh)
+
+    # Align on common dates of core Track A + Macro symbols
+    core_syms = [s for s in set(DEFAULT_ETF_UNIVERSE) | set(DEFAULT_MACRO_TREND_UNIVERSE) if s in frames and len(frames[s]) >= 210]
+    by_sym_date = {s: {b.trade_date: b for b in frames[s]} for s in core_syms}
+    common_dates = sorted(set.intersection(*(set(m.keys()) for m in by_sym_date.values())))
+    if len(common_dates) < 205:
+        raise RuntimeError(f"Insufficient aligned daily history for Core Blend ({len(common_dates)} days)")
+
+    latest_date = common_dates[-1]
+    latest_prices: dict[str, float] = {s: by_sym_date[s][latest_date].close for s in core_syms}
+    sgov_bars = frames.get(DEFAULT_CASH_ETF) or []
+    latest_prices[DEFAULT_CASH_ETF] = sgov_bars[-1].close if sgov_bars else 100.50
+
+    # 1. Track A snapshot on latest date
+    etf_engine = EtfSwingPortfolioEngine(EtfSwingConfig())
+    last_snap = None
+    for d in common_dates:
+        bars_today = {s: by_sym_date[s][d] for s in DEFAULT_ETF_UNIVERSE if s in by_sym_date}
+        last_snap = etf_engine.step(d, bars_today, equity=starting_equity_usd, cash_etf_price=latest_prices[DEFAULT_CASH_ETF])
+    assert last_snap is not None
+    track_a_weights = dict(last_snap.target_weights)
+
+    # 2. Method #3a Macro Trend weights on latest date
+    hist_closes = {s: [by_sym_date[s][d].close for d in common_dates] for s in DEFAULT_MACRO_TREND_UNIVERSE if s in by_sym_date}
+    macro_weights = compute_macro_trend_weights(hist_closes, DailyMacroTrendConfig())
+
+    # 3. Live VIX/VIX3M + Defensive News Shield
+    vix_val = vix_map.get(latest_date) or (list(vix_map.values())[-1] if vix_map else None)
+    vix3m_val = vix3m_map.get(latest_date) or (list(vix3m_map.values())[-1] if vix3m_map else None)
+    if shield_override is not None:
+        shield = shield_override
+    elif use_live_news:
+        shield = fetch_live_news_shield(vix=vix_val, vix3m=vix3m_val, data_dir=data_dir)
+    else:
+        from schwab_bot.data.news_shield import evaluate_news_shield
+
+        shield = evaluate_news_shield([], vix=vix_val, vix3m=vix3m_val, source="vix_only")
+
+    target_weights = compute_shielded_core_blend_weights(
+        track_a_weights=track_a_weights,
+        macro_trend_weights=macro_weights,
+        risk_scale_factor=shield.risk_scale_factor,
+    )
+
+    # 4. Load / update isolated Core Blend paper portfolio state
+    state_path = data_dir / "core_blend_paper_state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    else:
+        state = {
+            "starting_equity_usd": float(starting_equity_usd),
+            "cash_usd": float(starting_equity_usd),
+            "positions": {},
+            "last_trade_date": None,
+            "trading_days_completed": 0,
+            "equity_curve": [],
+        }
+
+    positions: dict[str, int] = {k: int(v) for k, v in (state.get("positions") or {}).items() if int(v) > 0}
+    cash = float(state.get("cash_usd", starting_equity_usd))
+    eq_before = cash + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if state.get("last_trade_date") == latest_date.isoformat() and not force:
+        return CoreBlendPaperResult(
+            trade_date=latest_date.isoformat(),
+            executed_at_utc=now_iso,
+            skipped_duplicate=True,
+            equity_before_usd=round(eq_before, 2),
+            equity_after_usd=round(eq_before, 2),
+            cash_after_usd=round(cash, 2),
+            trading_days_completed=int(state.get("trading_days_completed", 0)),
+            track_a_regime=last_snap.regime_decision.regime.value,
+            news_shield_status=shield.status,
+            news_risk_scale=shield.risk_scale_factor,
+            vix=shield.vix,
+            vix3m=shield.vix3m,
+            target_weights=target_weights,
+            positions_after=positions,
+            orders=[],
+            shield_reasons=list(shield.reasons),
+            top_headlines=list(shield.top_headlines[:5]),
+        )
+
+    # Compute whole-share targets & execute paper LIMIT rebalances (SELLs first, $0 commission, conservative slippage)
+    target_shares: dict[str, int] = {}
+    for sym, w in target_weights.items():
+        px = latest_prices.get(sym, 0.0)
+        if px > 0.0:
+            target_shares[sym] = int((eq_before * w) // px)
+
+    slip = max(0.0, float(slippage_bps)) / 10_000.0
+    orders: list[dict[str, Any]] = []
+    all_trade_syms = sorted(set(positions) | set(target_shares))
+    for side_pass in ("SELL", "BUY"):
+        for sym in all_trade_syms:
+            cur_q = positions.get(sym, 0)
+            tgt_q = target_shares.get(sym, 0)
+            delta = tgt_q - cur_q
+            px = latest_prices.get(sym, 0.0)
+            if px <= 0.0:
+                continue
+            if side_pass == "SELL" and delta < 0:
+                sh = abs(delta)
+                fill_px = round(px * (1.0 - slip), 4)
+                cash += sh * fill_px
+                new_q = cur_q - sh
+                if new_q > 0:
+                    positions[sym] = new_q
+                else:
+                    positions.pop(sym, None)
+                orders.append({"symbol": sym, "side": "SELL", "shares": sh, "fill_price": fill_px, "commission": 0.0})
+            elif side_pass == "BUY" and delta > 0:
+                fill_px = round(px * (1.0 + slip), 4)
+                max_aff = int(cash // fill_px) if fill_px > 0 else 0
+                sh = min(delta, max_aff)
+                if sh > 0:
+                    cash -= sh * fill_px
+                    positions[sym] = cur_q + sh
+                    orders.append({"symbol": sym, "side": "BUY", "shares": sh, "fill_price": fill_px, "commission": 0.0})
+
+    eq_after = cash + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
+    days_done = int(state.get("trading_days_completed", 0)) + (0 if state.get("last_trade_date") == latest_date.isoformat() else 1)
+
+    state["cash_usd"] = round(cash, 2)
+    state["positions"] = dict(sorted(positions.items()))
+    state["last_trade_date"] = latest_date.isoformat()
+    state["trading_days_completed"] = days_done
+    state["current_equity_usd"] = round(eq_after, 2)
+    state["last_regime"] = last_snap.regime_decision.regime.value
+    state["last_news_shield"] = {
+        "status": shield.status,
+        "risk_scale_factor": shield.risk_scale_factor,
+        "vix": shield.vix,
+        "vix3m": shield.vix3m,
+        "reasons": shield.reasons,
+        "top_headlines": shield.top_headlines[:5],
+    }
+    state["target_weights"] = target_weights
+    curve = list(state.get("equity_curve") or [])
+    curve.append(
+        {
+            "date": latest_date.isoformat(),
+            "equity_usd": round(eq_after, 2),
+            "cash_usd": round(cash, 2),
+            "regime": last_snap.regime_decision.regime.value,
+            "shield": shield.status,
+        }
+    )
+    state["equity_curve"] = curve[-500:]
+    _write_json(state_path, state)
+
+    result = CoreBlendPaperResult(
+        trade_date=latest_date.isoformat(),
+        executed_at_utc=now_iso,
+        skipped_duplicate=False,
+        equity_before_usd=round(eq_before, 2),
+        equity_after_usd=round(eq_after, 2),
+        cash_after_usd=round(cash, 2),
+        trading_days_completed=days_done,
+        track_a_regime=last_snap.regime_decision.regime.value,
+        news_shield_status=shield.status,
+        news_risk_scale=shield.risk_scale_factor,
+        vix=shield.vix,
+        vix3m=shield.vix3m,
+        target_weights=target_weights,
+        positions_after=dict(sorted(positions.items())),
+        orders=orders,
+        shield_reasons=list(shield.reasons),
+        top_headlines=list(shield.top_headlines[:5]),
+    )
+    log_path = data_dir / "core_blend_rebalance_log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(result.to_dict()) + "\n")
+    return result
