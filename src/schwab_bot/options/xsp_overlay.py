@@ -112,16 +112,22 @@ def fetch_or_load_vix_series(
 
     p1 = int(datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc).timestamp())
     p2 = int(datetime.now(timezone.utc).timestamp())
-    with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-        resp = client.get(
-            f"{DEFAULT_YAHOO_CHART_URL}/{yahoo_symbol}",
-            params={"period1": p1, "period2": p2, "interval": "1d"},
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        resp.raise_for_status()
-        res = (((resp.json() or {}).get("chart") or {}).get("result") or [{}])[0]
-        ts = res.get("timestamp") or []
-        closes = (((res.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            resp = client.get(
+                f"{DEFAULT_YAHOO_CHART_URL}/{yahoo_symbol}",
+                params={"period1": p1, "period2": p2, "interval": "1d"},
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            resp.raise_for_status()
+            res = (((resp.json() or {}).get("chart") or {}).get("result") or [{}])[0]
+            ts = res.get("timestamp") or []
+            closes = (((res.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+    except (httpx.HTTPError, OSError, ValueError):
+        if cache_path.exists():
+            df = pd.read_parquet(cache_path)
+            return {pd.Timestamp(r.trade_date).date(): float(r.close) for r in df.itertuples(index=False)}
+        raise
 
     rows: list[dict[str, Any]] = []
     for raw_t, raw_c in zip(ts, closes):

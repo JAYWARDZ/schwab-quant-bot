@@ -1251,7 +1251,12 @@ def test_live_kill_switch_succeeds_without_paper_graduation_and_ui_resets_halt(
     assert list(at.exception) == []
     reset_btn = next(b for b in at.button if b.key == "btn_reset_kill_switch")
     assert "Reset Kill Switch" in reset_btn.label
+    # Accidental tap without confirmation checkbox must NOT clear kill switch
     reset_btn.click().run(timeout=20)
+    assert json.loads((tmp_path / "kill_switch.json").read_text(encoding="utf-8"))["active"] is True
+    # Confirming checkbox then clicking Reset clears both flags
+    at.checkbox(key="chk_confirm_kill_switch").set_value(True).run(timeout=20)
+    next(b for b in at.button if b.key == "btn_reset_kill_switch").click().run(timeout=20)
     assert json.loads((tmp_path / "kill_switch.json").read_text(encoding="utf-8"))["active"] is False
     assert json.loads((tmp_path / "paper_state.json").read_text(encoding="utf-8"))["halted"] is False
 

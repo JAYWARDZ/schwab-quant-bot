@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+import json
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+import pandas as pd
+import pytest
+
 from schwab_bot.data.news_shield import (
     NewsHeadlineItem,
     evaluate_news_shield,
+    fetch_live_news_shield,
     parse_polygon_news_item,
 )
-from schwab_bot.options import compute_shielded_core_blend_weights
+from schwab_bot.options import (
+    CoreBlendHaltedError,
+    compute_shielded_core_blend_weights,
+    fetch_or_load_vix_series,
+    run_core_blend_paper_step,
+)
+from schwab_bot.options.core_blend_runner import _resolve_latest_series_value
 
 
 def test_parse_polygon_news_and_evaluate_green_amber_red_states():
@@ -80,3 +96,134 @@ def test_shielded_core_blend_trims_equities_but_preserves_safe_havens():
     assert abs(w["TLT"] - 0.15) < 1e-5   # 0.30 * 0.50 (untrimmed safe haven)
     assert abs(w["SGOV"] - 0.45) < 1e-5  # Remainder swept cleanly into SGOV
     assert abs(sum(w.values()) - 1.0) < 1e-5
+
+
+def test_news_shield_uses_bearer_header_redacts_secrets_and_word_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secret_key = "poly_super_secret_key_12345"
+    captured: list[dict[str, object]] = []
+
+    class _FailClient:
+        def __init__(self, *args, **kwargs):
+            captured.append({"headers": dict(kwargs.get("headers") or {})})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            captured.append({"url": url, "params": dict(params or {})})
+            raise httpx.HTTPError(f"boom calling {url}?apiKey={secret_key}")
+
+    monkeypatch.setattr(httpx, "Client", _FailClient)
+    assessment = fetch_live_news_shield(
+        tickers=("SPY", "QQQ", "TLT"),
+        vix=18.0,
+        vix3m=20.0,
+        api_key=secret_key,
+        data_dir=tmp_path,
+        request_delay_sec=0.0,
+    )
+    assert captured[0]["headers"] == {"Authorization": f"Bearer {secret_key}"}
+    assert "apiKey" not in (captured[1]["params"] or {})
+    assert assessment.error is not None
+    assert secret_key not in assessment.error
+    assert "[REDACTED]" in assessment.error
+    saved = (tmp_path / "news_shield_latest.json").read_text(encoding="utf-8")
+    assert secret_key not in saved
+
+    # Word-boundary keyword matching catches "CPI:" without false-matching "topic"
+    h_cpi = parse_polygon_news_item({"title": "Hot CPI: inflation surprises markets"})
+    h_topic = parse_polygon_news_item({"title": "Top topic for ETF investors"})
+    assert h_cpi is not None and "cpi" in h_cpi.matched_caution
+    assert h_topic is not None and not h_topic.matched_caution
+
+
+def test_core_blend_kill_switch_vix_staleness_and_cache_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1. Active kill switch blocks Core Blend execution
+    (tmp_path / "kill_switch.json").write_text(json.dumps({"active": True}), encoding="utf-8")
+    with pytest.raises(CoreBlendHaltedError, match="kill switch is ACTIVE"):
+        run_core_blend_paper_step(data_dir=tmp_path, refresh=False, use_live_news=False)
+
+    # 2. Unsorted VIX map picks most recent date <= target, and rejects stale (>7d) data
+    unsorted_vix = {date(2026, 12, 10): 19.0, date(2026, 12, 15): 25.4, date(2026, 12, 12): 21.0}
+    assert _resolve_latest_series_value(unsorted_vix, date(2026, 12, 16)) == pytest.approx(25.4)
+    assert _resolve_latest_series_value(unsorted_vix, date(2026, 12, 30)) is None
+
+    # 3. fetch_or_load_vix_series(refresh=True) falls back to cached Parquet on network failure
+    cache_dir = tmp_path / "etf_daily"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"trade_date": "2026-12-15", "close": 24.75}]).to_parquet(
+        cache_dir / "VIX_daily.parquet", index=False
+    )
+
+    class _BrokenClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(httpx, "Client", _BrokenClient)
+    recovered = fetch_or_load_vix_series("^VIX", cache_dir=cache_dir, refresh=True)
+    assert recovered == {date(2026, 12, 15): 24.75}
+
+
+def test_daily_cron_script_loads_dotenv_and_resets_core_blend(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+    import os
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "run_etf_paper_daily.py"
+    spec = importlib.util.spec_from_file_location("run_etf_paper_daily_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("POLYGON_API_KEY=cron_loaded_test_key\n", encoding="utf-8")
+    monkeypatch.delenv("POLYGON_API_KEY", raising=False)
+    monkeypatch.delenv("SCHWAB_BOT_DISABLE_DOTENV", raising=False)
+    monkeypatch.setenv("SCHWAB_BOT_ENV_FILE", str(env_file))
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("etf_paper_state.json", "core_blend_paper_state.json", "core_blend_rebalance_log.jsonl"):
+        (data_dir / fname).write_text("{}", encoding="utf-8")
+
+    invoked: list[tuple[list[str], str]] = []
+
+    def _fake_bot_main(argv: list[str]) -> int:
+        invoked.append((list(argv), os.environ.get("POLYGON_API_KEY", "")))
+        return 0
+
+    monkeypatch.setattr(mod, "bot_main", _fake_bot_main)
+    monkeypatch.setattr(
+        mod,
+        "should_run_now",
+        lambda now_et, slot, force=False: (True, "test run"),
+    )
+    rc = mod.main(["--slot", "regular", "--data-dir", str(data_dir), "--reset-paper"])
+    assert rc == 0
+    assert not (data_dir / "etf_paper_state.json").exists()
+    assert not (data_dir / "core_blend_paper_state.json").exists()
+    assert not (data_dir / "core_blend_rebalance_log.jsonl").exists()
+    assert len(invoked) == 2
+    assert invoked[0][0][0] == "etf-swing"
+    assert invoked[1][0][0] == "core-blend"
+    assert invoked[1][1] == "cron_loaded_test_key"

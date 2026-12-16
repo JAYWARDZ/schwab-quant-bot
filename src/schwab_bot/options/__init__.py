@@ -10,6 +10,7 @@ from schwab_bot.options.black_scholes import (
     implied_volatility_bsm,
 )
 from schwab_bot.options.core_blend_runner import (
+    CoreBlendHaltedError,
     CoreBlendPaperResult,
     compute_shielded_core_blend_weights,
     run_core_blend_paper_step,
@@ -40,6 +41,7 @@ from schwab_bot.options.xsp_overlay import (
 
 __all__ = [
     "CashSecuredWheelConfig",
+    "CoreBlendHaltedError",
     "CoreBlendPaperResult",
     "DEFAULT_MACRO_TREND_UNIVERSE",
     "DailyMacroTrendConfig",

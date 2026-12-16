@@ -10,6 +10,10 @@ use schwab_core::execution_port::{
     OrderSubmitMeta,
 };
 use schwab_core::incremental::{create_signal_engine, BarEvent, QuoteEvent};
+use schwab_core::options::{
+    bsm_price_and_greeks, evaluate_option_quote, find_strike_for_delta, implied_volatility_bsm,
+    OptionQuoteGateConfig, OptionType, OptionValuation,
+};
 use schwab_core::session::{parse_hhmm_to_sec, OrderSession, SessionMode, SessionPolicy};
 use schwab_core::strategy_core::{CoreConfig, StrategyCore};
 use schwab_core::ticks::{
@@ -577,4 +581,143 @@ fn conformance_strategy_core_full_lifecycle_1to1() {
         root["expected_final_settled_cash_ticks"].as_i64()
     );
     assert!(!core.symbol_locked);
+}
+
+#[test]
+fn conformance_bsm_options_1to1() {
+    let data = load_fixture("bsm_options.json");
+    let root = data.as_obj();
+
+    let parse_ot = |s: &str| match s {
+        "call" => OptionType::Call,
+        "put" => OptionType::Put,
+        other => panic!("unexpected option_type: {other}"),
+    };
+
+    for c in root["pricing_cases"].as_arr() {
+        let o = c.as_obj();
+        let got = bsm_price_and_greeks(
+            parse_ot(o["option_type"].as_str()),
+            o["spot"].as_f64(),
+            o["strike"].as_f64(),
+            o["t_years"].as_f64(),
+            o["rate"].as_f64(),
+            o["dividend_yield"].as_f64(),
+            o["sigma"].as_f64(),
+        );
+        let exp = o["expected"].as_obj();
+        assert!((got.price - exp["price"].as_f64()).abs() < 1e-4, "price mismatch");
+        assert!((got.delta - exp["delta"].as_f64()).abs() < 1e-5, "delta mismatch");
+        assert!((got.gamma - exp["gamma"].as_f64()).abs() < 1e-6, "gamma mismatch");
+        assert!(
+            (got.theta_per_day - exp["theta_per_day"].as_f64()).abs() < 1e-5,
+            "theta mismatch"
+        );
+        assert!(
+            (got.vega_per_1pct - exp["vega_per_1pct"].as_f64()).abs() < 1e-5,
+            "vega mismatch"
+        );
+        assert!(
+            (got.rho_per_1pct - exp["rho_per_1pct"].as_f64()).abs() < 1e-5,
+            "rho mismatch"
+        );
+    }
+
+    for c in root["iv_cases"].as_arr() {
+        let o = c.as_obj();
+        let got = implied_volatility_bsm(
+            parse_ot(o["option_type"].as_str()),
+            o["market_price"].as_f64(),
+            o["spot"].as_f64(),
+            o["strike"].as_f64(),
+            o["t_years"].as_f64(),
+            o["rate"].as_f64(),
+            o["dividend_yield"].as_f64(),
+        );
+        match &o["expected_iv"] {
+            JsonVal::Null => assert!(got.is_none(), "expected None IV"),
+            JsonVal::Num(exp_iv) => {
+                let solved = got.expect("expected converged IV");
+                assert!((solved - exp_iv).abs() < 1e-4, "IV mismatch: {solved} vs {exp_iv}");
+            }
+            other => panic!("unexpected expected_iv: {other:?}"),
+        }
+    }
+
+    for c in root["strike_cases"].as_arr() {
+        let o = c.as_obj();
+        let got = find_strike_for_delta(
+            parse_ot(o["option_type"].as_str()),
+            o["spot"].as_f64(),
+            o["target_abs_delta"].as_f64(),
+            o["t_years"].as_f64(),
+            o["rate"].as_f64(),
+            o["dividend_yield"].as_f64(),
+            o["sigma"].as_f64(),
+            o["step"].as_f64(),
+        );
+        assert!(
+            (got - o["expected_strike"].as_f64()).abs() < 1e-9,
+            "strike mismatch: {got} vs {}",
+            o["expected_strike"].as_f64()
+        );
+    }
+
+    for c in root["quote_cases"].as_arr() {
+        let o = c.as_obj();
+        let name = o["name"].as_str();
+        let vo = o["val"].as_obj();
+        let val = OptionValuation {
+            option_type: parse_ot(vo["option_type"].as_str()),
+            price: vo["price"].as_f64(),
+            delta: vo["delta"].as_f64(),
+            gamma: vo["gamma"].as_f64(),
+            theta_per_day: vo["theta_per_day"].as_f64(),
+            vega_per_1pct: vo["vega_per_1pct"].as_f64(),
+            rho_per_1pct: vo["rho_per_1pct"].as_f64(),
+            intrinsic: vo["intrinsic"].as_f64(),
+            extrinsic: vo["extrinsic"].as_f64(),
+        };
+        let co = o["cfg"].as_obj();
+        let cfg = OptionQuoteGateConfig {
+            min_net_edge_usd_per_share: co["min_net_edge_usd_per_share"].as_f64(),
+            max_spread_pct: co["max_spread_pct"].as_f64(),
+            min_dte_days: co["min_dte_days"].as_f64(),
+            max_dte_days: co["max_dte_days"].as_f64(),
+            min_abs_delta: co["min_abs_delta"].as_f64(),
+            max_abs_delta: co["max_abs_delta"].as_f64(),
+            commission_per_contract_usd: co["commission_per_contract_usd"].as_f64(),
+            cash_collateral_budget_usd: co["cash_collateral_budget_usd"].as_f64(),
+            contracts: co["contracts"].as_i64(),
+            owned_underlying_shares: co["owned_underlying_shares"].as_i64(),
+        };
+        let got = evaluate_option_quote(
+            val,
+            o["strike"].as_f64(),
+            o["dte_days"].as_f64(),
+            o["bid"].as_f64(),
+            o["ask"].as_f64(),
+            cfg,
+        );
+        let exp = o["expected"].as_obj();
+        assert_eq!(got.action, exp["action"].as_str(), "{name}: action mismatch");
+        assert_eq!(got.reason, exp["reason"].as_str(), "{name}: reason mismatch");
+        assert_eq!(got.contracts, exp["contracts"].as_i64(), "{name}: contracts mismatch");
+        match &exp["limit_price"] {
+            JsonVal::Null => assert!(got.limit_price.is_none(), "{name}: expected None limit_price"),
+            JsonVal::Num(ep) => {
+                let gp = got.limit_price.expect("expected Some limit_price");
+                assert!((gp - ep).abs() < 1e-9, "{name}: limit_price mismatch");
+            }
+            other => panic!("unexpected limit_price: {other:?}"),
+        }
+        assert!(
+            (got.collateral_required_usd - exp["collateral_required_usd"].as_f64()).abs() < 1e-6,
+            "{name}: collateral mismatch"
+        );
+        assert!(
+            (got.net_edge_usd_total - exp["net_edge_usd_total"].as_f64()).abs() < 1e-5,
+            "{name}: net_edge mismatch"
+        );
+    }
 }

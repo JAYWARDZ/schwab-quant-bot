@@ -19,6 +19,14 @@ from schwab_bot.engine.ticks import (
     stop_price_ticks,
     tick_increment_for_ticks,
 )
+from schwab_bot.options.black_scholes import (
+    OptionQuoteGateConfig,
+    OptionValuation,
+    bsm_price_and_greeks,
+    evaluate_option_quote,
+    find_strike_for_delta,
+    implied_volatility_bsm,
+)
 from schwab_bot.strategies import STRATEGY_REGISTRY
 from schwab_bot.strategies.incremental import BarEvent, create_signal_engine
 
@@ -84,6 +92,7 @@ def test_pure_stdlib_core_modules_have_zero_third_party_dependencies() -> None:
         _REPO_ROOT / "src" / "schwab_bot" / "engine" / "session.py",
         _REPO_ROOT / "src" / "schwab_bot" / "engine" / "signals.py",
         _REPO_ROOT / "src" / "schwab_bot" / "strategies" / "incremental.py",
+        _REPO_ROOT / "src" / "schwab_bot" / "options" / "black_scholes.py",
     ]
     stdlib_names = set(sys.stdlib_module_names) | {"__future__", "schwab_bot"}
     for path in pure_files:
@@ -150,6 +159,62 @@ def test_python_matches_shared_json_conformance_fixtures() -> None:
             assert out.exit_long is exp["exit_long"]
             assert out.target_move_per_share == pytest.approx(exp["target_move_per_share"], abs=1e-10)
             assert out.stop_pct == pytest.approx(exp["stop_pct"], abs=1e-10)
+
+    bsm_data = json.loads((_FIXTURES_DIR / "bsm_options.json").read_text(encoding="utf-8"))
+    for case in bsm_data["pricing_cases"]:
+        got = bsm_price_and_greeks(
+            case["option_type"],
+            case["spot"],
+            case["strike"],
+            case["t_years"],
+            case["rate"],
+            case["dividend_yield"],
+            case["sigma"],
+        )
+        exp = case["expected"]
+        assert got.price == pytest.approx(exp["price"], abs=1e-9)
+        assert got.delta == pytest.approx(exp["delta"], abs=1e-9)
+        assert got.gamma == pytest.approx(exp["gamma"], abs=1e-9)
+        assert got.theta_per_day == pytest.approx(exp["theta_per_day"], abs=1e-9)
+        assert got.vega_per_1pct == pytest.approx(exp["vega_per_1pct"], abs=1e-9)
+        assert got.rho_per_1pct == pytest.approx(exp["rho_per_1pct"], abs=1e-9)
+    for case in bsm_data["iv_cases"]:
+        got_iv = implied_volatility_bsm(
+            case["option_type"],
+            case["market_price"],
+            case["spot"],
+            case["strike"],
+            case["t_years"],
+            case["rate"],
+            case["dividend_yield"],
+        )
+        if case["expected_iv"] is None:
+            assert got_iv is None
+        else:
+            assert got_iv == pytest.approx(case["expected_iv"], abs=1e-7)
+    for case in bsm_data["strike_cases"]:
+        got_k = find_strike_for_delta(
+            case["option_type"],
+            case["spot"],
+            case["target_abs_delta"],
+            case["t_years"],
+            case["rate"],
+            case["dividend_yield"],
+            case["sigma"],
+            case["step"],
+        )
+        assert got_k == pytest.approx(case["expected_strike"], abs=1e-9)
+    for case in bsm_data["quote_cases"]:
+        val = OptionValuation(**case["val"])
+        cfg = OptionQuoteGateConfig(**case["cfg"])
+        dec = evaluate_option_quote(val, case["strike"], case["dte_days"], case["bid"], case["ask"], cfg)
+        exp = case["expected"]
+        assert dec.action == exp["action"]
+        assert dec.reason == exp["reason"]
+        assert dec.contracts == exp["contracts"]
+        assert dec.limit_price == exp["limit_price"]
+        assert dec.collateral_required_usd == pytest.approx(exp["collateral_required_usd"], abs=1e-6)
+        assert dec.net_edge_usd_total == pytest.approx(exp["net_edge_usd_total"], abs=1e-6)
 
 
 def test_rust_twin_passes_offline_cargo_test_and_conformance() -> None:

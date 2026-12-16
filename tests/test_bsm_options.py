@@ -89,3 +89,53 @@ def test_bsm_iv_solver_strike_by_delta_and_zero_leverage_passive_gate():
     wide = evaluate_option_quote(put_val, k_put, 30.0, 0.50, 1.00, cfg)
     assert wide.action == "NO_TRADE"
     assert wide.reason == "spread_too_wide"
+
+
+def test_bsm_hardening_uncovered_calls_nan_guards_and_input_validation():
+    s, t, r, q, sig = 53.0, 30.0 / 365.0, 0.045, 0.015, 0.24
+    k_call = find_strike_for_delta("call", s, 0.25, t, r, q, sig, step=1.0)
+    call_val = bsm_price_and_greeks("call", s, k_call, t, r, q, sig)
+
+    # Uncovered short call must be blocked even with ample cash budget
+    naked_cfg = OptionQuoteGateConfig(cash_collateral_budget_usd=20_000.0, owned_underlying_shares=0)
+    naked = evaluate_option_quote(call_val, k_call, 30.0, call_val.price + 0.08, call_val.price + 0.14, naked_cfg)
+    assert naked.action == "NO_TRADE"
+    assert naked.reason == "uncovered_short_call_blocked_zero_leverage"
+
+    # Covered short call (100 shares owned) passes with $0 cash collateral required
+    cov_cfg = OptionQuoteGateConfig(cash_collateral_budget_usd=0.0, owned_underlying_shares=100)
+    cov = evaluate_option_quote(call_val, k_call, 30.0, call_val.price + 0.08, call_val.price + 0.14, cov_cfg)
+    assert cov.action == "PASSIVE_SELL_LIMIT"
+    assert cov.collateral_required_usd == 0.0
+
+    # NaN / Inf inputs must never bypass DTE or Delta checks
+    nan_dte = evaluate_option_quote(call_val, k_call, float("nan"), call_val.price + 0.08, call_val.price + 0.14, cov_cfg)
+    assert nan_dte.action == "NO_TRADE"
+    assert nan_dte.reason == "non_finite_input"
+
+    nan_delta_val = bsm_price_and_greeks("put", s, 51.0, t, r, q, sig)
+    nan_delta_val = type(nan_delta_val)(**{**nan_delta_val.to_dict(), "delta": float("nan")})
+    nan_delta = evaluate_option_quote(nan_delta_val, 51.0, 30.0, nan_delta_val.price + 0.08, nan_delta_val.price + 0.14, OptionQuoteGateConfig())
+    assert nan_delta.action == "NO_TRADE"
+    assert nan_delta.reason == "non_finite_input"
+
+    # Invalid option_type raises ValueError instead of silently falling back to put
+    with pytest.raises(ValueError, match="Invalid option_type"):
+        bsm_price_and_greeks("cal", s, k_call, t, r, q, sig)  # type: ignore[arg-type]
+
+    # Sub-penny bid flooring passive_buy_px to $0.00 is rejected
+    sub_penny = evaluate_option_quote(
+        call_val,
+        k_call,
+        30.0,
+        0.004,
+        0.0044,
+        OptionQuoteGateConfig(min_net_edge_usd_per_share=0.01, max_spread_pct=0.20, cash_collateral_budget_usd=500.0),
+    )
+    assert sub_penny.action == "NO_TRADE"
+    assert sub_penny.reason == "invalid_passive_limit_price"
+
+    # Wide bracket strike search finds deep-ITM / high-vol 80-delta call without clamping at 0.85*S
+    k_deep = find_strike_for_delta("call", 100.0, 0.80, 180.0 / 365.0, 0.045, 0.01, 0.65, step=1.0)
+    deep_d = bsm_price_and_greeks("call", 100.0, k_deep, 180.0 / 365.0, 0.045, 0.01, 0.65).delta
+    assert deep_d == pytest.approx(0.80, abs=0.03)

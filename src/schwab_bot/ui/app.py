@@ -395,6 +395,8 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
             st.warning(ns_banner)
         else:
             st.error(ns_banner)
+        if news_shield.get("error"):
+            st.warning(f"News Shield Fetch Warning: {news_shield['error']}")
         top_h = news_shield.get("top_headlines") or []
         if top_h:
             st.dataframe(
@@ -537,22 +539,30 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
         value=os.environ.get("SCHWAB_ACCOUNT_NUMBER", ""),
         key="kill_account_number",
     ).strip() or None
+    confirm_kill = st.checkbox(
+        "Confirm emergency kill-switch action (prevents accidental tap)",
+        value=False,
+        key="chk_confirm_kill_switch",
+    )
     if st.button("TRIGGER EMERGENCY KILL SWITCH", type="primary", key="btn_kill_switch"):
-        try:
-            resolved_target, res = execute_kill_switch(
-                data_dir=data_dir,
-                target=kill_target,
-                equity=float(starting_equity),
-                mode=config.mode,
-                account_hash=kill_account_hash,
-                account_number=kill_account_number,
-            )
-            if res.get("failed_symbols") or res.get("cancel_errors"):
-                st.error(f"{resolved_target.capitalize()} Kill Switch reported errors: {res}")
-            else:
-                st.warning(f"{resolved_target.capitalize()} Kill Switch executed: {res}")
-        except Exception as exc:
-            st.error(f"Kill Switch failed: {exc}")
+        if not confirm_kill:
+            st.warning("Check the confirmation box above before triggering the Emergency Kill Switch.")
+        else:
+            try:
+                resolved_target, res = execute_kill_switch(
+                    data_dir=data_dir,
+                    target=kill_target,
+                    equity=float(starting_equity),
+                    mode=config.mode,
+                    account_hash=kill_account_hash,
+                    account_number=kill_account_number,
+                )
+                if res.get("failed_symbols") or res.get("cancel_errors"):
+                    st.error(f"{resolved_target.capitalize()} Kill Switch reported errors: {res}")
+                else:
+                    st.warning(f"{resolved_target.capitalize()} Kill Switch executed: {res}")
+            except Exception as exc:
+                st.error(f"Kill Switch failed: {exc}")
 
     kill_state = _read_json(data_dir / "kill_switch.json")
     paper_state = _read_json(data_dir / "paper_state.json")
@@ -561,8 +571,11 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
     ):
         st.warning("Kill Switch is currently ACTIVE. Clear/acknowledge below before resuming.")
         if st.button("Reset Kill Switch", key="btn_reset_kill_switch"):
-            clear_kill_switch(data_dir)
-            st.success("Kill Switch / paper halt state cleared.")
+            if not confirm_kill:
+                st.warning("Check the confirmation box above before resetting the Kill Switch.")
+            else:
+                clear_kill_switch(data_dir)
+                st.success("Kill Switch / paper halt state cleared.")
 
 
 def run_dashboard() -> None:

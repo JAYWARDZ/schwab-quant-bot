@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -43,7 +45,7 @@ CAUTION_MACRO_KEYWORDS: tuple[str, ...] = (
     "fomc",
     "federal reserve",
     "jerome powell",
-    "cpi ",
+    "cpi",
     "inflation shock",
     "rate hike",
     "recession",
@@ -53,8 +55,25 @@ CAUTION_MACRO_KEYWORDS: tuple[str, ...] = (
     "geopolitical",
     "sanctions",
     "oil shock",
-    "downgrade",
+    "sovereign downgrade",
 )
+
+_SEVERE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (kw, re.compile(rf"\b{re.escape(kw.strip())}\b", re.IGNORECASE)) for kw in SEVERE_MACRO_KEYWORDS
+)
+_CAUTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (kw, re.compile(rf"\b{re.escape(kw.strip())}\b", re.IGNORECASE)) for kw in CAUTION_MACRO_KEYWORDS
+)
+
+
+def _sanitize_error_message(exc: Exception, secret: str = "") -> str:
+    """Redact credentials and URL query strings from HTTP/network exceptions before logging."""
+    msg = str(exc)
+    if secret:
+        msg = msg.replace(secret, "[REDACTED]")
+    msg = re.sub(r"(apiKey=)[^&\s'\"]+", r"\1[REDACTED]", msg, flags=re.IGNORECASE)
+    msg = re.sub(r"(Bearer\s+)[^\s'\"]+", r"\1[REDACTED]", msg, flags=re.IGNORECASE)
+    return f"{type(exc).__name__}: {msg}"
 
 
 @dataclass(frozen=True)
@@ -122,8 +141,8 @@ def parse_polygon_news_item(raw: Mapping[str, Any]) -> NewsHeadlineItem | None:
         elif votes["positive"] > votes["negative"]:
             sentiment = "positive"
 
-    severe_hits = [kw for kw in SEVERE_MACRO_KEYWORDS if kw in haystack]
-    caution_hits = [kw for kw in CAUTION_MACRO_KEYWORDS if kw in haystack]
+    severe_hits = [kw for kw, pat in _SEVERE_PATTERNS if pat.search(haystack)]
+    caution_hits = [kw for kw, pat in _CAUTION_PATTERNS if pat.search(haystack)]
     return NewsHeadlineItem(
         published_utc=published_utc,
         publisher=publisher,
@@ -229,6 +248,8 @@ def fetch_live_news_shield(
     api_key: str | None = None,
     data_dir: Path | None = None,
     timeout_sec: float = 10.0,
+    max_requests: int = 2,
+    request_delay_sec: float = 1.0,
 ) -> NewsShieldAssessment:
     """Fetch live financial news from Polygon.io and return a defensive NewsShieldAssessment."""
     key = (api_key if api_key is not None else os.environ.get("POLYGON_API_KEY", "")).strip()
@@ -242,10 +263,15 @@ def fetch_live_news_shield(
 
     if key:
         try:
-            with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
-                # Query broad index anchor (SPY) + macro basket in minimal calls to respect free-tier limits
-                query_syms = list(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))[:3]
-                for sym in query_syms:
+            # Authenticate via Authorization header (never leak apiKey in URLs or exception logs)
+            auth_headers = {"Authorization": f"Bearer {key}"}
+            with httpx.Client(timeout=timeout_sec, follow_redirects=True, headers=auth_headers) as client:
+                # Keep free-tier request count minimal (<= max_requests) with pacing to prevent HTTP 429 bursts
+                req_cap = max(1, int(max_requests))
+                query_syms = list(dict.fromkeys(t.strip().upper() for t in tickers if t.strip()))[:req_cap]
+                for idx, sym in enumerate(query_syms):
+                    if idx > 0 and request_delay_sec > 0.0:
+                        time.sleep(float(request_delay_sec))
                     resp = client.get(
                         POLYGON_NEWS_URL,
                         params={
@@ -254,7 +280,6 @@ def fetch_live_news_shield(
                             "order": "desc",
                             "sort": "published_utc",
                             "limit": max(5, min(50, int(limit))),
-                            "apiKey": key,
                         },
                     )
                     if resp.status_code == 429:
@@ -267,7 +292,7 @@ def fetch_live_news_shield(
                             seen_titles.add(item.title)
                             headlines.append(item)
         except Exception as exc:
-            err_msg = f"Polygon news fetch warning: {exc}"
+            err_msg = f"Polygon news fetch warning: {_sanitize_error_message(exc, key)}"
 
     headlines.sort(key=lambda h: h.published_utc, reverse=True)
     assessment = evaluate_news_shield(

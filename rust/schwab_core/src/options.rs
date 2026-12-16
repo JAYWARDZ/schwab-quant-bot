@@ -39,6 +39,7 @@ pub struct OptionQuoteGateConfig {
     pub commission_per_contract_usd: f64,
     pub cash_collateral_budget_usd: f64,
     pub contracts: i64,
+    pub owned_underlying_shares: i64,
 }
 
 impl Default for OptionQuoteGateConfig {
@@ -53,6 +54,7 @@ impl Default for OptionQuoteGateConfig {
             commission_per_contract_usd: SCHWAB_OPTION_COMMISSION_USD,
             cash_collateral_budget_usd: 5_500.0,
             contracts: 1,
+            owned_underlying_shares: 0,
         }
     }
 }
@@ -102,11 +104,15 @@ pub fn bsm_price_and_greeks(
     dividend_yield: f64,
     sigma: f64,
 ) -> OptionValuation {
-    let intrinsic = match option_type {
-        OptionType::Call => (spot - strike).max(0.0),
-        OptionType::Put => (strike - spot).max(0.0),
-    };
-    if spot <= 0.0 || strike <= 0.0 {
+    if !spot.is_finite()
+        || !strike.is_finite()
+        || !t_years.is_finite()
+        || !rate.is_finite()
+        || !dividend_yield.is_finite()
+        || !sigma.is_finite()
+        || spot <= 0.0
+        || strike <= 0.0
+    {
         return OptionValuation {
             option_type,
             price: 0.0,
@@ -119,6 +125,10 @@ pub fn bsm_price_and_greeks(
             extrinsic: 0.0,
         };
     }
+    let intrinsic = match option_type {
+        OptionType::Call => (spot - strike).max(0.0),
+        OptionType::Put => (strike - spot).max(0.0),
+    };
 
     if t_years <= 0.0 || sigma <= 0.0 {
         let df_q = (-dividend_yield * t_years.max(0.0)).exp();
@@ -217,7 +227,17 @@ pub fn implied_volatility_bsm(
     rate: f64,
     dividend_yield: f64,
 ) -> Option<f64> {
-    if market_price <= 0.0 || spot <= 0.0 || strike <= 0.0 || t_years <= 0.0 {
+    if !market_price.is_finite()
+        || !spot.is_finite()
+        || !strike.is_finite()
+        || !t_years.is_finite()
+        || !rate.is_finite()
+        || !dividend_yield.is_finite()
+        || market_price <= 0.0
+        || spot <= 0.0
+        || strike <= 0.0
+        || t_years <= 0.0
+    {
         return None;
     }
     let df_q = (-dividend_yield * t_years).exp();
@@ -290,13 +310,25 @@ pub fn find_strike_for_delta(
     sigma: f64,
     step: f64,
 ) -> f64 {
-    let step = step.max(0.01);
+    let step = if step.is_finite() { step.max(0.01) } else { 0.01 };
+    if !spot.is_finite()
+        || !target_abs_delta.is_finite()
+        || !t_years.is_finite()
+        || !rate.is_finite()
+        || !dividend_yield.is_finite()
+        || !sigma.is_finite()
+        || spot <= 0.0
+        || t_years <= 0.0
+        || sigma <= 0.0
+    {
+        return step;
+    }
     let target = target_abs_delta.clamp(0.02, 0.95);
     let (mut lo, mut hi) = match option_type {
-        OptionType::Put => ((spot * 0.40).max(step), spot * 1.15),
-        OptionType::Call => ((spot * 0.85).max(step), spot * 2.00),
+        OptionType::Put => ((spot * 0.10).max(step), spot * 3.00),
+        OptionType::Call => ((spot * 0.25).max(step), spot * 4.00),
     };
-    for _ in 0..48 {
+    for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
         let abs_d = bsm_price_and_greeks(option_type, spot, mid, t_years, rate, dividend_yield, sigma)
             .delta
@@ -345,8 +377,31 @@ pub fn evaluate_option_quote(
         reason: reason.to_string(),
     };
 
+    if !val.price.is_finite()
+        || !val.delta.is_finite()
+        || !val.gamma.is_finite()
+        || !val.theta_per_day.is_finite()
+        || !val.vega_per_1pct.is_finite()
+        || !strike.is_finite()
+        || !dte_days.is_finite()
+        || !bid.is_finite()
+        || !ask.is_finite()
+        || !cfg.min_net_edge_usd_per_share.is_finite()
+        || !cfg.max_spread_pct.is_finite()
+        || !cfg.min_dte_days.is_finite()
+        || !cfg.max_dte_days.is_finite()
+        || !cfg.min_abs_delta.is_finite()
+        || !cfg.max_abs_delta.is_finite()
+        || !cfg.commission_per_contract_usd.is_finite()
+        || !cfg.cash_collateral_budget_usd.is_finite()
+    {
+        return no_trade("non_finite_input");
+    }
     if cfg.contracts <= 0 {
         return no_trade("invalid_contract_qty");
+    }
+    if strike <= 0.0 {
+        return no_trade("invalid_strike");
     }
     if bid <= 0.0 || ask <= 0.0 || ask <= bid {
         return no_trade("invalid_or_crossed_option_quote");
@@ -375,11 +430,23 @@ pub fn evaluate_option_quote(
 
     let qty_f = cfg.contracts as f64;
     if sell_net_edge >= cfg.min_net_edge_usd_per_share && sell_net_edge >= buy_net_edge {
-        // Strictly cash-secured for short puts; short calls require covered shares (capped at strike*100)
-        let collateral = strike * CONTRACT_MULTIPLIER * qty_f;
-        if collateral > cfg.cash_collateral_budget_usd {
-            return no_trade("insufficient_cash_collateral_zero_leverage");
-        }
+        // Strictly cash-secured for short puts; short calls require covered underlying shares (zero naked calls)
+        let collateral = match val.option_type {
+            OptionType::Call => {
+                let required_shares = cfg.contracts.saturating_mul(CONTRACT_MULTIPLIER as i64);
+                if cfg.owned_underlying_shares < required_shares {
+                    return no_trade("uncovered_short_call_blocked_zero_leverage");
+                }
+                0.0
+            }
+            OptionType::Put => {
+                let c = strike * CONTRACT_MULTIPLIER * qty_f;
+                if c > cfg.cash_collateral_budget_usd {
+                    return no_trade("insufficient_cash_collateral_zero_leverage");
+                }
+                c
+            }
+        };
         return OptionDecision {
             action: "PASSIVE_SELL_LIMIT".to_string(),
             limit_price: Some(passive_sell_px),
@@ -394,6 +461,9 @@ pub fn evaluate_option_quote(
     }
 
     if buy_net_edge >= cfg.min_net_edge_usd_per_share {
+        if passive_buy_px <= 0.0 {
+            return no_trade("invalid_passive_limit_price");
+        }
         let premium_cost = passive_buy_px * CONTRACT_MULTIPLIER * qty_f
             + cfg.commission_per_contract_usd * qty_f;
         if premium_cost > cfg.cash_collateral_budget_usd {
@@ -499,5 +569,44 @@ mod tests {
         let rej = evaluate_option_quote(val, k_put, 30.0, val.price + 0.08, val.price + 0.14, small_cfg);
         assert_eq!(rej.action, "NO_TRADE");
         assert_eq!(rej.reason, "insufficient_cash_collateral_zero_leverage");
+
+        // Uncovered short call -> strictly rejected even with large cash budget
+        let k_call = find_strike_for_delta(OptionType::Call, s, 0.25, t, r, q, true_sig, 1.0);
+        let call_val = bsm_price_and_greeks(OptionType::Call, s, k_call, t, r, q, true_sig);
+        let naked_call = evaluate_option_quote(
+            call_val,
+            k_call,
+            30.0,
+            call_val.price + 0.08,
+            call_val.price + 0.14,
+            OptionQuoteGateConfig {
+                cash_collateral_budget_usd: 20_000.0,
+                owned_underlying_shares: 0,
+                ..cfg
+            },
+        );
+        assert_eq!(naked_call.action, "NO_TRADE");
+        assert_eq!(naked_call.reason, "uncovered_short_call_blocked_zero_leverage");
+
+        // Covered short call (100 owned shares) -> accepted with $0 additional cash collateral
+        let covered_call = evaluate_option_quote(
+            call_val,
+            k_call,
+            30.0,
+            call_val.price + 0.08,
+            call_val.price + 0.14,
+            OptionQuoteGateConfig {
+                cash_collateral_budget_usd: 0.0,
+                owned_underlying_shares: 100,
+                ..cfg
+            },
+        );
+        assert_eq!(covered_call.action, "PASSIVE_SELL_LIMIT");
+        assert_eq!(covered_call.collateral_required_usd, 0.0);
+
+        // NaN inputs must never bypass DTE or Delta gates
+        let nan_dte = evaluate_option_quote(val, k_put, f64::NAN, val.price + 0.08, val.price + 0.14, cfg);
+        assert_eq!(nan_dte.action, "NO_TRADE");
+        assert_eq!(nan_dte.reason, "non_finite_input");
     }
 }

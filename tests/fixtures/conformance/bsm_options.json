@@ -1,0 +1,612 @@
+{
+  "pricing_cases": [
+    {
+      "option_type": "call",
+      "spot": 100.0,
+      "strike": 105.0,
+      "t_years": 0.0821917808219178,
+      "rate": 0.045,
+      "dividend_yield": 0.015,
+      "sigma": 0.22,
+      "expected": {
+        "option_type": "call",
+        "price": 0.8683192711255288,
+        "delta": 0.2407519909787111,
+        "gamma": 0.049344906075726454,
+        "theta_per_day": -0.034588079112496686,
+        "vega_per_1pct": 0.08922640550679305,
+        "rho_per_1pct": 0.01907414780280459,
+        "intrinsic": 0.0,
+        "extrinsic": 0.8683192711255288
+      }
+    },
+    {
+      "option_type": "put",
+      "spot": 100.0,
+      "strike": 105.0,
+      "t_years": 0.0821917808219178,
+      "rate": 0.045,
+      "dividend_yield": 0.015,
+      "sigma": 0.22,
+      "expected": {
+        "option_type": "put",
+        "price": 5.603892118229936,
+        "delta": -0.7580158919892247,
+        "gamma": 0.049344906075726454,
+        "theta_per_day": -0.02579519027133639,
+        "vega_per_1pct": 0.08922640550679305,
+        "rho_per_1pct": -0.06690861478122115,
+        "intrinsic": 5.0,
+        "extrinsic": 0.6038921182299362
+      }
+    },
+    {
+      "option_type": "call",
+      "spot": 53.0,
+      "strike": 55.0,
+      "t_years": 0.1232876712328767,
+      "rate": 0.045,
+      "dividend_yield": 0.018,
+      "sigma": 0.24,
+      "expected": {
+        "option_type": "call",
+        "price": 1.0438515637144938,
+        "delta": 0.3594029708680502,
+        "gamma": 0.08359518555960065,
+        "theta_per_day": -0.01980853689470759,
+        "vega_per_1pct": 0.06948065379064977,
+        "rho_per_1pct": 0.02219733603159308,
+        "intrinsic": 0.0,
+        "extrinsic": 1.0438515637144938
+      }
+    },
+    {
+      "option_type": "put",
+      "spot": 53.0,
+      "strike": 50.0,
+      "t_years": 0.1232876712328767,
+      "rate": 0.045,
+      "dividend_yield": 0.018,
+      "sigma": 0.24,
+      "expected": {
+        "option_type": "put",
+        "price": 0.5853882506491601,
+        "delta": -0.2192462261635393,
+        "gamma": 0.06610220537969598,
+        "theta_per_day": -0.013719264965846198,
+        "vega_per_1pct": 0.054941255480682544,
+        "rho_per_1pct": -0.015047800566554893,
+        "intrinsic": 0.0,
+        "extrinsic": 0.5853882506491601
+      }
+    },
+    {
+      "option_type": "call",
+      "spot": 500.0,
+      "strike": 500.0,
+      "t_years": 0.019178082191780823,
+      "rate": 0.05,
+      "dividend_yield": 0.012,
+      "sigma": 0.18,
+      "expected": {
+        "option_type": "call",
+        "price": 5.153398587280805,
+        "delta": 0.516511934962285,
+        "gamma": 0.0319732981768285,
+        "theta_per_day": -0.3809531902769171,
+        "vega_per_1pct": 0.27593394316988973,
+        "rho_per_1pct": 0.04854021869197348,
+        "intrinsic": 0.0,
+        "extrinsic": 5.153398587280805
+      }
+    },
+    {
+      "option_type": "put",
+      "spot": 500.0,
+      "strike": 480.0,
+      "t_years": 0.1643835616438356,
+      "rate": 0.05,
+      "dividend_yield": 0.012,
+      "sigma": 0.35,
+      "expected": {
+        "option_type": "put",
+        "price": 17.60610700151878,
+        "delta": -0.34292812913763215,
+        "gamma": 0.005174660210085981,
+        "theta_per_day": -0.19682477989931682,
+        "vega_per_1pct": 0.7443004411767508,
+        "rho_per_1pct": -0.3108002820334272,
+        "intrinsic": 0.0,
+        "extrinsic": 17.60610700151878
+      }
+    },
+    {
+      "option_type": "call",
+      "spot": 50.0,
+      "strike": 45.0,
+      "t_years": 0.0,
+      "rate": 0.045,
+      "dividend_yield": 0.0,
+      "sigma": 0.2,
+      "expected": {
+        "option_type": "call",
+        "price": 5.0,
+        "delta": 1.0,
+        "gamma": 0.0,
+        "theta_per_day": 0.0,
+        "vega_per_1pct": 0.0,
+        "rho_per_1pct": 0.0,
+        "intrinsic": 5.0,
+        "extrinsic": 0.0
+      }
+    },
+    {
+      "option_type": "put",
+      "spot": 50.0,
+      "strike": 55.0,
+      "t_years": 0.0,
+      "rate": 0.045,
+      "dividend_yield": 0.0,
+      "sigma": 0.2,
+      "expected": {
+        "option_type": "put",
+        "price": 5.0,
+        "delta": -1.0,
+        "gamma": 0.0,
+        "theta_per_day": 0.0,
+        "vega_per_1pct": 0.0,
+        "rho_per_1pct": 0.0,
+        "intrinsic": 5.0,
+        "extrinsic": 0.0
+      }
+    }
+  ],
+  "iv_cases": [
+    {
+      "option_type": "call",
+      "market_price": 0.8683192711255288,
+      "spot": 100.0,
+      "strike": 105.0,
+      "t_years": 0.0821917808219178,
+      "rate": 0.045,
+      "dividend_yield": 0.015,
+      "expected_iv": 0.2200000000008793
+    },
+    {
+      "option_type": "put",
+      "market_price": 5.603892118229936,
+      "spot": 100.0,
+      "strike": 105.0,
+      "t_years": 0.0821917808219178,
+      "rate": 0.045,
+      "dividend_yield": 0.015,
+      "expected_iv": 0.2200000000008794
+    },
+    {
+      "option_type": "call",
+      "market_price": 1.0438515637144938,
+      "spot": 53.0,
+      "strike": 55.0,
+      "t_years": 0.1232876712328767,
+      "rate": 0.045,
+      "dividend_yield": 0.018,
+      "expected_iv": 0.24000000030236787
+    },
+    {
+      "option_type": "put",
+      "market_price": 0.5853882506491601,
+      "spot": 53.0,
+      "strike": 50.0,
+      "t_years": 0.1232876712328767,
+      "rate": 0.045,
+      "dividend_yield": 0.018,
+      "expected_iv": 0.24000001142035013
+    },
+    {
+      "option_type": "call",
+      "market_price": 5.153398587280805,
+      "spot": 500.0,
+      "strike": 500.0,
+      "t_years": 0.019178082191780823,
+      "rate": 0.05,
+      "dividend_yield": 0.012,
+      "expected_iv": 0.18000000000002223
+    },
+    {
+      "option_type": "put",
+      "market_price": 17.60610700151878,
+      "spot": 500.0,
+      "strike": 480.0,
+      "t_years": 0.1643835616438356,
+      "rate": 0.05,
+      "dividend_yield": 0.012,
+      "expected_iv": 0.35000000000029247
+    },
+    {
+      "option_type": "call",
+      "market_price": 105.0,
+      "spot": 100.0,
+      "strike": 90.0,
+      "t_years": 0.25,
+      "rate": 0.04,
+      "dividend_yield": 0.0,
+      "expected_iv": null
+    }
+  ],
+  "strike_cases": [
+    {
+      "option_type": "put",
+      "spot": 53.0,
+      "target_abs_delta": 0.25,
+      "t_years": 0.0821917808219178,
+      "rate": 0.045,
+      "dividend_yield": 0.015,
+      "sigma": 0.24,
+      "step": 1.0,
+      "expected_strike": 51.0
+    },
+    {
+      "option_type": "call",
+      "spot": 53.0,
+      "target_abs_delta": 0.25,
+      "t_years": 0.0821917808219178,
+      "rate": 0.045,
+      "dividend_yield": 0.015,
+      "sigma": 0.24,
+      "step": 1.0,
+      "expected_strike": 56.0
+    },
+    {
+      "option_type": "put",
+      "spot": 500.0,
+      "target_abs_delta": 0.16,
+      "t_years": 0.1232876712328767,
+      "rate": 0.045,
+      "dividend_yield": 0.012,
+      "sigma": 0.2,
+      "step": 1.0,
+      "expected_strike": 469.0
+    },
+    {
+      "option_type": "call",
+      "spot": 100.0,
+      "target_abs_delta": 0.8,
+      "t_years": 0.4931506849315068,
+      "rate": 0.045,
+      "dividend_yield": 0.01,
+      "sigma": 0.65,
+      "step": 1.0,
+      "expected_strike": 76.0
+    }
+  ],
+  "quote_cases": [
+    {
+      "name": "cash_secured_put_sell_pass",
+      "val": {
+        "option_type": "put",
+        "price": 0.6067193538392832,
+        "delta": -0.2642521096264165,
+        "gamma": 0.08963558957065534,
+        "theta_per_day": -0.018641052774152296,
+        "vega_per_1pct": 0.04966744854653671,
+        "rho_per_1pct": -0.012009929723867966,
+        "intrinsic": 0.0,
+        "extrinsic": 0.6067193538392832
+      },
+      "strike": 51.0,
+      "dte_days": 30.0,
+      "bid": 0.69,
+      "ask": 0.75,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 5500.0,
+        "contracts": 1,
+        "owned_underlying_shares": 0
+      },
+      "expected": {
+        "action": "PASSIVE_SELL_LIMIT",
+        "limit_price": 0.74,
+        "contracts": 1,
+        "net_edge_usd_total": 12.678064616071676,
+        "collateral_required_usd": 5100.0,
+        "position_delta_shares": 26.42521096264165,
+        "position_theta_usd_day": 1.8641052774152296,
+        "position_vega_usd_1pct": -4.966744854653671,
+        "reason": "overpriced_vs_bsm_fair_value"
+      }
+    },
+    {
+      "name": "undercollateralized_put_reject",
+      "val": {
+        "option_type": "put",
+        "price": 0.6067193538392832,
+        "delta": -0.2642521096264165,
+        "gamma": 0.08963558957065534,
+        "theta_per_day": -0.018641052774152296,
+        "vega_per_1pct": 0.04966744854653671,
+        "rho_per_1pct": -0.012009929723867966,
+        "intrinsic": 0.0,
+        "extrinsic": 0.6067193538392832
+      },
+      "strike": 51.0,
+      "dte_days": 30.0,
+      "bid": 0.69,
+      "ask": 0.75,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 2000.0,
+        "contracts": 1,
+        "owned_underlying_shares": 0
+      },
+      "expected": {
+        "action": "NO_TRADE",
+        "limit_price": null,
+        "contracts": 0,
+        "net_edge_usd_total": 0.0,
+        "collateral_required_usd": 0.0,
+        "position_delta_shares": 0.0,
+        "position_theta_usd_day": 0.0,
+        "position_vega_usd_1pct": 0.0,
+        "reason": "insufficient_cash_collateral_zero_leverage"
+      }
+    },
+    {
+      "name": "uncovered_short_call_reject",
+      "val": {
+        "option_type": "call",
+        "price": 0.7298963384391435,
+        "delta": 0.31946051238932544,
+        "gamma": 0.09792451891204765,
+        "theta_per_day": -0.023005786629695314,
+        "vega_per_1pct": 0.05426037835869537,
+        "rho_per_1pct": 0.013316310261530219,
+        "intrinsic": 0.0,
+        "extrinsic": 0.7298963384391435
+      },
+      "strike": 55.0,
+      "dte_days": 30.0,
+      "bid": 0.81,
+      "ask": 0.87,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 10000.0,
+        "contracts": 1,
+        "owned_underlying_shares": 0
+      },
+      "expected": {
+        "action": "NO_TRADE",
+        "limit_price": null,
+        "contracts": 0,
+        "net_edge_usd_total": 0.0,
+        "collateral_required_usd": 0.0,
+        "position_delta_shares": 0.0,
+        "position_theta_usd_day": 0.0,
+        "position_vega_usd_1pct": 0.0,
+        "reason": "uncovered_short_call_blocked_zero_leverage"
+      }
+    },
+    {
+      "name": "covered_short_call_pass",
+      "val": {
+        "option_type": "call",
+        "price": 0.7298963384391435,
+        "delta": 0.31946051238932544,
+        "gamma": 0.09792451891204765,
+        "theta_per_day": -0.023005786629695314,
+        "vega_per_1pct": 0.05426037835869537,
+        "rho_per_1pct": 0.013316310261530219,
+        "intrinsic": 0.0,
+        "extrinsic": 0.7298963384391435
+      },
+      "strike": 55.0,
+      "dte_days": 30.0,
+      "bid": 0.81,
+      "ask": 0.87,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 500.0,
+        "contracts": 1,
+        "owned_underlying_shares": 100
+      },
+      "expected": {
+        "action": "PASSIVE_SELL_LIMIT",
+        "limit_price": 0.86,
+        "contracts": 1,
+        "net_edge_usd_total": 12.36036615608565,
+        "collateral_required_usd": 0.0,
+        "position_delta_shares": -31.946051238932544,
+        "position_theta_usd_day": 2.3005786629695315,
+        "position_vega_usd_1pct": -5.426037835869537,
+        "reason": "overpriced_vs_bsm_fair_value"
+      }
+    },
+    {
+      "name": "underpriced_put_buy_pass",
+      "val": {
+        "option_type": "put",
+        "price": 0.6067193538392832,
+        "delta": -0.2642521096264165,
+        "gamma": 0.08963558957065534,
+        "theta_per_day": -0.018641052774152296,
+        "vega_per_1pct": 0.04966744854653671,
+        "rho_per_1pct": -0.012009929723867966,
+        "intrinsic": 0.0,
+        "extrinsic": 0.6067193538392832
+      },
+      "strike": 51.0,
+      "dte_days": 30.0,
+      "bid": 0.49,
+      "ask": 0.53,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 500.0,
+        "contracts": 1,
+        "owned_underlying_shares": 0
+      },
+      "expected": {
+        "action": "PASSIVE_BUY_LIMIT",
+        "limit_price": 0.5,
+        "contracts": 1,
+        "net_edge_usd_total": 10.021935383928321,
+        "collateral_required_usd": 50.65,
+        "position_delta_shares": -26.42521096264165,
+        "position_theta_usd_day": -1.8641052774152296,
+        "position_vega_usd_1pct": 4.966744854653671,
+        "reason": "underpriced_vs_bsm_fair_value"
+      }
+    },
+    {
+      "name": "wide_spread_reject",
+      "val": {
+        "option_type": "put",
+        "price": 0.6067193538392832,
+        "delta": -0.2642521096264165,
+        "gamma": 0.08963558957065534,
+        "theta_per_day": -0.018641052774152296,
+        "vega_per_1pct": 0.04966744854653671,
+        "rho_per_1pct": -0.012009929723867966,
+        "intrinsic": 0.0,
+        "extrinsic": 0.6067193538392832
+      },
+      "strike": 51.0,
+      "dte_days": 30.0,
+      "bid": 0.5,
+      "ask": 1.0,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 5500.0,
+        "contracts": 1,
+        "owned_underlying_shares": 0
+      },
+      "expected": {
+        "action": "NO_TRADE",
+        "limit_price": null,
+        "contracts": 0,
+        "net_edge_usd_total": 0.0,
+        "collateral_required_usd": 0.0,
+        "position_delta_shares": 0.0,
+        "position_theta_usd_day": 0.0,
+        "position_vega_usd_1pct": 0.0,
+        "reason": "spread_too_wide"
+      }
+    },
+    {
+      "name": "dte_too_short_reject",
+      "val": {
+        "option_type": "put",
+        "price": 0.6067193538392832,
+        "delta": -0.2642521096264165,
+        "gamma": 0.08963558957065534,
+        "theta_per_day": -0.018641052774152296,
+        "vega_per_1pct": 0.04966744854653671,
+        "rho_per_1pct": -0.012009929723867966,
+        "intrinsic": 0.0,
+        "extrinsic": 0.6067193538392832
+      },
+      "strike": 51.0,
+      "dte_days": 3.0,
+      "bid": 0.69,
+      "ask": 0.75,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 5500.0,
+        "contracts": 1,
+        "owned_underlying_shares": 0
+      },
+      "expected": {
+        "action": "NO_TRADE",
+        "limit_price": null,
+        "contracts": 0,
+        "net_edge_usd_total": 0.0,
+        "collateral_required_usd": 0.0,
+        "position_delta_shares": 0.0,
+        "position_theta_usd_day": 0.0,
+        "position_vega_usd_1pct": 0.0,
+        "reason": "dte_out_of_bounds"
+      }
+    },
+    {
+      "name": "crossed_quote_reject",
+      "val": {
+        "option_type": "put",
+        "price": 0.6067193538392832,
+        "delta": -0.2642521096264165,
+        "gamma": 0.08963558957065534,
+        "theta_per_day": -0.018641052774152296,
+        "vega_per_1pct": 0.04966744854653671,
+        "rho_per_1pct": -0.012009929723867966,
+        "intrinsic": 0.0,
+        "extrinsic": 0.6067193538392832
+      },
+      "strike": 51.0,
+      "dte_days": 30.0,
+      "bid": 1.2,
+      "ask": 1.1,
+      "cfg": {
+        "min_net_edge_usd_per_share": 0.05,
+        "max_spread_pct": 0.12,
+        "min_dte_days": 7.0,
+        "max_dte_days": 60.0,
+        "min_abs_delta": 0.15,
+        "max_abs_delta": 0.4,
+        "commission_per_contract_usd": 0.65,
+        "cash_collateral_budget_usd": 5500.0,
+        "contracts": 1,
+        "owned_underlying_shares": 0
+      },
+      "expected": {
+        "action": "NO_TRADE",
+        "limit_price": null,
+        "contracts": 0,
+        "net_edge_usd_total": 0.0,
+        "collateral_required_usd": 0.0,
+        "position_delta_shares": 0.0,
+        "position_theta_usd_day": 0.0,
+        "position_vega_usd_1pct": 0.0,
+        "reason": "invalid_or_crossed_option_quote"
+      }
+    }
+  ]
+}

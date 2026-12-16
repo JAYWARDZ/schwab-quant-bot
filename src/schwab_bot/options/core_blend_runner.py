@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +31,43 @@ from schwab_bot.options.xsp_overlay import fetch_or_load_vix_series
 
 # Defensive safe-haven ETFs that should NOT be trimmed into SGOV when News/VIX Shield fires
 SAFE_HAVEN_ETFS: frozenset[str] = frozenset({DEFAULT_CASH_ETF, "TLT", "GLD", "UUP", "SHY"})
+
+
+class CoreBlendHaltedError(RuntimeError):
+    """Raised when Core Blend paper execution is blocked by an active emergency kill switch."""
+
+
+def _assert_core_blend_not_killed(data_dir: Path) -> None:
+    kill_path = data_dir / "kill_switch.json"
+    if kill_path.exists():
+        try:
+            payload = json.loads(kill_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("active") is True:
+            raise CoreBlendHaltedError(
+                "Core Blend blocked: emergency kill switch is ACTIVE (run `bot kill --reset` to clear)."
+            )
+
+
+def _resolve_latest_series_value(
+    series: dict[date, float],
+    target_date: date,
+    *,
+    max_stale_calendar_days: int = 7,
+) -> float | None:
+    """Return value on `target_date`, or the most recent prior date within `max_stale_calendar_days`."""
+    if not series:
+        return None
+    if target_date in series:
+        return float(series[target_date])
+    prior_dates = [d for d in series if d <= target_date]
+    if not prior_dates:
+        return None
+    latest = max(prior_dates)
+    if (target_date - latest).days > max_stale_calendar_days:
+        return None
+    return float(series[latest])
 
 
 @dataclass
@@ -113,6 +150,7 @@ def run_core_blend_paper_step(
 ) -> CoreBlendPaperResult:
     """Execute one idempotent EOD paper step for Core Blend + VIX/VIX3M + Defensive Live News Shield."""
     data_dir = Path(data_dir)
+    _assert_core_blend_not_killed(data_dir)
     etf_dir = data_dir / "cache" / "etf_daily"
     all_syms = sorted(set(DEFAULT_ETF_UNIVERSE) | set(DEFAULT_MACRO_TREND_UNIVERSE) | {DEFAULT_CASH_ETF})
 
@@ -157,9 +195,9 @@ def run_core_blend_paper_step(
     hist_closes = {s: [by_sym_date[s][d].close for d in common_dates] for s in DEFAULT_MACRO_TREND_UNIVERSE if s in by_sym_date}
     macro_weights = compute_macro_trend_weights(hist_closes, DailyMacroTrendConfig())
 
-    # 3. Live VIX/VIX3M + Defensive News Shield
-    vix_val = vix_map.get(latest_date) or (list(vix_map.values())[-1] if vix_map else None)
-    vix3m_val = vix3m_map.get(latest_date) or (list(vix3m_map.values())[-1] if vix3m_map else None)
+    # 3. Live VIX/VIX3M + Defensive News Shield (date-sorted lookup with staleness guard)
+    vix_val = _resolve_latest_series_value(vix_map, latest_date)
+    vix3m_val = _resolve_latest_series_value(vix3m_map, latest_date)
     if shield_override is not None:
         shield = shield_override
     elif use_live_news:
@@ -270,7 +308,7 @@ def run_core_blend_paper_step(
         "top_headlines": shield.top_headlines[:5],
     }
     state["target_weights"] = target_weights
-    curve = list(state.get("equity_curve") or [])
+    curve = [pt for pt in (state.get("equity_curve") or []) if pt.get("date") != latest_date.isoformat()]
     curve.append(
         {
             "date": latest_date.isoformat(),

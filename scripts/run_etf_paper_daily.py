@@ -9,12 +9,14 @@ holiday or when the current trigger slot does not match today's close window.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from schwab_bot.cli import main as bot_main
+from schwab_bot.config import load_dotenv_file
 from schwab_bot.engine.ledger import UsMarketCalendar
 
 _ET_TZ = ZoneInfo("America/New_York")
@@ -51,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reset-paper", action="store_true", help="Reset paper state & ledger before running")
     args = parser.parse_args(argv)
 
+    if os.environ.get("SCHWAB_BOT_DISABLE_DOTENV") != "1":
+        load_dotenv_file(os.environ.get("SCHWAB_BOT_ENV_FILE", ".env"))
+
     now_et = datetime.now(timezone.utc).astimezone(_ET_TZ)
     ok, reason = should_run_now(now_et, slot=args.slot, force=args.force)
     ts_str = now_et.strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -66,11 +71,14 @@ def main(argv: list[str] | None = None) -> int:
             "etf_paper_ledger.db",
             "etf_paper_ledger.db-wal",
             "etf_paper_ledger.db-shm",
+            "core_blend_paper_state.json",
+            "core_blend_rebalance_log.jsonl",
+            "news_shield_latest.json",
         ):
             target = data_dir / fname
             if target.exists():
                 target.unlink()
-        print(f"[{ts_str}] Reset ETF paper portfolio to fresh Day 0 (${args.equity:,.2f}).")
+        print(f"[{ts_str}] Reset ETF & Core Blend paper portfolios to fresh Day 0 (${args.equity:,.2f}).")
 
     cli_args = [
         "etf-swing",

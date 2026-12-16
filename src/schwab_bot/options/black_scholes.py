@@ -49,6 +49,7 @@ class OptionQuoteGateConfig:
     commission_per_contract_usd: float = SCHWAB_OPTION_COMMISSION_USD
     cash_collateral_budget_usd: float = 5_500.0
     contracts: int = 1
+    owned_underlying_shares: int = 0
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,19 @@ class OptionDecision:
         return asdict(self)
 
 
+def _normalize_option_type(option_type: str) -> OptionType:
+    norm = str(option_type).strip().lower()
+    if norm == "call":
+        return "call"
+    if norm == "put":
+        return "put"
+    raise ValueError(f"Invalid option_type {option_type!r}: expected 'call' or 'put'")
+
+
+def _all_finite(*vals: float) -> bool:
+    return all(math.isfinite(v) for v in vals)
+
+
 def norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
@@ -87,10 +101,10 @@ def bsm_price_and_greeks(
     sigma: float,
 ) -> OptionValuation:
     """Full Black-Scholes-Merton European valuation + 5 Greeks (1:1 with Rust)."""
-    ot: OptionType = "call" if str(option_type).strip().lower() == "call" else "put"
-    intrinsic = max(0.0, spot - strike) if ot == "call" else max(0.0, strike - spot)
-    if spot <= 0.0 or strike <= 0.0:
+    ot = _normalize_option_type(option_type)
+    if not _all_finite(spot, strike, t_years, rate, dividend_yield, sigma) or spot <= 0.0 or strike <= 0.0:
         return OptionValuation(ot, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    intrinsic = max(0.0, spot - strike) if ot == "call" else max(0.0, strike - spot)
 
     if t_years <= 0.0 or sigma <= 0.0:
         df_q = math.exp(-dividend_yield * max(0.0, t_years))
@@ -161,9 +175,15 @@ def implied_volatility_bsm(
     dividend_yield: float = 0.0,
 ) -> float | None:
     """Hybrid Newton-Raphson + bisection Implied Volatility (IV) solver (1:1 with Rust)."""
-    if market_price <= 0.0 or spot <= 0.0 or strike <= 0.0 or t_years <= 0.0:
+    ot = _normalize_option_type(option_type)
+    if (
+        not _all_finite(market_price, spot, strike, t_years, rate, dividend_yield)
+        or market_price <= 0.0
+        or spot <= 0.0
+        or strike <= 0.0
+        or t_years <= 0.0
+    ):
         return None
-    ot: OptionType = "call" if str(option_type).strip().lower() == "call" else "put"
     df_q = math.exp(-dividend_yield * t_years)
     df_r = math.exp(-rate * t_years)
     if ot == "call":
@@ -217,15 +237,22 @@ def find_strike_for_delta(
     step: float = 1.0,
 ) -> float:
     """Find nearest strike snapped to `step` whose |delta| matches `target_abs_delta` (1:1 with Rust)."""
-    ot: OptionType = "call" if str(option_type).strip().lower() == "call" else "put"
-    st = max(0.01, float(step))
+    ot = _normalize_option_type(option_type)
+    st = max(0.01, float(step)) if math.isfinite(step) else 0.01
+    if (
+        not _all_finite(spot, target_abs_delta, t_years, rate, dividend_yield, sigma)
+        or spot <= 0.0
+        or t_years <= 0.0
+        or sigma <= 0.0
+    ):
+        return st
     target = max(0.02, min(0.95, float(target_abs_delta)))
     if ot == "put":
-        lo, hi = max(st, spot * 0.40), spot * 1.15
+        lo, hi = max(st, spot * 0.10), spot * 3.00
     else:
-        lo, hi = max(st, spot * 0.85), spot * 2.00
+        lo, hi = max(st, spot * 0.25), spot * 4.00
 
-    for _ in range(48):
+    for _ in range(60):
         mid = 0.5 * (lo + hi)
         abs_d = abs(bsm_price_and_greeks(ot, spot, mid, t_years, rate, dividend_yield, sigma).delta)
         if ot == "put":
@@ -256,8 +283,30 @@ def evaluate_option_quote(
     def _no_trade(reason: str) -> OptionDecision:
         return OptionDecision("NO_TRADE", None, 0, 0.0, 0.0, 0.0, 0.0, 0.0, reason)
 
+    if not _all_finite(
+        val.price,
+        val.delta,
+        val.gamma,
+        val.theta_per_day,
+        val.vega_per_1pct,
+        strike,
+        dte_days,
+        bid,
+        ask,
+        c.min_net_edge_usd_per_share,
+        c.max_spread_pct,
+        c.min_dte_days,
+        c.max_dte_days,
+        c.min_abs_delta,
+        c.max_abs_delta,
+        c.commission_per_contract_usd,
+        c.cash_collateral_budget_usd,
+    ):
+        return _no_trade("non_finite_input")
     if c.contracts <= 0:
         return _no_trade("invalid_contract_qty")
+    if strike <= 0.0:
+        return _no_trade("invalid_strike")
     if bid <= 0.0 or ask <= 0.0 or ask <= bid:
         return _no_trade("invalid_or_crossed_option_quote")
     if dte_days < c.min_dte_days or dte_days > c.max_dte_days:
@@ -280,9 +329,15 @@ def evaluate_option_quote(
     qty_f = float(c.contracts)
 
     if sell_net_edge >= c.min_net_edge_usd_per_share and sell_net_edge >= buy_net_edge:
-        collateral = strike * CONTRACT_MULTIPLIER * qty_f
-        if collateral > c.cash_collateral_budget_usd:
-            return _no_trade("insufficient_cash_collateral_zero_leverage")
+        if val.option_type == "call":
+            required_shares = int(c.contracts) * int(CONTRACT_MULTIPLIER)
+            if int(c.owned_underlying_shares) < required_shares:
+                return _no_trade("uncovered_short_call_blocked_zero_leverage")
+            collateral = 0.0
+        else:
+            collateral = strike * CONTRACT_MULTIPLIER * qty_f
+            if collateral > c.cash_collateral_budget_usd:
+                return _no_trade("insufficient_cash_collateral_zero_leverage")
         return OptionDecision(
             action="PASSIVE_SELL_LIMIT",
             limit_price=passive_sell_px,
@@ -296,6 +351,8 @@ def evaluate_option_quote(
         )
 
     if buy_net_edge >= c.min_net_edge_usd_per_share:
+        if passive_buy_px <= 0.0:
+            return _no_trade("invalid_passive_limit_price")
         premium_cost = passive_buy_px * CONTRACT_MULTIPLIER * qty_f + c.commission_per_contract_usd * qty_f
         if premium_cost > c.cash_collateral_budget_usd:
             return _no_trade("insufficient_cash_for_long_premium")
