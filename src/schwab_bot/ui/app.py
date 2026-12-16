@@ -230,6 +230,91 @@ def _render_tuner_tab(data_dir: Path, config: BotConfig, starting_equity: float 
 
 def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Paper & Live Operations Monitor")
+
+    # Master All-Models Stage 2 Paper Scoreboard (Track A, Core Blend, Wheel, Track B, Track C)
+    etf_paper_top = _read_json(data_dir / "etf_paper_state.json")
+    core_blend_top = _read_json(data_dir / "core_blend_paper_state.json")
+    wheel_paper_top = _read_json(data_dir / "wheel_paper_state.json")
+    kalshi_port_top = _read_json(data_dir / "kalshi_paper_portfolio_state.json")
+    futures_paper_top = _read_json(data_dir / "futures_paper_state.json")
+    scoreboard_rows: list[dict[str, Any]] = []
+    if etf_paper_top:
+        s_eq = float(etf_paper_top.get("starting_equity", 2000.0))
+        c_eq = float(etf_paper_top.get("current_equity", s_eq))
+        scoreboard_rows.append(
+            {
+                "Track / Model": "Track A: ETF Swing",
+                "Days / Sessions": f"{int(etf_paper_top.get('trading_days_completed', 0))}d",
+                "Start ($)": round(s_eq, 2),
+                "Current ($)": round(c_eq, 2),
+                "Net P&L ($)": round(c_eq - s_eq, 2),
+                "Return (%)": round(((c_eq / s_eq) - 1.0) * 100.0, 2) if s_eq > 0 else 0.0,
+                "Status": str(etf_paper_top.get("last_regime", "ACTIVE")),
+            }
+        )
+    if core_blend_top:
+        s_eq = float(core_blend_top.get("starting_equity_usd", 2000.0))
+        c_eq = float(core_blend_top.get("current_equity_usd", s_eq))
+        sh = (core_blend_top.get("last_news_shield") or {}).get("status", "UNKNOWN")
+        scoreboard_rows.append(
+            {
+                "Track / Model": "Track A+: Core Blend + Shield",
+                "Days / Sessions": f"{int(core_blend_top.get('trading_days_completed', 0))}d",
+                "Start ($)": round(s_eq, 2),
+                "Current ($)": round(c_eq, 2),
+                "Net P&L ($)": round(c_eq - s_eq, 2),
+                "Return (%)": round(((c_eq / s_eq) - 1.0) * 100.0, 2) if s_eq > 0 else 0.0,
+                "Status": f"{core_blend_top.get('last_regime', '')} / Shield {sh}",
+            }
+        )
+    if wheel_paper_top:
+        s_eq = float(wheel_paper_top.get("starting_equity_usd", 5500.0))
+        c_eq = float(wheel_paper_top.get("current_equity_usd", s_eq))
+        scoreboard_rows.append(
+            {
+                "Track / Model": f"Track A Opts: {wheel_paper_top.get('symbol', 'XLF')} Wheel",
+                "Days / Sessions": f"{int(wheel_paper_top.get('trading_days_completed', 0))}d",
+                "Start ($)": round(s_eq, 2),
+                "Current ($)": round(c_eq, 2),
+                "Net P&L ($)": round(c_eq - s_eq, 2),
+                "Return (%)": round(((c_eq / s_eq) - 1.0) * 100.0, 2) if s_eq > 0 else 0.0,
+                "Status": str(wheel_paper_top.get("last_action", "ACTIVE")),
+            }
+        )
+    if kalshi_port_top:
+        s_eq = float(kalshi_port_top.get("starting_equity_usd", 2000.0))
+        c_eq = float(kalshi_port_top.get("current_equity_parabolic_usd", s_eq))
+        scoreboard_rows.append(
+            {
+                "Track / Model": "Track B: Kalshi BSM Financials",
+                "Days / Sessions": f"{int(kalshi_port_top.get('trading_days_completed', 0))}d / {int(kalshi_port_top.get('total_sessions', 0))}s",
+                "Start ($)": round(s_eq, 2),
+                "Current ($)": round(c_eq, 2),
+                "Net P&L ($)": round(c_eq - s_eq, 4),
+                "Return (%)": round(((c_eq / s_eq) - 1.0) * 100.0, 3) if s_eq > 0 else 0.0,
+                "Status": f"{int(kalshi_port_top.get('total_fills', 0))} fills ({int(kalshi_port_top.get('total_contracts', 0))} cts)",
+            }
+        )
+    if futures_paper_top and isinstance(futures_paper_top.get("models"), dict):
+        f_days = int(futures_paper_top.get("trading_days_completed", 0))
+        for mk, mv in sorted(futures_paper_top["models"].items()):
+            s_eq = float(mv.get("starting_equity_usd", 2000.0))
+            c_eq = float(mv.get("current_equity_usd", s_eq))
+            scoreboard_rows.append(
+                {
+                    "Track / Model": f"Track C: {mk}",
+                    "Days / Sessions": f"{f_days}d",
+                    "Start ($)": round(s_eq, 2),
+                    "Current ($)": round(c_eq, 2),
+                    "Net P&L ($)": round(c_eq - s_eq, 2),
+                    "Return (%)": round(((c_eq / s_eq) - 1.0) * 100.0, 2) if s_eq > 0 else 0.0,
+                    "Status": f"{int(mv.get('total_trades', 0))} tr (win {float(mv.get('win_rate_pct', 0.0)):.0f}%)",
+                }
+            )
+    if scoreboard_rows:
+        st.caption("All-Models Stage 2 Paper Scoreboard (Live Paper Tracking)")
+        st.dataframe(scoreboard_rows, width="stretch")
+
     paper_state = _read_json(data_dir / "paper_state.json")
     snap = (paper_state or {}).get("snapshot", {})
     scorecard_data = (paper_state or {}).get("scorecard", {})
@@ -420,6 +505,89 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
         st.success(f"Schwab Live Auth: Linked (`{schwab_tok.name}` present — ready after Day 5 graduation)")
     else:
         st.info("Schwab Live Auth: Not linked yet — run `bot schwab-auth` interactively on `linux-vm` when ready for Stage 3.")
+
+    st.divider()
+    st.subheader("Track A Options: Method #4 Cash-Secured ETF Wheel (1:1 BSM Paper Lab)")
+    wheel_state = _read_json(data_dir / "wheel_paper_state.json")
+    if wheel_state:
+        w1, w2, w3, w4 = st.columns(4)
+        w1.metric("Wheel Equity", f"${float(wheel_state.get('current_equity_usd', 5500.0)):,.2f}")
+        w2.metric("Cash (SGOV Carry)", f"${float(wheel_state.get('cash_usd', 0.0)):,.2f}")
+        w3.metric("Shares Held", f"{int(wheel_state.get('shares', 0))} {wheel_state.get('symbol', 'XLF')}")
+        w4.metric("Paper Days / Cycles", f"{int(wheel_state.get('trading_days_completed', 0))}d / {int(wheel_state.get('completed_cycles', 0))}")
+        st.caption(
+            f"Last Date: {wheel_state.get('last_trade_date', '')} | "
+            f"Spot: ${float(wheel_state.get('last_spot', 0.0)):.2f} vs SMA200: ${float(wheel_state.get('last_sma200', 0.0)):.2f} | "
+            f"Action: {wheel_state.get('last_action', '')} — {wheel_state.get('last_reason', '')}"
+        )
+        if wheel_state.get("open_option"):
+            st.json(wheel_state["open_option"])
+    else:
+        st.info("No Method #4 Wheel paper step recorded yet. Run `bot wheel-paper --refresh`.")
+
+    st.divider()
+    st.subheader("Track C: CME Micro Futures Daily Paper (MES / MNQ, 1-ct Cap, 15:55 ET Flat)")
+    fut_state = _read_json(data_dir / "futures_paper_state.json")
+    if fut_state and isinstance(fut_state.get("models"), dict):
+        agg = fut_state.get("aggregate") or {}
+        fc1, fc2, fc3, fc4 = st.columns(4)
+        fc1.metric("Futures Paper Days", str(int(fut_state.get("trading_days_completed", 0))))
+        fc2.metric("Tracked Sub-Models", str(int(agg.get("total_models", len(fut_state["models"])))))
+        fc3.metric("Total Paper Trades", str(int(agg.get("total_trades", 0))))
+        fc4.metric("Aggregate Net P&L", f"${float(agg.get('cumulative_net_pnl_usd', 0.0)):+,.2f}")
+        st.dataframe(
+            [
+                {
+                    "Model": mk,
+                    "Equity ($)": float(mv.get("current_equity_usd", 2000.0)),
+                    "Cum Net ($)": float(mv.get("cumulative_net_pnl_usd", 0.0)),
+                    "Last Day ($)": float(mv.get("last_session_net_pnl_usd", 0.0)),
+                    "Trades": int(mv.get("total_trades", 0)),
+                    "Win (%)": float(mv.get("win_rate_pct", 0.0)),
+                    "Daily Locks": int(mv.get("daily_kill_hits", 0)),
+                }
+                for mk, mv in sorted(fut_state["models"].items())
+            ],
+            width="stretch",
+        )
+    else:
+        st.info("No Track C futures paper session recorded yet. Run `bot futures-paper --refresh`.")
+
+    st.divider()
+    st.subheader("Track B: Kalshi Cumulative Paper Ledger (Traditional Financials, $0 Risk)")
+    k_port = _read_json(data_dir / "kalshi_paper_portfolio_state.json")
+    if k_port:
+        kp1, kp2, kp3, kp4 = st.columns(4)
+        kp1.metric("Track B Equity (1.75%)", f"${float(k_port.get('current_equity_parabolic_usd', 2000.0)):,.2f}")
+        kp2.metric(
+            "Cum Net (0c / 1.75%)",
+            f"${float(k_port.get('cumulative_net_pnl_0c_usd', 0.0)):+.2f} / ${float(k_port.get('cumulative_net_pnl_parabolic_usd', 0.0)):+.2f}",
+        )
+        kp3.metric(
+            "Sessions / Days",
+            f"{int(k_port.get('total_sessions', 0))} / {int(k_port.get('trading_days_completed', 0))}d",
+        )
+        kp4.metric(
+            "Fills / Contracts",
+            f"{int(k_port.get('total_fills', 0))} / {int(k_port.get('total_contracts', 0))}",
+        )
+        if k_port.get("by_window"):
+            st.dataframe(
+                [
+                    {
+                        "Window": wname,
+                        "Sessions": int(wstat.get("sessions", 0)),
+                        "Fills": int(wstat.get("fills", 0)),
+                        "Contracts": int(wstat.get("contracts", 0)),
+                        "Net 0c ($)": float(wstat.get("net_pnl_0c_usd", 0.0)),
+                        "Net 1.75% ($)": float(wstat.get("net_pnl_parabolic_usd", 0.0)),
+                    }
+                    for wname, wstat in sorted(k_port["by_window"].items())
+                ],
+                width="stretch",
+            )
+    else:
+        st.info("No cumulative Track B ledger yet. Run `bot kalshi-paper-sync`.")
 
     st.divider()
     st.subheader("Track B: Kalshi Demo L2 Passive MM (Play Money)")

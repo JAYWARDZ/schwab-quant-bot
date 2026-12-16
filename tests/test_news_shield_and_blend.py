@@ -223,7 +223,8 @@ def test_daily_cron_script_loads_dotenv_and_resets_core_blend(
     assert not (data_dir / "etf_paper_state.json").exists()
     assert not (data_dir / "core_blend_paper_state.json").exists()
     assert not (data_dir / "core_blend_rebalance_log.jsonl").exists()
-    assert len(invoked) == 2
+    assert len(invoked) == 3
     assert invoked[0][0][0] == "etf-swing"
     assert invoked[1][0][0] == "core-blend"
     assert invoked[1][1] == "cron_loaded_test_key"
+    assert invoked[2][0][0] == "wheel-paper"

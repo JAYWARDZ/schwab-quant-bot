@@ -696,6 +696,9 @@ async def run_kalshi_fair_value_shadow_sim(
     coinbase_base_url: str = DEFAULT_COINBASE_BASE_URL,
 ) -> KalshiFvShadowReport:
     """Run live Traditional Financials Black-Scholes N(d2) + Basis-EWMA shadow quoting at $0 risk."""
+    from schwab_bot.kalshi.paper_ledger import assert_kalshi_not_killed, sync_kalshi_paper_portfolio
+
+    assert_kalshi_not_killed(Path(data_dir))
     cfg = config or KalshiFvShadowConfig()
     started_at = datetime.now(timezone.utc)
 
@@ -1117,4 +1120,5 @@ async def run_kalshi_fair_value_shadow_sim(
                 file_size_bytes=tape_size_bytes,
             )
         )
+        sync_kalshi_paper_portfolio(Path(data_dir))
     return report

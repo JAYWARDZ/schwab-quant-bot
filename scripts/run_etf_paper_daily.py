@@ -74,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
             "core_blend_paper_state.json",
             "core_blend_rebalance_log.jsonl",
             "news_shield_latest.json",
+            "wheel_paper_state.json",
+            "wheel_paper_log.jsonl",
         ):
             target = data_dir / fname
             if target.exists():
@@ -110,7 +112,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.force:
         blend_args.append("--force")
     rc_blend = bot_main(blend_args)
-    return rc if rc != 0 else rc_blend
+
+    # Also advance Method #4 Cash-Secured ETF Wheel paper lab (XLF, $5,500 cash-secured 1-ct budget)
+    wheel_args = [
+        "wheel-paper",
+        "--symbol",
+        "XLF",
+        "--equity",
+        "5500",
+        "--data-dir",
+        str(data_dir),
+        "--refresh",
+    ]
+    if args.force:
+        wheel_args.append("--force")
+    rc_wheel = bot_main(wheel_args)
+    if rc != 0:
+        return rc
+    if rc_blend != 0:
+        return rc_blend
+    return rc_wheel
 
 
 if __name__ == "__main__":

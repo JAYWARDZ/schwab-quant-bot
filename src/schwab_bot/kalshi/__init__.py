@@ -82,6 +82,11 @@ from schwab_bot.kalshi.tape_store import (
     TrainingSessionSummary,
     iter_training_tape,
 )
+from schwab_bot.kalshi.paper_ledger import (
+    KalshiPaperHaltedError,
+    assert_kalshi_not_killed,
+    sync_kalshi_paper_portfolio,
+)
 from schwab_bot.kalshi.ws_client import (
     KalshiWsConfig,
     apply_kalshi_ws_message,
@@ -113,6 +118,7 @@ __all__ = [
     "KalshiL2Book",
     "KalshiLiveLockedError",
     "KalshiMmCandidate",
+    "KalshiPaperHaltedError",
     "KalshiPaperSimSummary",
     "KalshiPublicScanner",
     "KalshiPublicTrade",
@@ -133,6 +139,7 @@ __all__ = [
     "UnderlyingFeedSpec",
     "apply_kalshi_ws_message",
     "apply_passive_penny_improve",
+    "assert_kalshi_not_killed",
     "black_scholes_digital_fair_ticks",
     "black_scholes_digital_prob",
     "build_kalshi_auth_headers",
@@ -160,4 +167,5 @@ __all__ = [
     "scan_exhaustive_bracket_arb",
     "sign_kalshi_request",
     "stream_kalshi_ws_l2",
+    "sync_kalshi_paper_portfolio",
 ]

@@ -1584,6 +1584,91 @@ def _run_core_blend(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_futures_paper(args: argparse.Namespace) -> int:
+    from schwab_bot.futures import FuturesRiskConfig, run_futures_paper_step
+
+    symbols = tuple(s.strip().upper() for s in str(args.symbols).split(",") if s.strip())
+    strategies = tuple(s.strip().lower() for s in str(args.strategies).split(",") if s.strip())
+    risk = FuturesRiskConfig(
+        starting_equity_usd=float(args.equity),
+        max_contracts=max(1, int(args.max_contracts)),
+        max_daily_loss_usd=float(args.max_daily_loss),
+        max_trades_per_day=int(args.max_trades_per_day),
+        max_stop_usd=float(args.max_stop_usd),
+    )
+    try:
+        res = run_futures_paper_step(
+            data_dir=Path(args.data_dir),
+            symbols=symbols or ("MES", "MNQ"),
+            strategies=strategies or ("orb", "vwap_pullback", "vwap_reversion"),  # type: ignore[arg-type]
+            starting_equity_usd=float(args.equity),
+            risk=risk,
+            interval=str(args.interval),
+            range_str=str(args.range_str),
+            refresh=bool(args.refresh),
+            force=bool(args.force),
+        )
+    except Exception as exc:
+        print(f"Track C futures paper runner failed: {exc}", file=sys.stderr)
+        return 1
+
+    tag = "SKIPPED-DUP" if res.skipped_duplicate else "PAPER-EXECUTED"
+    print(
+        f"Track C CME Futures [{tag}] ({res.trade_date}, Day {res.trading_days_completed}): "
+        f"models={res.total_models} | session_trades={res.session_trades} | "
+        f"session_net=${res.session_net_pnl_usd:+.2f} | cum_net=${res.cumulative_net_pnl_usd:+.2f} | "
+        f"best={res.best_model} (${res.best_model_equity_usd:,.2f})"
+    )
+    for mk, mv in sorted(res.models_summary.items()):
+        print(
+            f"  {mk:18s}: eq=${mv['current_equity_usd']:,.2f} "
+            f"(net=${mv['cumulative_net_pnl_usd']:+.2f}, tr={mv['total_trades']}, "
+            f"win={mv['win_rate_pct']:.1f}%, today=${mv['last_session_net_pnl_usd']:+.2f})"
+        )
+    return 0
+
+
+def _run_wheel_paper(args: argparse.Namespace) -> int:
+    from schwab_bot.options import run_wheel_paper_step
+
+    try:
+        res = run_wheel_paper_step(
+            data_dir=Path(args.data_dir),
+            symbol=str(args.symbol),
+            starting_equity_usd=float(args.equity),
+            refresh=bool(args.refresh),
+            force=bool(args.force),
+        )
+    except Exception as exc:
+        print(f"Method #4 Wheel paper runner failed: {exc}", file=sys.stderr)
+        return 1
+
+    tag = "SKIPPED-DUP" if res.skipped_duplicate else res.action
+    print(
+        f"Method #4 Wheel [{tag}] ({res.symbol} {res.trade_date}, Day {res.trading_days_completed}): "
+        f"spot=${res.spot_price:.2f} (SMA200=${res.sma200:.2f}) | "
+        f"equity=${res.equity_before_usd:,.2f}->${res.equity_after_usd:,.2f} | "
+        f"cash=${res.cash_after_usd:,.2f} | shares={res.shares_held} | {res.reason}"
+    )
+    return 0
+
+
+def _run_kalshi_paper_sync(args: argparse.Namespace) -> int:
+    from schwab_bot.kalshi import sync_kalshi_paper_portfolio
+
+    state = sync_kalshi_paper_portfolio(
+        Path(args.data_dir),
+        starting_equity_usd=float(args.equity),
+    )
+    print(
+        f"Track B Kalshi Paper Portfolio ({state['total_sessions']} sessions / {state['trading_days_completed']}d): "
+        f"eq0c=${state['current_equity_0c_usd']:,.4f} | eq1.75%=${state['current_equity_parabolic_usd']:,.4f} | "
+        f"cum_net=${state['cumulative_net_pnl_parabolic_usd']:+.4f} | "
+        f"fills={state['total_fills']} ({state['total_contracts']} cts)"
+    )
+    return 0
+
+
 def _run_schwab_auth(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     token_path = (
@@ -1912,6 +1997,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("--no-news", action="store_true", help="Use VIX/VIX3M only without querying Polygon news")
     p_cb.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_fp = sub.add_parser("futures-paper", help="Run Stage 2 daily RTH paper step for Track C CME Micro Futures (MES/MNQ)")
+    p_fp.add_argument("--symbols", default="MES,MNQ")
+    p_fp.add_argument("--strategies", default="orb,vwap_pullback,vwap_reversion")
+    p_fp.add_argument("--interval", default="5m")
+    p_fp.add_argument("--range-str", default="5d")
+    p_fp.add_argument("--equity", type=float, default=2000.0)
+    p_fp.add_argument("--max-contracts", type=int, default=1)
+    p_fp.add_argument("--max-daily-loss", type=float, default=100.0)
+    p_fp.add_argument("--max-stop-usd", type=float, default=100.0)
+    p_fp.add_argument("--max-trades-per-day", type=int, default=2)
+    p_fp.add_argument("--refresh", action="store_true")
+    p_fp.add_argument("--force", action="store_true")
+    p_fp.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
+    p_wp = sub.add_parser("wheel-paper", help="Run Stage 2 daily paper step for Method #4 Cash-Secured ETF Wheel (1:1 BSM)")
+    p_wp.add_argument("--symbol", default="XLF")
+    p_wp.add_argument("--equity", type=float, default=5500.0)
+    p_wp.add_argument("--refresh", action="store_true")
+    p_wp.add_argument("--force", action="store_true")
+    p_wp.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
+    p_ks = sub.add_parser("kalshi-paper-sync", help="Rebuild cumulative Track B Kalshi paper portfolio ledger from training_catalog.db")
+    p_ks.add_argument("--equity", type=float, default=2000.0)
+    p_ks.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -1954,6 +2064,9 @@ def main(argv: list[str] | None = None) -> int:
         "dma-plan": _run_dma_plan,
         "news-shield": _run_news_shield,
         "core-blend": _run_core_blend,
+        "futures-paper": _run_futures_paper,
+        "wheel-paper": _run_wheel_paper,
+        "kalshi-paper-sync": _run_kalshi_paper_sync,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }

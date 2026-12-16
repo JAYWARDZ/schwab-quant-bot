@@ -27,6 +27,11 @@ from schwab_bot.options.macro_wheel import (
     run_daily_macro_trend_backtest,
     run_macro_wheel_suite,
 )
+from schwab_bot.options.wheel_paper_runner import (
+    WheelPaperHaltedError,
+    WheelPaperResult,
+    run_wheel_paper_step,
+)
 from schwab_bot.options.xsp_overlay import (
     OptionsPortfolioMetrics,
     XspSpreadConfig,
@@ -50,6 +55,8 @@ __all__ = [
     "OptionQuoteGateConfig",
     "OptionValuation",
     "OptionsPortfolioMetrics",
+    "WheelPaperHaltedError",
+    "WheelPaperResult",
     "XspSpreadConfig",
     "XspTradeRecord",
     "black_scholes_call_price",
@@ -69,5 +76,6 @@ __all__ = [
     "run_daily_macro_trend_backtest",
     "run_macro_wheel_suite",
     "run_turn_of_month_backtest",
+    "run_wheel_paper_step",
     "run_xsp_overlay_backtest",
 ]
