@@ -44,6 +44,26 @@ _ACCESS_TOKEN_LIFETIME_SEC = 1800.0
 _REFRESH_TOKEN_LIFETIME_SEC = 7.0 * 24.0 * 3600.0
 _REFRESH_WARNING_HOURS = 24.0
 _TERMINAL_ORDER_STATUSES = frozenset({"FILLED", "REJECTED", "CANCELED", "EXPIRED"})
+_IDEMPOTENT_READ_METHODS = frozenset(
+    {
+        "get_quote",
+        "get_account_balances",
+        "get_positions",
+        "get_open_orders",
+        "get_order",
+        "is_margin_approved",
+    }
+)
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _is_retryable_broker_error(exc: Exception) -> bool:
+    """Return True only for transient HTTP 429/5xx or transport errors safe to retry on reads."""
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_CODES:
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError))
 _OPEN_ORDER_STATUSES = frozenset(
     {
         "AWAITING_PARENT_ORDER",
@@ -761,11 +781,23 @@ class SchwabLiveAdapter:
         self._last_open_long_mv: float = 0.0
 
     def _call_client(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        if not self.rate_limiter.acquire():
-            raise SchwabRateLimitError(
-                f"Schwab API rate limit exceeded ({self.config.schwab_max_req_per_min} req/min)"
-            )
-        return getattr(self.client, method_name)(*args, **kwargs)
+        max_attempts = 3 if method_name in _IDEMPOTENT_READ_METHODS else 1
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            if not self.rate_limiter.acquire():
+                raise SchwabRateLimitError(
+                    f"Schwab API rate limit exceeded ({self.config.schwab_max_req_per_min} req/min)"
+                )
+            try:
+                return getattr(self.client, method_name)(*args, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts and _is_retryable_broker_error(exc):
+                    py_time.sleep(0.2 * (2**attempt))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def _sync_positions_from_broker(self, positions: list[dict[str, Any]]) -> float:
         new_positions: dict[str, int] = {}
@@ -1004,9 +1036,19 @@ class SchwabLiveAdapter:
                         try:
                             info = self._call_client("get_order", oid)
                             st = str(info.get("status", "")).upper()
-                            filled_qty = int(info.get("filled_quantity") or info.get("quantity") or 0)
+                            raw_filled = (
+                                info.get("filled_qty")
+                                if info.get("filled_qty") is not None
+                                else info.get("filled_quantity")
+                            )
+                            if raw_filled is not None:
+                                filled_qty = int(float(raw_filled))
+                            elif st == "FILLED":
+                                filled_qty = int(float(info.get("quantity") or 0))
+                            else:
+                                filled_qty = 0
                             avg_px = float(info.get("avg_fill_price") or info.get("price") or 0.0)
-                            if (st == "FILLED" or filled_qty > 0) and avg_px > 0.0:
+                            if filled_qty > 0 and avg_px > 0.0:
                                 rec = self.orders.get(oid, {})
                                 venue = str(rec.get("venue") or "NASDAQ")
                                 self.ledger.on_buy_fill(
@@ -1542,15 +1584,33 @@ class SchwabLiveAdapter:
                 else:
                     canceled_orders.append(oid)
                     if has_get_order:
-                        post_cancel = self._call_client("get_order", oid)
-                        if post_cancel.get("avg_fill_price") is not None:
-                            avg_fill_price = float(post_cancel["avg_fill_price"])
-                        post_filled = int(post_cancel.get("filled_qty") or 0)
-                        if post_filled > filled_so_far:
-                            filled_so_far = post_filled
-                        post_status = str(post_cancel.get("status") or "").upper()
-                        if post_status == "FILLED" and filled_so_far == 0:
-                            filled_so_far = remaining_qty
+                        post_status = ""
+                        for poll_idx in range(3):
+                            post_cancel = self._call_client("get_order", oid)
+                            if post_cancel.get("avg_fill_price") is not None:
+                                avg_fill_price = float(post_cancel["avg_fill_price"])
+                            raw_pf = (
+                                post_cancel.get("filled_qty")
+                                if post_cancel.get("filled_qty") is not None
+                                else post_cancel.get("filled_quantity")
+                            )
+                            post_filled = int(float(raw_pf or 0))
+                            if post_filled > filled_so_far:
+                                filled_so_far = post_filled
+                            post_status = str(post_cancel.get("status") or "").upper()
+                            if post_status == "FILLED" and filled_so_far == 0:
+                                filled_so_far = remaining_qty
+                            if post_status not in _OPEN_ORDER_STATUSES and post_status != "PENDING_CANCEL":
+                                break
+                            if poll_idx < 2:
+                                py_time.sleep(0.1)
+                        if post_status in _OPEN_ORDER_STATUSES or post_status == "PENDING_CANCEL":
+                            if attempt + 1 < max_retries:
+                                raise RuntimeError(
+                                    f"Exit cancel for {sym} order {oid} not confirmed (status={post_status}); "
+                                    "refusing to place duplicate replacement sell."
+                                )
+                            self._working_orders[oid] = self.orders[oid]
 
             if filled_so_far > 0:
                 partial_sold = min(remaining_qty, filled_so_far)

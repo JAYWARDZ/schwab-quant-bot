@@ -9,8 +9,10 @@ holiday or when the current trigger slot does not match today's close window.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -20,6 +22,33 @@ from schwab_bot.config import load_dotenv_file
 from schwab_bot.engine.ledger import UsMarketCalendar
 
 _ET_TZ = ZoneInfo("America/New_York")
+
+
+@contextlib.contextmanager
+def _try_process_lock(lock_path: Path) -> Iterator[bool]:
+    """Acquire a non-blocking cross-process file lock to prevent overlapping cron runs."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
+    acquired = True
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        fh.close()
 
 
 def should_run_now(now_et: datetime, *, slot: str, force: bool = False) -> tuple[bool, str]:
@@ -64,74 +93,78 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     data_dir = Path(args.data_dir)
-    if args.reset_paper:
-        for fname in (
-            "etf_paper_state.json",
-            "etf_paper_graduation.json",
-            "etf_paper_ledger.db",
-            "etf_paper_ledger.db-wal",
-            "etf_paper_ledger.db-shm",
-            "core_blend_paper_state.json",
-            "core_blend_rebalance_log.jsonl",
-            "news_shield_latest.json",
-            "wheel_paper_state.json",
-            "wheel_paper_log.jsonl",
-        ):
-            target = data_dir / fname
-            if target.exists():
-                target.unlink()
-        print(f"[{ts_str}] Reset ETF & Core Blend paper portfolios to fresh Day 0 (${args.equity:,.2f}).")
+    with _try_process_lock(data_dir / ".etf_daily_cron.lock") as locked:
+        if not locked:
+            print(f"[{ts_str}] Skipped: another run_etf_paper_daily instance already holds the lock.")
+            return 0
+        if args.reset_paper:
+            for fname in (
+                "etf_paper_state.json",
+                "etf_paper_graduation.json",
+                "etf_paper_ledger.db",
+                "etf_paper_ledger.db-wal",
+                "etf_paper_ledger.db-shm",
+                "core_blend_paper_state.json",
+                "core_blend_rebalance_log.jsonl",
+                "news_shield_latest.json",
+                "wheel_paper_state.json",
+                "wheel_paper_log.jsonl",
+            ):
+                target = data_dir / fname
+                if target.exists():
+                    target.unlink()
+            print(f"[{ts_str}] Reset ETF & Core Blend paper portfolios to fresh Day 0 (${args.equity:,.2f}).")
 
-    cli_args = [
-        "etf-swing",
-        "--control",
-        args.control,
-        "--equity",
-        str(args.equity),
-        "--data-dir",
-        str(data_dir),
-        "--refresh",
-        "--source",
-        args.source,
-        "--execute",
-        "paper",
-    ]
-    if args.force:
-        cli_args.append("--force")
-    rc = bot_main(cli_args)
+        cli_args = [
+            "etf-swing",
+            "--control",
+            args.control,
+            "--equity",
+            str(args.equity),
+            "--data-dir",
+            str(data_dir),
+            "--refresh",
+            "--source",
+            args.source,
+            "--execute",
+            "paper",
+        ]
+        if args.force:
+            cli_args.append("--force")
+        rc = bot_main(cli_args)
 
-    # Also advance the parallel Core Blend (50% Track A + 50% Macro Trend + Defensive News/VIX Shield)
-    blend_args = [
-        "core-blend",
-        "--equity",
-        str(args.equity),
-        "--data-dir",
-        str(data_dir),
-        "--refresh",
-    ]
-    if args.force:
-        blend_args.append("--force")
-    rc_blend = bot_main(blend_args)
+        # Also advance the parallel Core Blend (50% Track A + 50% Macro Trend + Defensive News/VIX Shield)
+        blend_args = [
+            "core-blend",
+            "--equity",
+            str(args.equity),
+            "--data-dir",
+            str(data_dir),
+            "--refresh",
+        ]
+        if args.force:
+            blend_args.append("--force")
+        rc_blend = bot_main(blend_args)
 
-    # Also advance Method #4 Cash-Secured ETF Wheel paper lab (XLF, $5,500 cash-secured 1-ct budget)
-    wheel_args = [
-        "wheel-paper",
-        "--symbol",
-        "XLF",
-        "--equity",
-        "5500",
-        "--data-dir",
-        str(data_dir),
-        "--refresh",
-    ]
-    if args.force:
-        wheel_args.append("--force")
-    rc_wheel = bot_main(wheel_args)
-    if rc != 0:
-        return rc
-    if rc_blend != 0:
-        return rc_blend
-    return rc_wheel
+        # Also advance Method #4 Cash-Secured ETF Wheel paper lab (XLF, $5,500 cash-secured 1-ct budget)
+        wheel_args = [
+            "wheel-paper",
+            "--symbol",
+            "XLF",
+            "--equity",
+            "5500",
+            "--data-dir",
+            str(data_dir),
+            "--refresh",
+        ]
+        if args.force:
+            wheel_args.append("--force")
+        rc_wheel = bot_main(wheel_args)
+        if rc != 0:
+            return rc
+        if rc_blend != 0:
+            return rc_blend
+        return rc_wheel
 
 
 if __name__ == "__main__":

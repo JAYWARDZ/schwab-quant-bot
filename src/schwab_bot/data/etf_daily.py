@@ -7,7 +7,7 @@ import io
 import logging
 import os
 from collections.abc import Callable
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +17,7 @@ import httpx
 import pandas as pd
 
 from schwab_bot.engine.etf_swing import DEFAULT_CASH_ETF, DEFAULT_ETF_UNIVERSE, DailyBar
+from schwab_bot.engine.ledger import UsMarketCalendar
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,23 @@ EtfRefreshSource = Literal["cache", "auto", "yahoo", "polygon", "stooq"]
 _ET_TZ = ZoneInfo("America/New_York")
 _STOOQ_URL_TEMPLATE = "https://stooq.com/q/d/l/?s={sym}.us&i=d"
 _YAHOO_CHART_URL_TEMPLATE = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+
+
+def _latest_finalized_eod_date(now_et: datetime) -> date:
+    """Return the latest date whose official consolidated NYSE close is finalized.
+
+    Prevents intraday partial bars fetched at 15:50 ET (or 12:50 ET on half-days)
+    from being permanently written into the official daily Parquet cache before
+    consolidated prints settle (16:30 ET regular / 13:30 ET early close).
+    """
+    cal = UsMarketCalendar()
+    today = now_et.date()
+    if not cal.is_trading_day(today):
+        return today
+    cutoff = time(13, 30) if cal.is_early_close(today) else time(16, 30)
+    if now_et.time() >= cutoff:
+        return today
+    return today - timedelta(days=1)
 
 
 def _normalize_bars(bars: list[DailyBar]) -> list[DailyBar]:
@@ -243,10 +261,17 @@ class EtfDailyDataLoader:
         refresh: bool = False,
         source: EtfRefreshSource = "cache",
         as_of: date | None = None,
+        now_et: datetime | None = None,
     ) -> list[DailyBar]:
         """Load cached daily bars for ``symbol``, optionally refreshing through ``as_of``."""
         sym = symbol.strip().upper()
-        end_date = as_of or date.today()
+        cur_et = (
+            now_et.astimezone(_ET_TZ)
+            if now_et is not None
+            else datetime.now(timezone.utc).astimezone(_ET_TZ)
+        )
+        end_date = as_of or cur_et.date()
+        finalized_cutoff = _latest_finalized_eod_date(cur_et)
         existing_path = self._find_cache_file(sym)
         cached_bars: list[DailyBar] = []
         if existing_path is not None and existing_path.exists():
@@ -256,10 +281,14 @@ class EtfDailyDataLoader:
             return cached_bars
 
         last_cached = cached_bars[-1].trade_date if cached_bars else None
-        if last_cached is not None and last_cached >= end_date:
+        if last_cached is not None and last_cached >= end_date and last_cached <= finalized_cutoff:
             return cached_bars
 
-        fetch_start = (last_cached + timedelta(days=1)) if last_cached is not None else (end_date - timedelta(days=365 * 2))
+        if last_cached is not None:
+            safe_anchor = min(last_cached, finalized_cutoff)
+            fetch_start = safe_anchor + timedelta(days=1)
+        else:
+            fetch_start = end_date - timedelta(days=365 * 2)
         fetched: list[DailyBar] = []
         sources_to_try: list[Literal["yahoo", "polygon", "stooq"]]
         if source == "auto":
@@ -290,8 +319,11 @@ class EtfDailyDataLoader:
             return cached_bars
 
         merged = _normalize_bars(cached_bars + fetched)
-        target_path = existing_path or (self.cache_dir / f"{sym}_daily.parquet")
-        self._write_cache_file(target_path, merged)
+        # Only persist finalized EOD bars to Parquet; keep unfinalized intraday bars in-memory only
+        finalized_bars = [b for b in merged if b.trade_date <= finalized_cutoff]
+        if finalized_bars:
+            target_path = existing_path or (self.cache_dir / f"{sym}_daily.parquet")
+            self._write_cache_file(target_path, finalized_bars)
         return merged
 
     def load_universe(

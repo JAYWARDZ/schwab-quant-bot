@@ -55,11 +55,15 @@ class EtfOrderExecution(BaseModel):
     commission: float = 0.0
     status: Literal[
         "FILLED",
+        "PARTIALLY_FILLED",
         "PARTIAL_T1_CAPPED",
         "DEFERRED_T1",
         "SUBMITTED",
         "DRY_RUN_PREVIEW",
         "SKIPPED",
+        "SKIPPED_OPEN_ORDER",
+        "REJECTED_QUOTE_GUARD",
+        "REJECTED",
     ]
     order_id: str | None = None
     sleeve: str = "ETF_SWING"
@@ -100,6 +104,8 @@ class EtfPaperGraduationReport(BaseModel):
     violation_count: int
     violations: list[str] = Field(default_factory=list)
     summary: str
+    source: Literal["paper", "paper_sim"] = "paper"
+    live_eligible: bool = True
 
 
 def compute_marketable_limit_price(
@@ -549,20 +555,52 @@ class EtfPaperExecutor:
             )
             reports.append(rep)
 
-        grad = EtfPaperGraduationReport.model_validate(_read_json(self.graduation_path))
+        grad_raw = _read_json(self.graduation_path) or {}
+        grad_raw["source"] = "paper_sim"
+        grad_raw["live_eligible"] = False
+        _write_json(self.graduation_path, grad_raw)
+        grad = EtfPaperGraduationReport.model_validate(grad_raw)
         return reports, grad
 
 
-def _extract_quote_bid_ask(raw_quote: QuoteSnapshot | Mapping[str, Any], fallback: float) -> tuple[float, float]:
+def _validate_live_quote_nbbo(
+    raw_quote: QuoteSnapshot | Mapping[str, Any] | None,
+    *,
+    max_spread_pct: float,
+    max_quote_age_ms: int,
+    now_utc: datetime,
+) -> tuple[float | None, float | None, str | None]:
+    """Validate live L1 NBBO quote (never fall back silently to stale daily close)."""
+    if raw_quote is None:
+        return (None, None, "missing_live_quote")
     if isinstance(raw_quote, QuoteSnapshot):
-        return (float(raw_quote.bid), float(raw_quote.ask))
-    bid = float(raw_quote.get("bid", raw_quote.get("bidPrice", fallback)) or fallback)
-    ask = float(raw_quote.get("ask", raw_quote.get("askPrice", fallback)) or fallback)
-    if bid <= 0.0:
-        bid = fallback
+        bid = float(raw_quote.bid)
+        ask = float(raw_quote.ask)
+        ts_utc = raw_quote.ts_utc
+        if ts_utc is not None:
+            ts_aware = ts_utc if ts_utc.tzinfo is not None else ts_utc.replace(tzinfo=timezone.utc)
+            age_ms = (now_utc - ts_aware).total_seconds() * 1000.0
+            if age_ms > float(max_quote_age_ms):
+                return (None, None, f"stale_quote({age_ms:.0f}ms>{max_quote_age_ms}ms)")
+    elif isinstance(raw_quote, Mapping):
+        raw_b = raw_quote.get("bid", raw_quote.get("bidPrice"))
+        raw_a = raw_quote.get("ask", raw_quote.get("askPrice"))
+        if raw_b is None or raw_a is None:
+            return (None, None, "missing_bid_or_ask")
+        bid = float(raw_b)
+        ask = float(raw_a)
+    else:
+        return (None, None, "invalid_quote_type")
+
+    if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0.0 or ask <= 0.0:
+        return (None, None, f"non_positive_or_non_finite_quote(bid={bid},ask={ask})")
     if ask < bid:
-        ask = max(bid, fallback)
-    return (bid, ask)
+        return (None, None, f"crossed_quote(bid={bid},ask={ask})")
+    mid = 0.5 * (bid + ask)
+    spread_pct = (ask - bid) / mid
+    if spread_pct > float(max_spread_pct):
+        return (None, None, f"spread_too_wide({spread_pct*100:.2f}%>{max_spread_pct*100:.2f}%)")
+    return (bid, ask, None)
 
 
 class EtfSchwabLiveExecutor:
@@ -615,6 +653,19 @@ class EtfSchwabLiveExecutor:
             raise LiveStageLockedError(
                 f"Live ETF execution locked: Stage 2 ETF paper graduation gate not passed ({detail})"
             )
+        if grad_data.get("live_eligible") is False or grad_data.get("source") == "paper_sim":
+            raise LiveStageLockedError(
+                "Live ETF execution locked: offline paper-sim graduation cannot unlock live trading."
+            )
+        if self.token_path.exists():
+            try:
+                status: SchwabTokenStatus = inspect_schwab_token(self.token_path)
+            except Exception as exc:
+                raise LiveStageLockedError(f"Live ETF execution locked: invalid Schwab token ({exc})") from exc
+            if status.refresh_expires_in_hours <= 0.0:
+                raise LiveStageLockedError(
+                    "Live ETF execution locked: Schwab OAuth refresh token is EXPIRED — run `bot schwab-auth`."
+                )
 
     def _check_token_warning(self) -> str | None:
         if not self.token_path.exists():
@@ -663,6 +714,15 @@ class EtfSchwabLiveExecutor:
         if broker_equity <= 0.0:
             raise RuntimeError(f"Broker reported non-positive equity: {broker_equity}")
 
+        # 1b. Check working open orders at broker to prevent duplicate rebalance submissions
+        open_order_symbols: set[str] = set()
+        if callable(getattr(self.client, "get_open_orders", None)):
+            self._acquire_rate_slot()
+            for oo in self.client.get_open_orders() or []:
+                o_sym = str(oo.get("symbol", "")).strip().upper()
+                if o_sym:
+                    open_order_symbols.add(o_sym)
+
         # 2. Compute exact whole-share target deltas from live broker equity & holdings
         snapshot = engine.step(
             trade_date,
@@ -672,15 +732,67 @@ class EtfSchwabLiveExecutor:
             cash_etf_price=cash_etf_price,
         )
 
-        # 3. Price each order with live L1 NBBO -> marketable LIMIT payload (zero MARKET orders)
+        # 3. Price each order with strict live L1 NBBO -> marketable LIMIT payload (zero MARKET orders)
         remaining_settled = broker_settled_cash
         executions: list[EtfOrderExecution] = []
         notes = list(snapshot.notes)
+        has_get_order = callable(getattr(self.client, "get_order", None))
 
         for order in snapshot.orders:
+            if order.symbol in open_order_symbols:
+                executions.append(
+                    EtfOrderExecution(
+                        symbol=order.symbol,
+                        side=order.side,
+                        requested_shares=order.shares,
+                        executed_shares=0,
+                        limit_price=order.reference_price,
+                        status="SKIPPED_OPEN_ORDER",
+                        sleeve=order.sleeve,
+                        reason=f"Skipped {order.side} {order.symbol}: open working order already exists at broker.",
+                    )
+                )
+                continue
+
             self._acquire_rate_slot()
-            raw_quote = self.client.get_quote(order.symbol)
-            bid, ask = _extract_quote_bid_ask(raw_quote, order.reference_price)
+            try:
+                raw_quote = self.client.get_quote(order.symbol)
+            except Exception as exc:
+                executions.append(
+                    EtfOrderExecution(
+                        symbol=order.symbol,
+                        side=order.side,
+                        requested_shares=order.shares,
+                        executed_shares=0,
+                        limit_price=order.reference_price,
+                        status="REJECTED_QUOTE_GUARD",
+                        sleeve=order.sleeve,
+                        reason=f"Blocked {order.side} {order.symbol}: live quote fetch failed ({exc}).",
+                    )
+                )
+                continue
+
+            bid, ask, quote_err = _validate_live_quote_nbbo(
+                raw_quote,
+                max_spread_pct=self.bot_config.max_spread_pct,
+                max_quote_age_ms=self.bot_config.max_quote_age_ms,
+                now_utc=datetime.now(timezone.utc),
+            )
+            if quote_err is not None or bid is None or ask is None:
+                executions.append(
+                    EtfOrderExecution(
+                        symbol=order.symbol,
+                        side=order.side,
+                        requested_shares=order.shares,
+                        executed_shares=0,
+                        limit_price=order.reference_price,
+                        status="REJECTED_QUOTE_GUARD",
+                        sleeve=order.sleeve,
+                        reason=f"Blocked {order.side} {order.symbol}: live NBBO failed guard ({quote_err}).",
+                    )
+                )
+                continue
+
             limit_px = compute_marketable_limit_price(
                 order.side,
                 order.reference_price,
@@ -739,17 +851,50 @@ class EtfSchwabLiveExecutor:
             else:
                 self._acquire_rate_slot()
                 ack = self.client.place_order(payload)
-                if order.side == "BUY":
+                oid = str(ack.get("order_id", ""))
+                ack_status = str(ack.get("status", "SUBMITTED")).upper()
+                exec_status: Literal["FILLED", "PARTIALLY_FILLED", "SUBMITTED", "REJECTED"] = "SUBMITTED"
+                exec_shares = qty
+
+                if ack_status == "REJECTED":
+                    exec_status = "REJECTED"
+                    exec_shares = 0
+                elif ack_status == "FILLED":
+                    exec_status = "FILLED"
+                elif has_get_order and oid:
+                    self._acquire_rate_slot()
+                    info = self.client.get_order(oid) or {}
+                    st = str(info.get("status", ack_status)).upper()
+                    raw_f = (
+                        info.get("filled_qty")
+                        if info.get("filled_qty") is not None
+                        else info.get("filled_quantity")
+                    )
+                    f_qty = int(float(raw_f)) if raw_f is not None else 0
+                    if st == "FILLED" or f_qty >= qty:
+                        exec_status = "FILLED"
+                        exec_shares = qty
+                    elif st == "REJECTED":
+                        exec_status = "REJECTED"
+                        exec_shares = 0
+                    elif f_qty > 0:
+                        exec_status = "PARTIALLY_FILLED"
+                        exec_shares = f_qty
+                    else:
+                        exec_status = "SUBMITTED"
+                        exec_shares = 0
+
+                if order.side == "BUY" and exec_status != "REJECTED":
                     remaining_settled = max(0.0, remaining_settled - (qty * limit_px))
                 executions.append(
                     EtfOrderExecution(
                         symbol=order.symbol,
                         side=order.side,
                         requested_shares=order.shares,
-                        executed_shares=qty,
+                        executed_shares=exec_shares,
                         limit_price=limit_px,
-                        status="SUBMITTED",
-                        order_id=str(ack.get("order_id", "")),
+                        status=exec_status,
+                        order_id=oid,
                         sleeve=order.sleeve,
                         reason=order.reason,
                         schwab_payload=payload,

@@ -1901,5 +1901,74 @@ def test_authorize_schwab_manual_and_verify_readonly(tmp_path: Path, monkeypatch
     assert summary["quote_ask"] == pytest.approx(580.15)
 
 
+def test_reconcile_uses_filled_qty_key_and_retries_idempotent_reads_only(tmp_path: Path):
+    cfg = BotConfig(stage=TradingStage.LIVE)
+    ledger = SettledCashLedger(tmp_path / "rec_qty.db", 2000.0)
+    guard = RiskGuard(cfg, ledger, 2000.0)
+
+    class _PartialAndFlakyClient(FakeSchwabClient):
+        def __init__(self) -> None:
+            super().__init__(fill_on_attempt=99)
+            self.order_responses: dict[str, dict] = {}
+            self.balance_calls = 0
+            self.place_calls = 0
+
+        def get_open_orders(self) -> list[dict]:
+            return []
+
+        def get_order(self, order_id: str) -> dict:
+            return self.order_responses[order_id]
+
+        def get_account_balances(self) -> dict[str, float]:
+            self.balance_calls += 1
+            if self.balance_calls == 1:
+                raise ConnectionError("transient broker reset")
+            return {"settled_cash": 1870.0, "equity": 2000.0}
+
+        def place_order(self, payload: dict) -> dict:
+            self.place_calls += 1
+            raise ConnectionError("do not retry non-idempotent place_order")
+
+    fake = _PartialAndFlakyClient()
+    adapter = SchwabLiveAdapter(
+        cfg, ledger, guard, client=fake, env={"LIVE_TRADING_CONFIRMED": "true"}, paper_graduated=True
+    )
+
+    # 1. Partial fill: filled_qty=20 (quantity=50) must book ONLY 20*$6.50=$130, NOT 50*$6.50=$325!
+    today = date(2026, 12, 16)
+    ledger.reserve_buy("cid-partial", notional=325.0, commission=0.0, as_of=today)
+    adapter._reserved_orders["oid-partial"] = "cid-partial"
+    adapter.orders["oid-partial"] = {"venue": "NASDAQ"}
+    fake.order_responses["oid-partial"] = {
+        "status": "CANCELED",
+        "filled_qty": 20,
+        "quantity": 50,
+        "avg_fill_price": 6.50,
+    }
+
+    # Also test a 0-fill canceled order (must release full reservation, NEVER book quantity=50!)
+    ledger.reserve_buy("cid-zero", notional=325.0, commission=0.0, as_of=today)
+    adapter._reserved_orders["oid-zero"] = "cid-zero"
+    adapter.orders["oid-zero"] = {"venue": "NASDAQ"}
+    fake.order_responses["oid-zero"] = {
+        "status": "CANCELED",
+        "filled_qty": 0,
+        "quantity": 50,
+        "price": 6.50,
+    }
+
+    # Transient ConnectionError on first get_account_balances retries automatically & succeeds on attempt 2
+    rec = adapter.reconcile_account(today)
+    assert fake.balance_calls == 2
+    assert rec["cash_drift"] == pytest.approx(0.0)
+    assert ledger.available_settled_cash(today) == pytest.approx(1870.0)
+
+    # 2. Non-idempotent place_order MUST NOT retry on ConnectionError
+    with pytest.raises(ConnectionError, match="do not retry"):
+        adapter._call_client("place_order", {"orderType": "LIMIT"})
+    assert fake.place_calls == 1
+
+
+
 
 

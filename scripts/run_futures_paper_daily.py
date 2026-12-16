@@ -10,7 +10,9 @@ Track B's cumulative `kalshi_paper_portfolio_state.json` from `training_catalog.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -20,6 +22,33 @@ from schwab_bot.config import load_dotenv_file
 from schwab_bot.engine.ledger import UsMarketCalendar
 
 _ET_TZ = ZoneInfo("America/New_York")
+
+
+@contextlib.contextmanager
+def _try_process_lock(lock_path: Path) -> Iterator[bool]:
+    """Acquire a non-blocking cross-process file lock to prevent overlapping cron runs."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
+    acquired = True
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        fh.close()
 
 
 def should_run_now(now_et: datetime, *, slot: str, force: bool = False) -> tuple[bool, str]:
@@ -62,24 +91,29 @@ def main(argv: list[str] | None = None) -> int:
     if not ok:
         return 0
 
-    fut_args = [
-        "futures-paper",
-        "--symbols",
-        args.symbols,
-        "--strategies",
-        args.strategies,
-        "--equity",
-        str(args.equity),
-        "--data-dir",
-        str(Path(args.data_dir)),
-        "--refresh",
-    ]
-    if args.force:
-        fut_args.append("--force")
-    rc_fut = bot_main(fut_args)
+    data_dir = Path(args.data_dir)
+    with _try_process_lock(data_dir / ".futures_daily_cron.lock") as locked:
+        if not locked:
+            print(f"[{ts_str}] Skipped: another run_futures_paper_daily instance already holds the lock.")
+            return 0
+        fut_args = [
+            "futures-paper",
+            "--symbols",
+            args.symbols,
+            "--strategies",
+            args.strategies,
+            "--equity",
+            str(args.equity),
+            "--data-dir",
+            str(data_dir),
+            "--refresh",
+        ]
+        if args.force:
+            fut_args.append("--force")
+        rc_fut = bot_main(fut_args)
 
-    rc_kalshi = bot_main(["kalshi-paper-sync", "--equity", str(args.equity), "--data-dir", str(Path(args.data_dir))])
-    return rc_fut if rc_fut != 0 else rc_kalshi
+        rc_kalshi = bot_main(["kalshi-paper-sync", "--equity", str(args.equity), "--data-dir", str(data_dir)])
+        return rc_fut if rc_fut != 0 else rc_kalshi
 
 
 if __name__ == "__main__":

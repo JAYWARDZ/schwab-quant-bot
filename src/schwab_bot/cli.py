@@ -167,6 +167,13 @@ def clear_kill_switch(data_dir: Path) -> None:
         paper_state["resumed_at"] = now_iso
         _write_json(state_path, paper_state)
 
+    etf_state_path = data_dir / "etf_paper_state.json"
+    etf_state = _read_json_if_exists(etf_state_path)
+    if etf_state is not None and etf_state.get("halted") is True:
+        etf_state["halted"] = False
+        etf_state["resumed_at"] = now_iso
+        _write_json(etf_state_path, etf_state)
+
 
 def _marketable_buy_limit(ask: float) -> float:
     """Round an ask price up to the valid tick (>=1.00: $0.01, <1.00: $0.0001)."""
@@ -980,8 +987,10 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
             executor.close()
     elif execute_mode == "paper-sim":
         sim_days = max(1, int(getattr(args, "sim_days", 5)))
+        # Strictly isolate offline paper-sim artifacts so they NEVER overwrite real Stage 2 graduation state
+        sim_data_dir = data_dir / "paper_sim"
         executor = EtfPaperExecutor(
-            data_dir,
+            sim_data_dir,
             starting_equity=float(args.equity),
             account_mode=account_mode,
             slippage_bps=slippage_bps,
