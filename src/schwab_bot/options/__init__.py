@@ -1,5 +1,14 @@
 """Defined-risk, zero-leverage options overlays, Daily Macro Trend (#3a), and Cash-Secured Wheel (#4)."""
 
+from schwab_bot.options.black_scholes import (
+    OptionDecision,
+    OptionQuoteGateConfig,
+    OptionValuation,
+    bsm_price_and_greeks,
+    evaluate_option_quote,
+    find_strike_for_delta,
+    implied_volatility_bsm,
+)
 from schwab_bot.options.core_blend_runner import (
     CoreBlendPaperResult,
     compute_shielded_core_blend_weights,
@@ -35,15 +44,22 @@ __all__ = [
     "DEFAULT_MACRO_TREND_UNIVERSE",
     "DailyMacroTrendConfig",
     "MacroTrendSnapshot",
+    "OptionDecision",
+    "OptionQuoteGateConfig",
+    "OptionValuation",
     "OptionsPortfolioMetrics",
     "XspSpreadConfig",
     "XspTradeRecord",
     "black_scholes_call_price",
     "black_scholes_put_delta",
     "black_scholes_put_price",
+    "bsm_price_and_greeks",
     "compute_macro_trend_weights",
     "compute_shielded_core_blend_weights",
+    "evaluate_option_quote",
     "fetch_or_load_vix_series",
+    "find_strike_for_delta",
+    "implied_volatility_bsm",
     "load_or_fetch_macro_daily_bars",
     "run_cash_secured_wheel_backtest",
     "run_combined_mission_gate_suite",

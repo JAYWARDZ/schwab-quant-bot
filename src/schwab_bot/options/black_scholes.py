@@ -1,0 +1,314 @@
+"""1:1 Python Black-Scholes-Merton (BSM) vanilla options engine matching `rust/schwab_core/src/options.rs`.
+
+Provides exact European Call/Put pricing with continuous dividend yield `q`, all 5 Greeks
+(`delta`, `gamma`, `theta_per_day`, `vega_per_1pct`, `rho_per_1pct`), hybrid Newton-Raphson +
+bisection Implied Volatility (`IV`) inversion, strike-by-delta search, and a strictly passive,
+zero-leverage cash-secured option quote gate (research / paper validation only — zero execution).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Any, Literal
+
+CONTRACT_MULTIPLIER: float = 100.0
+SCHWAB_OPTION_COMMISSION_USD: float = 0.65
+
+OptionType = Literal["call", "put"]
+
+
+@dataclass(frozen=True)
+class OptionValuation:
+    """1:1 Python twin of Rust `OptionValuation`."""
+
+    option_type: OptionType
+    price: float
+    delta: float
+    gamma: float
+    theta_per_day: float
+    vega_per_1pct: float
+    rho_per_1pct: float
+    intrinsic: float
+    extrinsic: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class OptionQuoteGateConfig:
+    """1:1 Python twin of Rust `OptionQuoteGateConfig`."""
+
+    min_net_edge_usd_per_share: float = 0.05
+    max_spread_pct: float = 0.12
+    min_dte_days: float = 7.0
+    max_dte_days: float = 60.0
+    min_abs_delta: float = 0.15
+    max_abs_delta: float = 0.40
+    commission_per_contract_usd: float = SCHWAB_OPTION_COMMISSION_USD
+    cash_collateral_budget_usd: float = 5_500.0
+    contracts: int = 1
+
+
+@dataclass(frozen=True)
+class OptionDecision:
+    """1:1 Python twin of Rust `OptionDecision` (zero execution, strictly passive LIMIT)."""
+
+    action: Literal["PASSIVE_BUY_LIMIT", "PASSIVE_SELL_LIMIT", "NO_TRADE"]
+    limit_price: float | None
+    contracts: int
+    net_edge_usd_total: float
+    collateral_required_usd: float
+    position_delta_shares: float
+    position_theta_usd_day: float
+    position_vega_usd_1pct: float
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def bsm_price_and_greeks(
+    option_type: OptionType,
+    spot: float,
+    strike: float,
+    t_years: float,
+    rate: float,
+    dividend_yield: float,
+    sigma: float,
+) -> OptionValuation:
+    """Full Black-Scholes-Merton European valuation + 5 Greeks (1:1 with Rust)."""
+    ot: OptionType = "call" if str(option_type).strip().lower() == "call" else "put"
+    intrinsic = max(0.0, spot - strike) if ot == "call" else max(0.0, strike - spot)
+    if spot <= 0.0 or strike <= 0.0:
+        return OptionValuation(ot, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    if t_years <= 0.0 or sigma <= 0.0:
+        df_q = math.exp(-dividend_yield * max(0.0, t_years))
+        df_r = math.exp(-rate * max(0.0, t_years))
+        if ot == "call":
+            price = max(0.0, spot * df_q - strike * df_r)
+            delta = df_q if spot > strike else 0.0
+        else:
+            price = max(0.0, strike * df_r - spot * df_q)
+            delta = -df_q if spot < strike else 0.0
+        return OptionValuation(ot, price, delta, 0.0, 0.0, 0.0, 0.0, intrinsic, max(0.0, price - intrinsic))
+
+    sqrt_t = math.sqrt(t_years)
+    vol_sqrt_t = sigma * sqrt_t
+    d1 = (math.log(spot / strike) + (rate - dividend_yield + 0.5 * sigma * sigma) * t_years) / vol_sqrt_t
+    d2 = d1 - vol_sqrt_t
+
+    df_q = math.exp(-dividend_yield * t_years)
+    df_r = math.exp(-rate * t_years)
+    pdf_d1 = norm_pdf(d1)
+    cdf_d1 = norm_cdf(d1)
+    cdf_d2 = norm_cdf(d2)
+
+    if ot == "call":
+        price = max(0.0, spot * df_q * cdf_d1 - strike * df_r * cdf_d2)
+        delta = df_q * cdf_d1
+        theta_annual = (
+            -(spot * df_q * pdf_d1 * sigma) / (2.0 * sqrt_t)
+            - rate * strike * df_r * cdf_d2
+            + dividend_yield * spot * df_q * cdf_d1
+        )
+        rho_annual = strike * t_years * df_r * cdf_d2
+    else:
+        cdf_neg_d1 = norm_cdf(-d1)
+        cdf_neg_d2 = norm_cdf(-d2)
+        price = max(0.0, strike * df_r * cdf_neg_d2 - spot * df_q * cdf_neg_d1)
+        delta = df_q * (cdf_d1 - 1.0)
+        theta_annual = (
+            -(spot * df_q * pdf_d1 * sigma) / (2.0 * sqrt_t)
+            + rate * strike * df_r * cdf_neg_d2
+            - dividend_yield * spot * df_q * cdf_neg_d1
+        )
+        rho_annual = -strike * t_years * df_r * cdf_neg_d2
+
+    gamma = (df_q * pdf_d1) / (spot * vol_sqrt_t)
+    vega_annual = spot * df_q * pdf_d1 * sqrt_t
+
+    return OptionValuation(
+        option_type=ot,
+        price=price,
+        delta=delta,
+        gamma=gamma,
+        theta_per_day=theta_annual / 365.0,
+        vega_per_1pct=vega_annual / 100.0,
+        rho_per_1pct=rho_annual / 100.0,
+        intrinsic=intrinsic,
+        extrinsic=max(0.0, price - intrinsic),
+    )
+
+
+def implied_volatility_bsm(
+    option_type: OptionType,
+    market_price: float,
+    spot: float,
+    strike: float,
+    t_years: float,
+    rate: float,
+    dividend_yield: float = 0.0,
+) -> float | None:
+    """Hybrid Newton-Raphson + bisection Implied Volatility (IV) solver (1:1 with Rust)."""
+    if market_price <= 0.0 or spot <= 0.0 or strike <= 0.0 or t_years <= 0.0:
+        return None
+    ot: OptionType = "call" if str(option_type).strip().lower() == "call" else "put"
+    df_q = math.exp(-dividend_yield * t_years)
+    df_r = math.exp(-rate * t_years)
+    if ot == "call":
+        lower = max(0.0, spot * df_q - strike * df_r)
+        upper = spot * df_q
+    else:
+        lower = max(0.0, strike * df_r - spot * df_q)
+        upper = strike * df_r
+    if market_price <= lower + 1e-8 or market_price >= upper - 1e-8:
+        return None
+
+    sigma = 0.25
+    for _ in range(16):
+        val = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, sigma)
+        diff = val.price - market_price
+        if abs(diff) < 1e-7:
+            return sigma
+        vega = val.vega_per_1pct * 100.0
+        if vega < 1e-8:
+            break
+        nxt = sigma - diff / vega
+        if not (0.001 <= nxt <= 5.0):
+            break
+        sigma = nxt
+
+    lo, hi = 0.001, 5.0
+    f_lo = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, lo).price - market_price
+    f_hi = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, hi).price - market_price
+    if f_lo * f_hi > 0.0:
+        return None
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        f_mid = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, mid).price - market_price
+        if abs(f_mid) < 1e-7:
+            return mid
+        if f_lo * f_mid <= 0.0:
+            hi = mid
+        else:
+            lo = mid
+    return 0.5 * (lo + hi)
+
+
+def find_strike_for_delta(
+    option_type: OptionType,
+    spot: float,
+    target_abs_delta: float,
+    t_years: float,
+    rate: float,
+    dividend_yield: float,
+    sigma: float,
+    step: float = 1.0,
+) -> float:
+    """Find nearest strike snapped to `step` whose |delta| matches `target_abs_delta` (1:1 with Rust)."""
+    ot: OptionType = "call" if str(option_type).strip().lower() == "call" else "put"
+    st = max(0.01, float(step))
+    target = max(0.02, min(0.95, float(target_abs_delta)))
+    if ot == "put":
+        lo, hi = max(st, spot * 0.40), spot * 1.15
+    else:
+        lo, hi = max(st, spot * 0.85), spot * 2.00
+
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        abs_d = abs(bsm_price_and_greeks(ot, spot, mid, t_years, rate, dividend_yield, sigma).delta)
+        if ot == "put":
+            if abs_d < target:
+                lo = mid
+            else:
+                hi = mid
+        else:
+            if abs_d > target:
+                lo = mid
+            else:
+                hi = mid
+    raw = 0.5 * (lo + hi)
+    return max(st, round(raw / st) * st)
+
+
+def evaluate_option_quote(
+    val: OptionValuation,
+    strike: float,
+    dte_days: float,
+    bid: float,
+    ask: float,
+    cfg: OptionQuoteGateConfig | None = None,
+) -> OptionDecision:
+    """Deterministic, strictly passive, zero-leverage option quote gate (1:1 with Rust)."""
+    c = cfg or OptionQuoteGateConfig()
+
+    def _no_trade(reason: str) -> OptionDecision:
+        return OptionDecision("NO_TRADE", None, 0, 0.0, 0.0, 0.0, 0.0, 0.0, reason)
+
+    if c.contracts <= 0:
+        return _no_trade("invalid_contract_qty")
+    if bid <= 0.0 or ask <= 0.0 or ask <= bid:
+        return _no_trade("invalid_or_crossed_option_quote")
+    if dte_days < c.min_dte_days or dte_days > c.max_dte_days:
+        return _no_trade("dte_out_of_bounds")
+    abs_d = abs(val.delta)
+    if abs_d < c.min_abs_delta or abs_d > c.max_abs_delta:
+        return _no_trade("delta_out_of_bounds")
+
+    mid = 0.5 * (bid + ask)
+    spread_pct = (ask - bid) / mid
+    if spread_pct > c.max_spread_pct:
+        return _no_trade("spread_too_wide")
+
+    comm_per_share = c.commission_per_contract_usd / CONTRACT_MULTIPLIER
+    passive_buy_px = math.floor(((bid + mid) * 0.5) * 100.0) / 100.0
+    passive_sell_px = math.ceil(((ask + mid) * 0.5) * 100.0) / 100.0
+
+    buy_net_edge = val.price - passive_buy_px - comm_per_share
+    sell_net_edge = passive_sell_px - val.price - comm_per_share
+    qty_f = float(c.contracts)
+
+    if sell_net_edge >= c.min_net_edge_usd_per_share and sell_net_edge >= buy_net_edge:
+        collateral = strike * CONTRACT_MULTIPLIER * qty_f
+        if collateral > c.cash_collateral_budget_usd:
+            return _no_trade("insufficient_cash_collateral_zero_leverage")
+        return OptionDecision(
+            action="PASSIVE_SELL_LIMIT",
+            limit_price=passive_sell_px,
+            contracts=c.contracts,
+            net_edge_usd_total=sell_net_edge * CONTRACT_MULTIPLIER * qty_f,
+            collateral_required_usd=collateral,
+            position_delta_shares=-val.delta * CONTRACT_MULTIPLIER * qty_f,
+            position_theta_usd_day=-val.theta_per_day * CONTRACT_MULTIPLIER * qty_f,
+            position_vega_usd_1pct=-val.vega_per_1pct * CONTRACT_MULTIPLIER * qty_f,
+            reason="overpriced_vs_bsm_fair_value",
+        )
+
+    if buy_net_edge >= c.min_net_edge_usd_per_share:
+        premium_cost = passive_buy_px * CONTRACT_MULTIPLIER * qty_f + c.commission_per_contract_usd * qty_f
+        if premium_cost > c.cash_collateral_budget_usd:
+            return _no_trade("insufficient_cash_for_long_premium")
+        return OptionDecision(
+            action="PASSIVE_BUY_LIMIT",
+            limit_price=passive_buy_px,
+            contracts=c.contracts,
+            net_edge_usd_total=buy_net_edge * CONTRACT_MULTIPLIER * qty_f,
+            collateral_required_usd=premium_cost,
+            position_delta_shares=val.delta * CONTRACT_MULTIPLIER * qty_f,
+            position_theta_usd_day=val.theta_per_day * CONTRACT_MULTIPLIER * qty_f,
+            position_vega_usd_1pct=val.vega_per_1pct * CONTRACT_MULTIPLIER * qty_f,
+            reason="underpriced_vs_bsm_fair_value",
+        )
+
+    return _no_trade("insufficient_edge_after_fees")

@@ -4,6 +4,7 @@
 pub mod execution_port;
 pub mod incremental;
 pub mod kalshi;
+pub mod options;
 pub mod session;
 pub mod strategy_core;
 pub mod ticks;
