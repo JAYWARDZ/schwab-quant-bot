@@ -878,7 +878,7 @@ def _run_kill(args: argparse.Namespace) -> int:
 
 
 def _run_etf_swing(args: argparse.Namespace) -> int:
-    from schwab_bot.data.etf_daily import EtfDailyDataLoader
+    from schwab_bot.data.etf_daily import EtfDailyDataLoader, fetch_or_load_irx_yield_series
     from schwab_bot.engine.etf_executor import (
         EtfExecutionHaltedError,
         EtfPaperExecutor,
@@ -889,6 +889,7 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
         EtfSwingConfig,
         EtfSwingPortfolioEngine,
     )
+    from schwab_bot.engine.etf_tiers import execution_twin_symbols_for
 
     data_dir = Path(args.data_dir)
     etf_dir = Path(args.etf_dir) if args.etf_dir else (data_dir / "cache" / "etf_daily")
@@ -898,11 +899,15 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
         if args.sleeves
         else None
     )
+    auto_tier = bool(getattr(args, "auto_tier", False))
+    tier_threshold = float(getattr(args, "tier_threshold", 15_000.0))
     cfg = EtfSwingConfig(
         sleeve_trend_weight=float(args.trend_weight),
         sleeve_ibs_weight=float(args.ibs_weight),
         control_mode=control,
         manual_enabled_sleeves=manual_sleeves,
+        auto_small_account_tier=auto_tier,
+        small_account_tier_threshold_usd=tier_threshold,
     )
 
     refresh = bool(getattr(args, "refresh", False))
@@ -916,6 +921,15 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
         print(f"No ETF daily Parquet files found in {etf_dir}", file=sys.stderr)
         return 1
 
+    twin_frames: dict[str, list[Any]] = {}
+    twin_latest_prices: dict[str, float] = {}
+    if auto_tier:
+        twin_syms = execution_twin_symbols_for(cfg.universe)
+        twin_frames = loader.load_universe(twin_syms, refresh=refresh, source=source)  # type: ignore[arg-type]
+        for t_sym, t_bars in twin_frames.items():
+            if t_bars and t_bars[-1].close > 0.0:
+                twin_latest_prices[t_sym] = float(t_bars[-1].close)
+
     cash_etf_price = loader.resolve_cash_etf_price(
         cfg.cash_park_symbol,
         refresh=refresh,
@@ -923,12 +937,19 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
         fallback=100.0,
     )
 
+    rf_series: dict[date, float] | None = None
+    if bool(getattr(args, "use_irx", False)):
+        rf_series = fetch_or_load_irx_yield_series(etf_dir, refresh=refresh)
+
     engine = EtfSwingPortfolioEngine(cfg)
     metrics = engine.backtest(
         frames,
         starting_equity=float(args.equity),
         round_trip_cost_bps=float(args.cost_bps),
         cash_rf_annual=float(args.sgov_yield),
+        rf_annual_by_date=rf_series,
+        integer_shares=bool(getattr(args, "integer_shares", False)),
+        execution_frames=twin_frames if twin_frames else None,
     )
 
     common_dates = sorted(
@@ -953,6 +974,7 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
                 equity=float(args.equity),
                 current_shares=held if is_last else None,
                 cash_etf_price=cash_etf_price,
+                execution_prices=twin_latest_prices if (is_last and twin_latest_prices) else None,
             )
     elif execute_mode == "paper":
         executor = EtfPaperExecutor(
@@ -978,6 +1000,7 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
                 {s: by_sym_date[s][last_d] for s in frames},
                 engine=warm_engine,
                 cash_etf_price=cash_etf_price,
+                execution_prices=twin_latest_prices or None,
                 force=bool(getattr(args, "force", False)),
             )
         except EtfExecutionHaltedError as exc:
@@ -1070,6 +1093,7 @@ def _run_etf_swing(args: argparse.Namespace) -> int:
                 {s: by_sym_date[s][last_d] for s in frames},
                 engine=warm_engine,
                 cash_etf_price=cash_etf_price,
+                execution_prices=twin_latest_prices or None,
                 dry_run=dry_run,
                 env=os.environ,
             )
@@ -1852,6 +1876,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_etf.add_argument("--slippage-bps", type=float, default=5.0, help="Marketable LIMIT offset in bps")
     p_etf.add_argument("--dry-run", action="store_true", help="Preview exact Schwab LIMIT payloads without placing orders")
     p_etf.add_argument("--force", action="store_true", help="Force re-execution even if trade_date already ran")
+    p_etf.add_argument(
+        "--auto-tier",
+        action="store_true",
+        help="Route <$15k equity through low-price institutional ETF twins (SPYM/SCHG/IAU/SCHA/SOXQ), kicking back >=$15k",
+    )
+    p_etf.add_argument("--tier-threshold", type=float, default=15000.0, help="Equity threshold to switch back to primary ETFs")
+    p_etf.add_argument("--use-irx", action="store_true", help="Use real historical ^IRX T-bill yields instead of flat --sgov-yield in backtest")
+    p_etf.add_argument("--integer-shares", action="store_true", help="Simulate exact whole-share sizing in backtest")
     p_etf.add_argument("--token-path", default=None)
     p_etf.add_argument("--account-hash", default=None)
     p_etf.add_argument("--account-number", default=None)

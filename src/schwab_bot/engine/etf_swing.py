@@ -17,6 +17,12 @@ from datetime import date
 from enum import StrEnum
 from typing import Any, Literal
 
+from schwab_bot.engine.etf_tiers import (
+    SMALL_ACCOUNT_TIER_THRESHOLD_USD,
+    describe_execution_tier,
+    map_target_weights_to_execution_tier,
+)
+
 DEFAULT_ETF_UNIVERSE: tuple[str, ...] = (
     "SPY",
     "QQQ",
@@ -160,6 +166,8 @@ class EtfSwingConfig:
     rebalance_every_days: int = 5
     control_mode: ControlMode = ControlMode.AUTO
     manual_enabled_sleeves: tuple[str, ...] | None = None
+    auto_small_account_tier: bool = False
+    small_account_tier_threshold_usd: float = SMALL_ACCOUNT_TIER_THRESHOLD_USD
 
     def __post_init__(self) -> None:
         if self.sleeve_trend_weight < 0.0 or self.sleeve_ibs_weight < 0.0:
@@ -248,6 +256,7 @@ class EtfSwingPortfolioEngine:
         equity: float,
         current_shares: dict[str, int] | None = None,
         cash_etf_price: float = 100.0,
+        execution_prices: dict[str, float] | None = None,
     ) -> EtfSwingSnapshot:
         """Ingest today's daily close bars and compute exact target weights, shares, and LIMIT orders."""
         for sym in self.config.universe:
@@ -347,14 +356,36 @@ class EtfSwingPortfolioEngine:
         if "sgov_cash_sweep" in enabled and idle_w > 0.01 and self.config.cash_park_symbol:
             target_weights[self.config.cash_park_symbol] = round(idle_w, 6)
 
+        # 4b. Auto-tier execution symbol routing (<$15k -> institutional twins; >=$15k -> primary heavyweights)
+        exec_price_lookup: dict[str, float] = {
+            s: float(b.close) for s, b in bars_by_symbol.items() if b.close > 0.0
+        }
+        if self.config.cash_park_symbol and cash_etf_price > 0.0:
+            exec_price_lookup.setdefault(self.config.cash_park_symbol, float(cash_etf_price))
+        if execution_prices:
+            for sym_k, px_v in execution_prices.items():
+                if float(px_v) > 0.0:
+                    exec_price_lookup[sym_k.strip().upper()] = float(px_v)
+
+        if self.config.auto_small_account_tier:
+            target_weights = map_target_weights_to_execution_tier(
+                target_weights,
+                equity,
+                available_prices=exec_price_lookup,
+                threshold_usd=self.config.small_account_tier_threshold_usd,
+                enabled=True,
+            )
+            notes.append(
+                f"Execution tier: {describe_execution_tier(equity, threshold_usd=self.config.small_account_tier_threshold_usd, enabled=True)}"
+            )
+
         # 5. Convert target weights into whole-share counts & LIMIT rebalance orders (SELLs first for cash!)
         held = dict(current_shares or {})
         target_shares: dict[str, int] = {}
         for sym, w in sorted(target_weights.items()):
-            px = (
-                bars_by_symbol[sym].close
-                if sym in bars_by_symbol
-                else (cash_etf_price if sym == self.config.cash_park_symbol else 0.0)
+            px = exec_price_lookup.get(
+                sym,
+                cash_etf_price if sym == self.config.cash_park_symbol else 0.0,
             )
             if px > 0.0 and equity > 0.0:
                 target_shares[sym] = int((equity * w) // px)
@@ -368,11 +399,7 @@ class EtfSwingPortfolioEngine:
                 tgt_qty = int(target_shares.get(sym, 0))
                 delta = tgt_qty - cur_qty
                 if side_pass == "SELL" and delta < 0:
-                    px = (
-                        bars_by_symbol[sym].close
-                        if sym in bars_by_symbol
-                        else cash_etf_price
-                    )
+                    px = exec_price_lookup.get(sym, cash_etf_price)
                     orders.append(
                         RebalanceOrder(
                             symbol=sym,
@@ -385,11 +412,7 @@ class EtfSwingPortfolioEngine:
                         )
                     )
                 elif side_pass == "BUY" and delta > 0:
-                    px = (
-                        bars_by_symbol[sym].close
-                        if sym in bars_by_symbol
-                        else cash_etf_price
-                    )
+                    px = exec_price_lookup.get(sym, cash_etf_price)
                     orders.append(
                         RebalanceOrder(
                             symbol=sym,
@@ -418,8 +441,17 @@ class EtfSwingPortfolioEngine:
         starting_equity: float = 2000.0,
         round_trip_cost_bps: float = 10.0,
         cash_rf_annual: float = 0.045,
+        rf_annual_by_date: dict[date, float] | None = None,
+        integer_shares: bool = False,
+        execution_frames: dict[str, list[DailyBar]] | None = None,
     ) -> EtfBacktestMetrics:
-        """Run a zero-lookahead daily-close portfolio simulation across aligned ETF histories."""
+        """Run a zero-lookahead daily-close portfolio simulation across aligned ETF histories.
+
+        When `rf_annual_by_date` is provided (e.g. historical `^IRX` 13-week T-bill yields),
+        cash carry and excess Sharpe use the actual time-varying daily risk-free rate instead
+        of a flat constant. When `integer_shares=True`, simulates exact whole-share sizing
+        (capturing small-account truncation impact vs low-price institutional twins).
+        """
         active_syms = [s for s in self.config.universe if s in daily_frames and daily_frames[s]]
         if not active_syms:
             raise ValueError("daily_frames must contain at least one symbol from config.universe")
@@ -427,61 +459,155 @@ class EtfSwingPortfolioEngine:
         by_sym_date: dict[str, dict[date, DailyBar]] = {
             s: {b.trade_date: b for b in daily_frames[s]} for s in active_syms
         }
+        exec_by_sym_date: dict[str, dict[date, DailyBar]] = dict(by_sym_date)
+        if execution_frames:
+            for s, bl in execution_frames.items():
+                if bl:
+                    exec_by_sym_date[s.strip().upper()] = {b.trade_date: b for b in bl}
+
         common_dates = sorted(set.intersection(*(set(m.keys()) for m in by_sym_date.values())))
         if len(common_dates) <= self.config.sma_days + 2:
             raise ValueError(
                 f"Need > {self.config.sma_days + 2} common trading days; got {len(common_dates)}"
             )
 
-        rf_daily = cash_rf_annual / 252.0
+        sorted_rf_dates = sorted(rf_annual_by_date) if rf_annual_by_date else []
+        rf_cursor = 0
+
+        def _rf_daily_for(d: date) -> float:
+            nonlocal rf_cursor
+            if not rf_annual_by_date:
+                return cash_rf_annual / 252.0
+            if d in rf_annual_by_date:
+                return max(0.0, float(rf_annual_by_date[d])) / 252.0
+            while rf_cursor + 1 < len(sorted_rf_dates) and sorted_rf_dates[rf_cursor + 1] <= d:
+                rf_cursor += 1
+            if sorted_rf_dates and sorted_rf_dates[rf_cursor] <= d:
+                return max(0.0, float(rf_annual_by_date[sorted_rf_dates[rf_cursor]])) / 252.0
+            return cash_rf_annual / 252.0
+
         half_cost = (round_trip_cost_bps / 10_000.0) * 0.5
         eq = starting_equity
         peak = starting_equity
         max_dd = 0.0
         prev_weights: dict[str, float] = {}
+        held_shares: dict[str, int] = {}
+        cash_bal = starting_equity
         daily_rets: list[float] = []
+        daily_excess_rets: list[float] = []
         total_trades = 0
 
         for idx, d in enumerate(common_dates):
             bars_today = {s: by_sym_date[s][d] for s in active_syms}
-            # 1. Realize overnight + intraday return from yesterday's close -> today's close
-            if idx > 0 and prev_weights:
-                prev_d = common_dates[idx - 1]
-                r_day = 0.0
-                for sym, w in prev_weights.items():
-                    if sym == self.config.cash_park_symbol:
-                        r_day += w * rf_daily
-                    elif sym in bars_today:
-                        prev_c = by_sym_date[sym][prev_d].close
-                        if prev_c > 0.0:
-                            r_day += w * ((bars_today[sym].close / prev_c) - 1.0)
-            else:
-                r_day = 0.0
+            exec_px_today: dict[str, float] = {
+                s: m[d].close for s, m in exec_by_sym_date.items() if d in m and m[d].close > 0.0
+            }
+            rf_daily = _rf_daily_for(d)
 
-            # 2. Compute new end-of-day target weights at close[d] (takes effect for d -> d+1)
-            snap = self.step(d, bars_today, equity=eq)
-            if idx >= self.config.sma_days:
-                etf_turnover = sum(
-                    abs(snap.target_weights.get(s, 0.0) - prev_weights.get(s, 0.0))
-                    for s in (set(snap.target_weights) | set(prev_weights))
-                    if s != self.config.cash_park_symbol
+            if integer_shares:
+                if idx > self.config.sma_days:
+                    cash_bal *= 1.0 + rf_daily
+                    prev_eq = eq
+                    mtm = cash_bal + sum(
+                        qty * exec_px_today.get(sym, 0.0) for sym, qty in held_shares.items()
+                    )
+                    r_day = ((mtm / prev_eq) - 1.0) if prev_eq > 0.0 else 0.0
+                    eq = mtm
+                else:
+                    r_day = 0.0
+
+                snap = self.step(
+                    d,
+                    bars_today,
+                    equity=eq,
+                    current_shares=held_shares if idx >= self.config.sma_days else None,
+                    execution_prices=exec_px_today,
                 )
-                if etf_turnover > 1e-6:
-                    r_day -= etf_turnover * half_cost
-                    total_trades += sum(
-                        1
+                if idx >= self.config.sma_days:
+                    # Execute exact integer-share rebalances (SELLs first, cash sweep stays in cash_bal)
+                    tgt_non_cash = {
+                        sym: int((eq * w) // exec_px_today[sym])
+                        for sym, w in snap.target_weights.items()
+                        if sym != self.config.cash_park_symbol and exec_px_today.get(sym, 0.0) > 0.0
+                    }
+                    all_s = sorted(set(held_shares) | set(tgt_non_cash))
+                    for side_pass in ("SELL", "BUY"):
+                        for sym in all_s:
+                            cur_q = held_shares.get(sym, 0)
+                            tgt_q = tgt_non_cash.get(sym, 0)
+                            delta = tgt_q - cur_q
+                            px = exec_px_today.get(sym, 0.0)
+                            if px <= 0.0:
+                                continue
+                            if side_pass == "SELL" and delta < 0:
+                                sh = abs(delta)
+                                cash_bal += sh * px * (1.0 - half_cost)
+                                if tgt_q > 0:
+                                    held_shares[sym] = tgt_q
+                                else:
+                                    held_shares.pop(sym, None)
+                                total_trades += 1
+                            elif side_pass == "BUY" and delta > 0:
+                                fill_px = px * (1.0 + half_cost)
+                                max_aff = int(cash_bal // fill_px) if fill_px > 0.0 else 0
+                                sh = min(delta, max_aff)
+                                if sh > 0:
+                                    cash_bal -= sh * fill_px
+                                    held_shares[sym] = cur_q + sh
+                                    total_trades += 1
+                    eq_after = cash_bal + sum(
+                        qty * exec_px_today.get(sym, 0.0) for sym, qty in held_shares.items()
+                    )
+                    if idx > self.config.sma_days and eq > 0.0:
+                        r_day = ((eq_after / (eq / (1.0 + r_day))) - 1.0) if (1.0 + r_day) > 0 else r_day
+                    eq = eq_after
+                    daily_rets.append(r_day)
+                    daily_excess_rets.append(r_day - rf_daily)
+                    if eq > peak:
+                        peak = eq
+                    dd = (peak - eq) / peak * 100.0
+                    if dd > max_dd:
+                        max_dd = dd
+            else:
+                # 1. Realize overnight + intraday return from yesterday's close -> today's close
+                if idx > 0 and prev_weights:
+                    prev_d = common_dates[idx - 1]
+                    r_day = 0.0
+                    for sym, w in prev_weights.items():
+                        if sym == self.config.cash_park_symbol:
+                            r_day += w * rf_daily
+                        elif sym in exec_px_today and sym in exec_by_sym_date and prev_d in exec_by_sym_date[sym]:
+                            prev_c = exec_by_sym_date[sym][prev_d].close
+                            if prev_c > 0.0:
+                                r_day += w * ((exec_px_today[sym] / prev_c) - 1.0)
+                else:
+                    r_day = 0.0
+
+                # 2. Compute new end-of-day target weights at close[d] (takes effect for d -> d+1)
+                snap = self.step(d, bars_today, equity=eq, execution_prices=exec_px_today)
+                if idx >= self.config.sma_days:
+                    etf_turnover = sum(
+                        abs(snap.target_weights.get(s, 0.0) - prev_weights.get(s, 0.0))
                         for s in (set(snap.target_weights) | set(prev_weights))
                         if s != self.config.cash_park_symbol
-                        and abs(snap.target_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) > 1e-4
                     )
-                eq *= 1.0 + r_day
-                daily_rets.append(r_day)
-                if eq > peak:
-                    peak = eq
-                dd = (peak - eq) / peak * 100.0
-                if dd > max_dd:
-                    max_dd = dd
-            prev_weights = dict(snap.target_weights)
+                    if etf_turnover > 1e-6:
+                        r_day -= etf_turnover * half_cost
+                        total_trades += sum(
+                            1
+                            for s in (set(snap.target_weights) | set(prev_weights))
+                            if s != self.config.cash_park_symbol
+                            and abs(snap.target_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) > 1e-4
+                        )
+                    eq *= 1.0 + r_day
+                    daily_rets.append(r_day)
+                    daily_excess_rets.append(r_day - rf_daily)
+                    if eq > peak:
+                        peak = eq
+                    dd = (peak - eq) / peak * 100.0
+                    if dd > max_dd:
+                        max_dd = dd
+                prev_weights = dict(snap.target_weights)
 
         n_eval = len(daily_rets)
         yrs = n_eval / 252.0
@@ -493,7 +619,16 @@ class EtfSwingPortfolioEngine:
             else 0.0
         )
         raw_sr = (mean_r / std_r) * math.sqrt(252.0) if std_r > 1e-12 else 0.0
-        ex_sr = ((mean_r - (0.045 / 252.0)) / std_r) * math.sqrt(252.0) if std_r > 1e-12 else 0.0
+        if rf_annual_by_date:
+            mean_ex = math.fsum(daily_excess_rets) / n_eval if n_eval else 0.0
+            std_ex = (
+                math.sqrt(math.fsum((r - mean_ex) ** 2 for r in daily_excess_rets) / max(1, n_eval - 1))
+                if n_eval > 1
+                else 0.0
+            )
+            ex_sr = (mean_ex / std_ex) * math.sqrt(252.0) if std_ex > 1e-12 else 0.0
+        else:
+            ex_sr = ((mean_r - (0.045 / 252.0)) / std_r) * math.sqrt(252.0) if std_r > 1e-12 else 0.0
 
         return EtfBacktestMetrics(
             start_date=common_dates[self.config.sma_days],

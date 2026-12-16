@@ -154,3 +154,116 @@ def test_cli_etf_swing_runs_and_writes_latest_plan(tmp_path: Path):
     assert data["regime"] == "BULL_GREEN"
     assert sum(data["target_weights"].values()) <= 1.0 + 1e-6
 
+
+def test_auto_small_account_tier_routes_below_15k_and_kicks_back_above_15k(tmp_path: Path):
+    import httpx
+    from schwab_bot.data.etf_daily import fetch_or_load_irx_yield_series
+    from schwab_bot.engine.etf_tiers import (
+        describe_execution_tier,
+        map_target_weights_to_execution_tier,
+        resolve_execution_symbol,
+    )
+
+    twin_px = {"SPYM": 81.6, "SCHG": 31.34, "IAU": 68.73, "SCHA": 30.76, "SOXQ": 73.74}
+    assert resolve_execution_symbol("SPY", 2000.0, available_prices=twin_px) == "SPYM"
+    assert resolve_execution_symbol("QQQ", 14999.99, available_prices=twin_px) == "SCHG"
+    assert resolve_execution_symbol("SPY", 15000.0, available_prices=twin_px) == "SPY"
+    assert resolve_execution_symbol("QQQ", 25000.0, available_prices=twin_px) == "QQQ"
+    assert "SMALL_ACCOUNT_TWINS" in describe_execution_tier(2000.0)
+    assert "INSTITUTIONAL_PRIMARY" in describe_execution_tier(15000.0)
+
+    mapped_small = map_target_weights_to_execution_tier({"SPY": 0.25, "QQQ": 0.25, "SGOV": 0.50}, 2000.0, available_prices=twin_px)
+    assert mapped_small == {"SCHG": 0.25, "SGOV": 0.50, "SPYM": 0.25}
+
+    # Prove whole-share truncation rescue at $2,000: SPY=$691 rounds to 0 shares in $500 slot, SPYM=$81.60 buys 6 shares!
+    cfg_primary = EtfSwingConfig(
+        universe=("SPY", "QQQ", "TLT", "GLD"),
+        sma_days=20,
+        trend_lookback_days=10,
+        trend_top_n=2,
+        rebalance_every_days=5,
+        ibs_max_slots=2,
+        auto_small_account_tier=False,
+    )
+    cfg_tiered = EtfSwingConfig(
+        universe=("SPY", "QQQ", "TLT", "GLD"),
+        sma_days=20,
+        trend_lookback_days=10,
+        trend_top_n=2,
+        rebalance_every_days=5,
+        ibs_max_slots=2,
+        auto_small_account_tier=True,
+    )
+    eng_p = EtfSwingPortfolioEngine(cfg_primary)
+    eng_t = EtfSwingPortfolioEngine(cfg_tiered)
+    start = date(2026, 1, 2)
+    snap_p = snap_t = None
+    for i in range(25):
+        d = start + timedelta(days=i)
+        bars = {
+            "SPY": DailyBar(d, 680.0 + i * 0.5, 681.0 + i * 0.5, 679.0 + i * 0.5, 680.0 + i * 0.5),
+            "QQQ": DailyBar(d, 620.0 + i * 0.8, 621.0 + i * 0.8, 619.0 + i * 0.8, 620.0 + i * 0.8),
+            "TLT": DailyBar(d, 90.0 - i * 0.2, 90.5 - i * 0.2, 89.5 - i * 0.2, 90.0 - i * 0.2),
+            "GLD": DailyBar(d, 340.0 - i * 0.1, 340.5 - i * 0.1, 339.5 - i * 0.1, 340.0 - i * 0.1),
+        }
+        snap_p = eng_p.step(d, bars, equity=2000.0, cash_etf_price=100.0)
+        snap_t = eng_t.step(d, bars, equity=2000.0, cash_etf_price=100.0, execution_prices=twin_px)
+    assert snap_p is not None and snap_t is not None
+    # Primary heavyweights truncate BOTH SPY ($692) and QQQ ($639) to 0 shares in $500 slots!
+    assert snap_p.target_shares.get("SPY", 0) == 0
+    assert snap_p.target_shares.get("QQQ", 0) == 0
+    # Tiered twins deploy real integer shares into SPYM & SCHG!
+    assert snap_t.target_shares["SPYM"] >= 5
+    assert snap_t.target_shares["SCHG"] >= 10
+
+    # At $20,000 (>= $15k threshold), tiered engine automatically kicks back to primary SPY & QQQ
+    snap_hi = eng_t.step(start + timedelta(days=25), bars, equity=20_000.0, cash_etf_price=100.0, execution_prices=twin_px)
+    assert "SPY" in snap_hi.target_weights and "QQQ" in snap_hi.target_weights
+    assert "SPYM" not in snap_hi.target_weights and "SCHG" not in snap_hi.target_weights
+
+    # Historical ^IRX time-varying yield realism & integer_shares backtest mode
+    frames = {
+        sym: [
+            DailyBar(
+                start + timedelta(days=i),
+                100.0 + i * slope,
+                100.5 + i * slope,
+                99.5 + i * slope,
+                100.0 + i * slope,
+            )
+            for i in range(60)
+        ]
+        for sym, slope in [("SPY", -0.1), ("QQQ", -0.1), ("TLT", -0.1), ("GLD", -0.1)]
+    }
+    zero_rf = {start + timedelta(days=i): 0.0 for i in range(60)}
+    m_flat = EtfSwingPortfolioEngine(cfg_primary).backtest(frames, starting_equity=2000.0, cash_rf_annual=0.045)
+    m_irx0 = EtfSwingPortfolioEngine(cfg_primary).backtest(frames, starting_equity=2000.0, rf_annual_by_date=zero_rf)
+    m_int = EtfSwingPortfolioEngine(cfg_primary).backtest(
+        frames, starting_equity=2000.0, rf_annual_by_date=zero_rf, integer_shares=True
+    )
+    assert m_flat.ending_equity > m_irx0.ending_equity  # Flat 4.5% inflates cash-heavy equity vs 0% T-bills
+    assert m_int.trading_days == m_irx0.trading_days
+
+    # fetch_or_load_irx_yield_series falls back cleanly to cached Parquet on network error
+    pd.DataFrame([{"trade_date": "2026-12-15", "yield_annual": 0.04275}]).to_parquet(
+        tmp_path / "IRX_daily.parquet", index=False
+    )
+    orig_client = httpx.Client
+
+    class _FailClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def get(self, *args, **kwargs):
+            raise httpx.ConnectError("offline")
+
+    httpx.Client = _FailClient  # type: ignore[misc]
+    try:
+        irx = fetch_or_load_irx_yield_series(tmp_path, refresh=True)
+    finally:
+        httpx.Client = orig_client  # type: ignore[misc]
+    assert irx == {date(2026, 12, 15): pytest.approx(0.04275)}
+

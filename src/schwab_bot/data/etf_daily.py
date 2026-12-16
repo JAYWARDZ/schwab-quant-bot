@@ -382,3 +382,63 @@ class EtfDailyDataLoader:
             volume=0.0,
         )
         return _normalize_bars(list(bars) + [live_bar])
+
+
+def fetch_or_load_irx_yield_series(
+    cache_dir: Path,
+    *,
+    start_date: str = "2007-01-01",
+    refresh: bool = False,
+    timeout_sec: float = 15.0,
+) -> dict[date, float]:
+    """Fetch/load historical 13-week US T-bill annualized yield (`^IRX`) as decimal (e.g. 0.0425).
+
+    Used to replace flat 4.5% historical cash assumptions with real historical risk-free rates
+    (e.g., ~0.0%-0.5% during 2009-2021, ~4.3%-5.3% in 2023-2026). Falls back cleanly to cached
+    Parquet on transient network failures.
+    """
+    cache_path = Path(cache_dir) / "IRX_daily.parquet"
+    if cache_path.exists() and not refresh:
+        df = pd.read_parquet(cache_path)
+        return {
+            pd.Timestamp(r.trade_date).date(): float(r.yield_annual)
+            for r in df.itertuples(index=False)
+        }
+
+    p1 = int(datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc).timestamp())
+    p2 = int(datetime.now(timezone.utc).timestamp())
+    try:
+        with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+            resp = client.get(
+                _YAHOO_CHART_URL_TEMPLATE.format(sym="^IRX"),
+                params={"period1": p1, "period2": p2, "interval": "1d"},
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            resp.raise_for_status()
+            res = (((resp.json() or {}).get("chart") or {}).get("result") or [{}])[0]
+            ts = res.get("timestamp") or []
+            closes = (((res.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+    except (httpx.HTTPError, OSError, ValueError):
+        if cache_path.exists():
+            df = pd.read_parquet(cache_path)
+            return {
+                pd.Timestamp(r.trade_date).date(): float(r.yield_annual)
+                for r in df.itertuples(index=False)
+            }
+        raise
+
+    rows: list[dict[str, Any]] = []
+    for raw_t, raw_c in zip(ts, closes):
+        if raw_c is None:
+            continue
+        # ^IRX is quoted in annualized percentage points (e.g. 4.275 => 0.04275 decimal)
+        y_dec = max(0.0, min(0.25, float(raw_c) / 100.0))
+        d = datetime.fromtimestamp(int(raw_t), tz=_ET_TZ).date()
+        rows.append({"trade_date": d.isoformat(), "yield_annual": y_dec})
+
+    if rows:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".parquet.tmp")
+        pd.DataFrame(rows).drop_duplicates(subset=["trade_date"], keep="last").to_parquet(tmp, index=False)
+        tmp.replace(cache_path)
+    return {date.fromisoformat(r["trade_date"]): float(r["yield_annual"]) for r in rows}

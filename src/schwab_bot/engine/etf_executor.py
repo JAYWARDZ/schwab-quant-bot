@@ -291,11 +291,16 @@ class EtfPaperExecutor:
         *,
         engine: EtfSwingPortfolioEngine,
         cash_etf_price: float = 100.0,
+        execution_prices: Mapping[str, float] | None = None,
         force: bool = False,
     ) -> tuple[EtfSwingSnapshot, EtfRebalanceReport]:
         """Advance engine one day and execute paper LIMIT rebalance orders under T+1 rules."""
         _assert_not_killed(self.data_dir)
         prices = self._mark_prices(bars_by_symbol, cash_etf_price)
+        if execution_prices:
+            for k_sym, px_val in execution_prices.items():
+                if float(px_val) > 0.0:
+                    prices[k_sym.strip().upper()] = float(px_val)
         now_utc = datetime.now(timezone.utc)
 
         # Accrue 1 trading day of SGOV Treasury yield when holding SGOV on a new trade date
@@ -318,6 +323,7 @@ class EtfPaperExecutor:
             equity=eq_before,
             current_shares=held_before,
             cash_etf_price=cash_etf_price,
+            execution_prices=dict(execution_prices) if execution_prices else None,
         )
 
         if is_duplicate and not force:
@@ -688,6 +694,7 @@ class EtfSchwabLiveExecutor:
         *,
         engine: EtfSwingPortfolioEngine,
         cash_etf_price: float = 100.0,
+        execution_prices: Mapping[str, float] | None = None,
         dry_run: bool = True,
         env: Mapping[str, str] | None = None,
     ) -> tuple[EtfSwingSnapshot, EtfRebalanceReport]:
@@ -730,6 +737,7 @@ class EtfSchwabLiveExecutor:
             equity=broker_equity,
             current_shares=broker_positions,
             cash_etf_price=cash_etf_price,
+            execution_prices=dict(execution_prices) if execution_prices else None,
         )
 
         # 3. Price each order with strict live L1 NBBO -> marketable LIMIT payload (zero MARKET orders)

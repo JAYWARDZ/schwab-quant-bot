@@ -128,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             args.source,
             "--execute",
             "paper",
+            "--auto-tier",
         ]
         if args.force:
             cli_args.append("--force")

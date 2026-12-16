@@ -21,6 +21,12 @@ from schwab_bot.engine.etf_swing import (
     EtfSwingConfig,
     EtfSwingPortfolioEngine,
 )
+from schwab_bot.engine.etf_tiers import (
+    SMALL_ACCOUNT_TIER_THRESHOLD_USD,
+    describe_execution_tier,
+    execution_twin_symbols_for,
+    map_target_weights_to_execution_tier,
+)
 from schwab_bot.options.macro_wheel import (
     DEFAULT_MACRO_TREND_UNIVERSE,
     DailyMacroTrendConfig,
@@ -86,6 +92,7 @@ class CoreBlendPaperResult:
     vix3m: float | None
     target_weights: dict[str, float]
     positions_after: dict[str, int]
+    execution_tier: str = ""
     orders: list[dict[str, Any]] = field(default_factory=list)
     shield_reasons: list[str] = field(default_factory=list)
     top_headlines: list[dict[str, Any]] = field(default_factory=list)
@@ -147,23 +154,33 @@ def run_core_blend_paper_step(
     force: bool = False,
     use_live_news: bool = True,
     shield_override: NewsShieldAssessment | None = None,
+    auto_small_account_tier: bool = True,
+    tier_threshold_usd: float = SMALL_ACCOUNT_TIER_THRESHOLD_USD,
 ) -> CoreBlendPaperResult:
     """Execute one idempotent EOD paper step for Core Blend + VIX/VIX3M + Defensive Live News Shield."""
     data_dir = Path(data_dir)
     _assert_core_blend_not_killed(data_dir)
     etf_dir = data_dir / "cache" / "etf_daily"
-    all_syms = sorted(set(DEFAULT_ETF_UNIVERSE) | set(DEFAULT_MACRO_TREND_UNIVERSE) | {DEFAULT_CASH_ETF})
+    signal_syms = set(DEFAULT_ETF_UNIVERSE) | set(DEFAULT_MACRO_TREND_UNIVERSE)
+    twin_syms = set(execution_twin_symbols_for(signal_syms)) if auto_small_account_tier else set()
+    all_syms = sorted(signal_syms | twin_syms | {DEFAULT_CASH_ETF})
 
-    # Refresh/load daily bars
+    # Refresh/load daily bars (twins load best-effort so offline caches never break signal runs)
     loader = EtfDailyDataLoader(etf_dir)
     frames: dict[str, list[Any]] = {}
     for sym in all_syms:
-        if sym in DEFAULT_ETF_UNIVERSE or sym == DEFAULT_CASH_ETF:
-            bars = loader.load_symbol(sym, refresh=refresh, source="yahoo" if refresh else "cache")
-            if not bars:
+        try:
+            if sym in DEFAULT_ETF_UNIVERSE or sym == DEFAULT_CASH_ETF or sym in twin_syms:
+                bars = loader.load_symbol(sym, refresh=refresh, source="yahoo" if refresh else "cache")
+                if not bars:
+                    bars = load_or_fetch_macro_daily_bars(sym, cache_dir=etf_dir, refresh=refresh)
+            else:
                 bars = load_or_fetch_macro_daily_bars(sym, cache_dir=etf_dir, refresh=refresh)
-        else:
-            bars = load_or_fetch_macro_daily_bars(sym, cache_dir=etf_dir, refresh=refresh)
+        except Exception:
+            if sym in twin_syms:
+                bars = []
+            else:
+                raise
         if bars:
             frames[sym] = bars
 
@@ -179,6 +196,10 @@ def run_core_blend_paper_step(
 
     latest_date = common_dates[-1]
     latest_prices: dict[str, float] = {s: by_sym_date[s][latest_date].close for s in core_syms}
+    for twin_sym in twin_syms:
+        t_bars = frames.get(twin_sym) or []
+        if t_bars and t_bars[-1].close > 0.0:
+            latest_prices[twin_sym] = float(t_bars[-1].close)
     sgov_bars = frames.get(DEFAULT_CASH_ETF) or []
     latest_prices[DEFAULT_CASH_ETF] = sgov_bars[-1].close if sgov_bars else 100.50
 
@@ -207,7 +228,7 @@ def run_core_blend_paper_step(
 
         shield = evaluate_news_shield([], vix=vix_val, vix3m=vix3m_val, source="vix_only")
 
-    target_weights = compute_shielded_core_blend_weights(
+    signal_target_weights = compute_shielded_core_blend_weights(
         track_a_weights=track_a_weights,
         macro_trend_weights=macro_weights,
         risk_scale_factor=shield.risk_scale_factor,
@@ -231,6 +252,20 @@ def run_core_blend_paper_step(
     cash = float(state.get("cash_usd", starting_equity_usd))
     eq_before = cash + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
 
+    # Route execution through <$15k institutional twins (SPYM/SCHG/IAU/SCHA/SOXQ) automatically, kicking back >=$15k
+    exec_tier_label = describe_execution_tier(
+        eq_before,
+        threshold_usd=tier_threshold_usd,
+        enabled=auto_small_account_tier,
+    )
+    target_weights = map_target_weights_to_execution_tier(
+        signal_target_weights,
+        eq_before,
+        available_prices=latest_prices,
+        threshold_usd=tier_threshold_usd,
+        enabled=auto_small_account_tier,
+    )
+
     now_iso = datetime.now(timezone.utc).isoformat()
     if state.get("last_trade_date") == latest_date.isoformat() and not force:
         return CoreBlendPaperResult(
@@ -248,6 +283,7 @@ def run_core_blend_paper_step(
             vix3m=shield.vix3m,
             target_weights=target_weights,
             positions_after=positions,
+            execution_tier=exec_tier_label,
             orders=[],
             shield_reasons=list(shield.reasons),
             top_headlines=list(shield.top_headlines[:5]),
@@ -308,6 +344,7 @@ def run_core_blend_paper_step(
         "top_headlines": shield.top_headlines[:5],
     }
     state["target_weights"] = target_weights
+    state["execution_tier"] = exec_tier_label
     curve = [pt for pt in (state.get("equity_curve") or []) if pt.get("date") != latest_date.isoformat()]
     curve.append(
         {
@@ -336,6 +373,7 @@ def run_core_blend_paper_step(
         vix3m=shield.vix3m,
         target_weights=target_weights,
         positions_after=dict(sorted(positions.items())),
+        execution_tier=exec_tier_label,
         orders=orders,
         shield_reasons=list(shield.reasons),
         top_headlines=list(shield.top_headlines[:5]),
