@@ -248,4 +248,4 @@ def test_futures_daily_cron_script_routing_and_cli_dispatch(
     monkeypatch.setenv("SCHWAB_BOT_DISABLE_DOTENV", "1")
     rc = mod.main(["--slot", "regular", "--data-dir", str(tmp_path)])
     assert rc == 0
-    assert [c[0] for c in calls] == ["futures-paper", "kalshi-paper-sync"]
+    assert [c[0] for c in calls] == ["futures-paper", "kalshi-paper-sync", "ops-health"]

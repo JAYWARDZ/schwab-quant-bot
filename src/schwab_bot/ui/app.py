@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,19 @@ TAB_TITLES = (
 
 def _data_dir() -> Path:
     return Path(os.environ.get("SCHWAB_BOT_DATA_DIR", "data"))
+
+
+def _configured_ui_passcode() -> str:
+    return os.environ.get("SCHWAB_UI_PASSCODE", "").strip()
+
+
+def _is_operator_unlocked() -> bool:
+    """Return True when no UI passcode is configured or operator verified it in session."""
+    expected = _configured_ui_passcode()
+    if not expected:
+        return True
+    entered = str(st.session_state.get("ui_operator_passcode", ""))
+    return bool(entered) and hmac.compare_digest(entered, expected)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -89,18 +103,21 @@ def _render_scanner_tab(data_dir: Path, config: BotConfig) -> None:
     action = c4.selectbox("Action", ["Pin", "Add Manual", "Remove", "Blacklist"], key="wl_action")
 
     if st.button("Apply Watchlist Edit", key="btn_wl_edit"):
-        try:
-            if action == "Pin":
-                wl_store.pin(target_sym)
-            elif action == "Add Manual":
-                wl_store.add_manual(target_sym, target_venue, float(target_price))
-            elif action == "Remove":
-                wl_store.remove(target_sym)
-            else:
-                wl_store.blacklist(target_sym)
-            st.success(f"Applied {action} to {target_sym.upper()}.")
-        except Exception as exc:
-            st.error(f"Watchlist update failed: {exc}")
+        if not _is_operator_unlocked():
+            st.error("Operator passcode required in sidebar before editing the watchlist.")
+        else:
+            try:
+                if action == "Pin":
+                    wl_store.pin(target_sym)
+                elif action == "Add Manual":
+                    wl_store.add_manual(target_sym, target_venue, float(target_price))
+                elif action == "Remove":
+                    wl_store.remove(target_sym)
+                else:
+                    wl_store.blacklist(target_sym)
+                st.success(f"Applied {action} to {target_sym.upper()}.")
+            except Exception as exc:
+                st.error(f"Watchlist update failed: {exc}")
 
     active_entries = wl_store.active_symbols()
     if active_entries:
@@ -230,6 +247,23 @@ def _render_tuner_tab(data_dir: Path, config: BotConfig, starting_equity: float 
 
 def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Paper & Live Operations Monitor")
+
+    ops_health = _read_json(data_dir / "ops_health_latest.json")
+    if ops_health:
+        oh_status = str(ops_health.get("overall_status", "OK")).upper()
+        failed_checks = [c for c in (ops_health.get("checks") or []) if not c.get("ok", True)]
+        if oh_status == "OK":
+            st.success(
+                f"Ops Health Watchdog: ALL OK (expected date {ops_health.get('expected_trade_date', '')})"
+            )
+        elif oh_status == "WARNING":
+            st.warning(
+                "Ops Health Watchdog WARNING: " + "; ".join(str(c.get("detail", "")) for c in failed_checks)
+            )
+        else:
+            st.error(
+                "Ops Health Watchdog CRITICAL: " + "; ".join(str(c.get("detail", "")) for c in failed_checks)
+            )
 
     # Master All-Models Stage 2 Paper Scoreboard (Track A, Core Blend, Wheel, Track B, Track C)
     etf_paper_top = _read_json(data_dir / "etf_paper_state.json")
@@ -707,13 +741,20 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
         value=os.environ.get("SCHWAB_ACCOUNT_NUMBER", ""),
         key="kill_account_number",
     ).strip() or None
+    if not _configured_ui_passcode():
+        st.caption(
+            "Security tip: set `SCHWAB_UI_PASSCODE` in `.env` (and optionally `SCHWAB_UI_REQUIRE_LOGIN=true`) "
+            "before linking live Schwab OAuth tokens on a LAN-accessible dashboard."
+        )
     confirm_kill = st.checkbox(
         "Confirm emergency kill-switch action (prevents accidental tap)",
         value=False,
         key="chk_confirm_kill_switch",
     )
     if st.button("TRIGGER EMERGENCY KILL SWITCH", type="primary", key="btn_kill_switch"):
-        if not confirm_kill:
+        if not _is_operator_unlocked():
+            st.error("Operator passcode required in sidebar before triggering the Emergency Kill Switch.")
+        elif not confirm_kill:
             st.warning("Check the confirmation box above before triggering the Emergency Kill Switch.")
         else:
             try:
@@ -734,12 +775,17 @@ def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: f
 
     kill_state = _read_json(data_dir / "kill_switch.json")
     paper_state = _read_json(data_dir / "paper_state.json")
-    if (kill_state and kill_state.get("active") is True) or (
-        paper_state and paper_state.get("halted") is True
+    etf_paper_state = _read_json(data_dir / "etf_paper_state.json")
+    if (
+        (kill_state and kill_state.get("active") is True)
+        or (paper_state and paper_state.get("halted") is True)
+        or (etf_paper_state and etf_paper_state.get("halted") is True)
     ):
         st.warning("Kill Switch is currently ACTIVE. Clear/acknowledge below before resuming.")
         if st.button("Reset Kill Switch", key="btn_reset_kill_switch"):
-            if not confirm_kill:
+            if not _is_operator_unlocked():
+                st.error("Operator passcode required in sidebar before resetting the Kill Switch.")
+            elif not confirm_kill:
                 st.warning("Check the confirmation box above before resetting the Kill Switch.")
             else:
                 clear_kill_switch(data_dir)
@@ -787,6 +833,26 @@ def run_dashboard() -> None:
                 f"Option B requires >= ${config.pdt_unlock_floor:,.0f} equity (PDT hard floor ${config.pdt_hard_floor:,.0f})."
             )
         st.caption(f"Data directory: `{data_dir}`")
+        if _configured_ui_passcode():
+            st.divider()
+            st.subheader("Operator Auth")
+            st.text_input(
+                "Operator Passcode",
+                type="password",
+                key="ui_operator_passcode",
+            )
+            if _is_operator_unlocked():
+                st.success("Operator unlocked")
+            else:
+                st.warning("Read-only locked (enter passcode for kill-switch / edits)")
+
+    if (
+        _configured_ui_passcode()
+        and os.environ.get("SCHWAB_UI_REQUIRE_LOGIN", "").strip().lower() == "true"
+        and not _is_operator_unlocked()
+    ):
+        st.warning("Dashboard is locked (`SCHWAB_UI_REQUIRE_LOGIN=true`). Enter Operator Passcode in the sidebar.")
+        st.stop()
 
     tabs = st.tabs(list(TAB_TITLES))
     with tabs[0]:

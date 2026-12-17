@@ -1702,6 +1702,23 @@ def _run_kalshi_paper_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_ops_health(args: argparse.Namespace) -> int:
+    from schwab_bot.ops import evaluate_ops_health
+
+    rep = evaluate_ops_health(
+        Path(args.data_dir),
+        token_warn_hours=float(args.warn_hours),
+        notify=bool(args.notify),
+    )
+    print(f"Ops Health [{rep.overall_status}] (expected_date={rep.expected_trade_date}):")
+    for c in rep.checks:
+        mark = "OK  " if c.ok else c.severity[:4].ljust(4)
+        print(f"  [{mark}] {c.name:20s}: {c.detail}")
+    if rep.alerts_dispatched:
+        print(f"  Alerts dispatched: {rep.alerts_dispatched}")
+    return 0 if rep.overall_status == "OK" else (2 if rep.overall_status == "CRITICAL" else 1)
+
+
 def _run_schwab_auth(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     token_path = (
@@ -2063,6 +2080,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ks.add_argument("--equity", type=float, default=2000.0)
     p_ks.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_ops = sub.add_parser("ops-health", help="Run dead-man cron watchdog, OAuth expiry (<48h), and kill-switch health check")
+    p_ops.add_argument("--warn-hours", type=float, default=48.0, help="Warn when Schwab OAuth refresh token has <= N hours left")
+    p_ops.add_argument("--notify", action="store_true", help="Dispatch out-of-band alerts when status is WARNING or CRITICAL")
+    p_ops.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_auth = sub.add_parser("schwab-auth", help="Run headless Schwab OAuth2 manual flow and read-only account check")
     p_auth.add_argument("--verify-only", action="store_true", help="Skip login flow and verify existing schwab_token.json read-only")
     p_auth.add_argument("--quote-symbol", default="SPY", help="Ticker to verify live L1 NBBO quote")
@@ -2108,6 +2130,7 @@ def main(argv: list[str] | None = None) -> int:
         "futures-paper": _run_futures_paper,
         "wheel-paper": _run_wheel_paper,
         "kalshi-paper-sync": _run_kalshi_paper_sync,
+        "ops-health": _run_ops_health,
         "schwab-auth": _run_schwab_auth,
         "ui": _run_ui,
     }

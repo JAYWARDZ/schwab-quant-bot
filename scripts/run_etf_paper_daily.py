@@ -161,11 +161,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.force:
             wheel_args.append("--force")
         rc_wheel = bot_main(wheel_args)
-        if rc != 0:
-            return rc
-        if rc_blend != 0:
-            return rc_blend
-        return rc_wheel
+        final_rc = rc if rc != 0 else (rc_blend if rc_blend != 0 else rc_wheel)
+        if final_rc != 0:
+            from schwab_bot.ops import dispatch_ops_alert
+
+            dispatch_ops_alert(
+                "Daily ETF / Core Blend / Wheel Cron Failed",
+                f"run_etf_paper_daily exited non-zero: etf={rc}, core_blend={rc_blend}, wheel={rc_wheel} ({ts_str})",
+                severity="CRITICAL",
+                data_dir=data_dir,
+            )
+        return final_rc
 
 
 if __name__ == "__main__":

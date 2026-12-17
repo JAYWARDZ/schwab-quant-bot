@@ -113,7 +113,19 @@ def main(argv: list[str] | None = None) -> int:
         rc_fut = bot_main(fut_args)
 
         rc_kalshi = bot_main(["kalshi-paper-sync", "--equity", str(args.equity), "--data-dir", str(data_dir)])
-        return rc_fut if rc_fut != 0 else rc_kalshi
+        final_rc = rc_fut if rc_fut != 0 else rc_kalshi
+        if final_rc != 0:
+            from schwab_bot.ops import dispatch_ops_alert
+
+            dispatch_ops_alert(
+                "Post-Close Track C / Track B Cron Failed",
+                f"run_futures_paper_daily exited non-zero: futures={rc_fut}, kalshi_sync={rc_kalshi} ({ts_str})",
+                severity="CRITICAL",
+                data_dir=data_dir,
+            )
+        # Run dead-man ops health watchdog after all daily crons have finished
+        bot_main(["ops-health", "--notify", "--data-dir", str(data_dir)])
+        return final_rc
 
 
 if __name__ == "__main__":
