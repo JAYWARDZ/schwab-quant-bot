@@ -5,6 +5,7 @@
 - **Reason**: The accumulated capital is generated to save the requirements needed to access Direct Market Access (DMA) under brokerage terms and implement further algorithmic trading to accrue further wealth.
 - **Mandatory Check**: Every transaction, decision, architecture change, deletion, feature proposal, or strategy evaluation MUST be compared against this Target and Reason before proposing or executing it. Reject or deprioritize work that does not safely move the project closer to profitable wealth accumulation toward DMA.
 - **Asset-Class Discipline**: Stay strictly within proven, regulated traditional financial markets (equities, ETFs, options, CME futures, and traditional financial/macro contracts). Do not default to sports betting or crypto markets.
+- **Lifetime Institutional Charter**: Long-run regulatory status, alternative venues (ATS/dark pools, DMA, pre-IPO secondaries, CME seat leasing, T-bill margin collateral, prime brokerage), and capital-rung ETAs live in `docs/INSTITUTIONAL_CHARTER.md` (`schwab-quant-bot` supports that broader compounding & institutional-access trajectory).
 
 ## Overview
 `schwab-quant-bot` is a standalone three-stage long-only US equities (`< $8.00`) strategy lab, real-time paper trader, and Charles Schwab live execution bot built on `NautilusTrader`, `VectorBT`, `schwab-py`, `Polygon.io`, `Databento`, and a local Streamlit + Plotly explainer dashboard (`src/schwab_bot/`).
