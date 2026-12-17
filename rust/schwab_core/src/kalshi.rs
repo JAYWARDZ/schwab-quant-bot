@@ -229,6 +229,36 @@ impl PassiveMarketMaker {
         net_yes_inventory: i64,
         now_ms: i64,
     ) -> MmQuoteAction {
+        self.on_book_update_with_news_window(book, net_yes_inventory, now_ms, None)
+    }
+
+    /// Evaluates L2 book with scheduled macro-release safety window (`ms_to_next_release`):
+    /// - Blackout `[T-5m, T+2m]` (`-120_000..=300_000 ms`): pulls all resting quotes immediately.
+    /// - Warning `(T-15m, T-5m)` (`300_001..=900_000 ms`): widens passive edge by `+200 ticks` (2c).
+    pub fn on_book_update_with_news_window(
+        &mut self,
+        book: &KalshiL2Book,
+        net_yes_inventory: i64,
+        now_ms: i64,
+        ms_to_next_release: Option<i64>,
+    ) -> MmQuoteAction {
+        const PRE_NEWS_PULL_MS: i64 = 300_000;      // 5 minutes before CPI/NFP/FOMC
+        const POST_NEWS_COOLDOWN_MS: i64 = 120_000; // 2 minutes after release
+        const PRE_NEWS_WARN_MS: i64 = 900_000;      // 15 minutes before release
+        const PRE_NEWS_WIDEN_TICKS: i64 = 200;      // +2c extra passive cushion
+
+        let mut extra_widen_ticks: i64 = 0;
+        if let Some(ms_to_rel) = ms_to_next_release {
+            if ms_to_rel >= -POST_NEWS_COOLDOWN_MS && ms_to_rel <= PRE_NEWS_PULL_MS {
+                return MmQuoteAction::CancelAll {
+                    reason: format!("macro_release_blackout_window (ms_to_release={ms_to_rel})"),
+                };
+            }
+            if ms_to_rel > PRE_NEWS_PULL_MS && ms_to_rel <= PRE_NEWS_WARN_MS {
+                extra_widen_ticks = PRE_NEWS_WIDEN_TICKS;
+            }
+        }
+
         let (Some((best_bid, _)), Some((best_ask, _))) =
             (book.best_yes_bid(), book.best_yes_ask())
         else {
@@ -272,7 +302,7 @@ impl PassiveMarketMaker {
         let step = self.config.tick_step.max(1);
         let skew = net_yes_inventory * self.config.skew_ticks_per_contract;
         let reservation = mid - skew;
-        let half_edge = (spread / 2).max(self.config.edge_inside_ticks);
+        let half_edge = (spread / 2).max(self.config.edge_inside_ticks) + extra_widen_ticks;
 
         // Snap strictly passive inside [1, best_ask - step] and [best_bid + step, 9999]
         let raw_yes_bid = (reservation - half_edge).min(best_ask - step).max(step);

@@ -44,13 +44,38 @@ _TRADE_COLS = ["exit_ts", "gross_pnl", "spread_cost", "commission_cost"]
 
 
 class SweepCandidate(BaseModel):
-    """Ranked Stage 1 parameter configuration with in-sample and walk-forward scorecards."""
+    """Ranked Stage 1 parameter configuration with in-sample, walk-forward, holdout, and jitter metrics."""
 
     strategy: str
     params: dict[str, float]
     spread_multiplier: float
     scorecard: WeeklyScorecard
     out_of_sample_scorecard: WeeklyScorecard | None
+    holdout_scorecard: WeeklyScorecard | None = None
+    jitter_pass_rate: float | None = None
+    jitter_stable: bool | None = None
+
+
+def _build_jitter_neighbors(params: dict[str, float], jitter_pct: float) -> list[dict[str, float]]:
+    """Generate ±jitter_pct one-at-a-time parameter neighbors for plateau stability testing."""
+    if jitter_pct <= 0.0 or not params:
+        return []
+    neighbors: list[dict[str, float]] = []
+    for key, val in params.items():
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or val == 0:
+            continue
+        for sign in (-1.0, 1.0):
+            nudged = val * (1.0 + sign * jitter_pct)
+            if isinstance(val, int):
+                nudged_val: float | int = max(1, int(round(nudged)))
+                if nudged_val == val:
+                    nudged_val = max(1, val + (1 if sign > 0 else -1))
+            else:
+                nudged_val = max(1e-6, float(nudged))
+            clone = dict(params)
+            clone[key] = float(nudged_val)
+            neighbors.append(clone)
+    return neighbors
 
 
 def _get_strategy_cls(strategy_name: str) -> type[BaseExplainableStrategy]:
@@ -136,12 +161,19 @@ class VectorBTSweeper:
         bars_df: pd.DataFrame,
         starting_equity: float,
         spread_multipliers: tuple[float, ...] = (1.0, 2.0),
+        holdout_frac: float = 0.0,
+        jitter_pct: float = 0.0,
+        min_jitter_pass_rate: float = 0.60,
     ) -> list[SweepCandidate]:
-        """Sweep a strategy's parameter grid across spread stress multipliers and walk-forward splits."""
+        """Sweep a strategy's parameter grid across spread stress, walk-forward, untouched holdout, and jitter tests."""
         if starting_equity <= 0.0:
             raise ValueError("starting_equity must be positive")
         if not spread_multipliers or any(m < 0.0 for m in spread_multipliers):
             raise ValueError("spread_multipliers must be non-empty and non-negative")
+        if not (0.0 <= holdout_frac < 0.5):
+            raise ValueError("holdout_frac must be in [0.0, 0.5)")
+        if jitter_pct < 0.0 or jitter_pct >= 0.5:
+            raise ValueError("jitter_pct must be in [0.0, 0.5)")
 
         strategy_cls = _get_strategy_cls(strategy_name)
         meta = strategy_cls.meta()
@@ -156,6 +188,9 @@ class VectorBTSweeper:
                     spread_multiplier=float(mult),
                     scorecard=empty_card,
                     out_of_sample_scorecard=None,
+                    holdout_scorecard=None,
+                    jitter_pass_rate=None,
+                    jitter_stable=None,
                 )
                 for params in param_combos
                 for mult in spread_multipliers
@@ -164,6 +199,15 @@ class VectorBTSweeper:
         work_df = _prepare_market_frame(bars_df)
         venue = _resolve_venue(work_df)
         per_side_comm = commission_for_venue(venue)
+
+        # Optional untouched final holdout split (strictly excluded from in-sample/walk-forward selection)
+        holdout_df: pd.DataFrame | None = None
+        if holdout_frac > 0.0 and len(work_df) >= 20:
+            cut_idx = max(1, int(round(len(work_df) * (1.0 - holdout_frac))))
+            if cut_idx < len(work_df):
+                holdout_df = work_df.iloc[cut_idx:].reset_index(drop=True)
+                work_df = work_df.iloc[:cut_idx].reset_index(drop=True)
+
         splits = build_walk_forward_splits(work_df, train_weeks=3, test_weeks=1)
         oos_frames = [test_df for _, test_df in splits]
 
@@ -173,6 +217,16 @@ class VectorBTSweeper:
             oos_signals = [
                 strategy_cls.evaluate_signals_df(test_df, params)
                 for test_df in oos_frames
+            ]
+            holdout_signals = (
+                strategy_cls.evaluate_signals_df(holdout_df, params)
+                if holdout_df is not None
+                else None
+            )
+            jitter_neighbors = _build_jitter_neighbors(params, jitter_pct)
+            jitter_signals = [
+                strategy_cls.evaluate_signals_df(work_df, n_params)
+                for n_params in jitter_neighbors
             ]
 
             group: list[SweepCandidate] = []
@@ -212,6 +266,41 @@ class VectorBTSweeper:
                 else:
                     oos_scorecard = None
 
+                holdout_scorecard: WeeklyScorecard | None = None
+                if holdout_df is not None and holdout_signals is not None:
+                    ho_trades = self._simulate_window(
+                        strategy_cls=strategy_cls,
+                        frame=holdout_df,
+                        sig_df=holdout_signals,
+                        starting_equity=starting_equity,
+                        per_side_comm=per_side_comm,
+                        spread_multiplier=mult_f,
+                    )
+                    holdout_scorecard = compute_weekly_scorecard(ho_trades, starting_equity)
+
+                jitter_pass_rate: float | None = None
+                jitter_stable: bool | None = None
+                if jitter_signals:
+                    base_net = full_scorecard.total_net_pnl
+                    passes = 0
+                    for j_sig in jitter_signals:
+                        j_trades = self._simulate_window(
+                            strategy_cls=strategy_cls,
+                            frame=work_df,
+                            sig_df=j_sig,
+                            starting_equity=starting_equity,
+                            per_side_comm=per_side_comm,
+                            spread_multiplier=mult_f,
+                        )
+                        j_card = compute_weekly_scorecard(j_trades, starting_equity)
+                        if base_net > 0.0:
+                            if j_card.total_net_pnl > 0.0:
+                                passes += 1
+                        elif j_card.total_net_pnl >= base_net:
+                            passes += 1
+                    jitter_pass_rate = passes / len(jitter_signals)
+                    jitter_stable = jitter_pass_rate >= min_jitter_pass_rate
+
                 group.append(
                     SweepCandidate(
                         strategy=strategy_name,
@@ -219,6 +308,9 @@ class VectorBTSweeper:
                         spread_multiplier=mult_f,
                         scorecard=full_scorecard,
                         out_of_sample_scorecard=oos_scorecard,
+                        holdout_scorecard=holdout_scorecard,
+                        jitter_pass_rate=jitter_pass_rate,
+                        jitter_stable=jitter_stable,
                     )
                 )
             group.sort(key=self._rank_key)
@@ -226,6 +318,24 @@ class VectorBTSweeper:
 
         grouped_candidates.sort(key=self._group_rank_key)
         return [cand for group in grouped_candidates for cand in group]
+
+    def run_guarded_sweep(
+        self,
+        strategy_name: str,
+        bars_df: pd.DataFrame,
+        starting_equity: float,
+        spread_multipliers: tuple[float, ...] = (1.0, 2.0),
+    ) -> list[SweepCandidate]:
+        """Tier 0 anti-overfitting sweep preset: 20% untouched holdout + ±15% parameter-jitter plateau."""
+        return self.sweep(
+            strategy_name=strategy_name,
+            bars_df=bars_df,
+            starting_equity=starting_equity,
+            spread_multipliers=spread_multipliers,
+            holdout_frac=0.20,
+            jitter_pct=0.15,
+            min_jitter_pass_rate=0.60,
+        )
 
     def _simulate_window(
         self,

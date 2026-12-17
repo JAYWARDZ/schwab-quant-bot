@@ -24,6 +24,9 @@ pub struct OptionValuation {
     pub theta_per_day: f64,
     pub vega_per_1pct: f64,
     pub rho_per_1pct: f64,
+    pub vanna: f64,
+    pub charm_per_day: f64,
+    pub vomma: f64,
     pub intrinsic: f64,
     pub extrinsic: f64,
 }
@@ -40,6 +43,12 @@ pub struct OptionQuoteGateConfig {
     pub cash_collateral_budget_usd: f64,
     pub contracts: i64,
     pub owned_underlying_shares: i64,
+    /// Optional Wheel crash safety limit on |vanna| (0.0 disables).
+    pub max_abs_vanna: f64,
+    /// Upcoming discrete cash dividend per share before expiration (0.0 disables ex-div guard).
+    pub upcoming_dividend_usd: f64,
+    /// Calendar days until ex-dividend date (checked when upcoming_dividend_usd > 0.0).
+    pub days_to_ex_div: f64,
 }
 
 impl Default for OptionQuoteGateConfig {
@@ -55,6 +64,9 @@ impl Default for OptionQuoteGateConfig {
             cash_collateral_budget_usd: 5_500.0,
             contracts: 1,
             owned_underlying_shares: 0,
+            max_abs_vanna: 0.0,
+            upcoming_dividend_usd: 0.0,
+            days_to_ex_div: 0.0,
         }
     }
 }
@@ -121,6 +133,9 @@ pub fn bsm_price_and_greeks(
             theta_per_day: 0.0,
             vega_per_1pct: 0.0,
             rho_per_1pct: 0.0,
+            vanna: 0.0,
+            charm_per_day: 0.0,
+            vomma: 0.0,
             intrinsic: 0.0,
             extrinsic: 0.0,
         };
@@ -161,6 +176,9 @@ pub fn bsm_price_and_greeks(
             theta_per_day: 0.0,
             vega_per_1pct: 0.0,
             rho_per_1pct: 0.0,
+            vanna: 0.0,
+            charm_per_day: 0.0,
+            vomma: 0.0,
             intrinsic,
             extrinsic: (price - intrinsic).max(0.0),
         };
@@ -177,8 +195,10 @@ pub fn bsm_price_and_greeks(
     let pdf_d1 = norm_pdf(d1);
     let cdf_d1 = norm_cdf(d1);
     let cdf_d2 = norm_cdf(d2);
+    let d1_dt = (2.0 * (rate - dividend_yield) * t_years - d2 * vol_sqrt_t)
+        / (2.0 * t_years * vol_sqrt_t);
 
-    let (price, delta, theta_annual, rho_annual) = match option_type {
+    let (price, delta, theta_annual, rho_annual, charm_annual) = match option_type {
         OptionType::Call => {
             let p = (spot * df_q * cdf_d1 - strike * df_r * cdf_d2).max(0.0);
             let d = df_q * cdf_d1;
@@ -186,23 +206,28 @@ pub fn bsm_price_and_greeks(
                 - rate * strike * df_r * cdf_d2
                 + dividend_yield * spot * df_q * cdf_d1;
             let rh = strike * t_years * df_r * cdf_d2;
-            (p, d, th, rh)
+            let ch = dividend_yield * df_q * cdf_d1 - df_q * pdf_d1 * d1_dt;
+            (p, d, th, rh, ch)
         }
         OptionType::Put => {
             let cdf_neg_d1 = norm_cdf(-d1);
             let cdf_neg_d2 = norm_cdf(-d2);
             let p = (strike * df_r * cdf_neg_d2 - spot * df_q * cdf_neg_d1).max(0.0);
-            let d = df_q * (cdf_d1 - 1.0);
+            // Symmetric tail-safe put delta (avoids catastrophic cancellation in cdf_d1 - 1.0)
+            let d = -df_q * cdf_neg_d1;
             let th = -(spot * df_q * pdf_d1 * sigma) / (2.0 * sqrt_t)
                 + rate * strike * df_r * cdf_neg_d2
                 - dividend_yield * spot * df_q * cdf_neg_d1;
             let rh = -strike * t_years * df_r * cdf_neg_d2;
-            (p, d, th, rh)
+            let ch = -dividend_yield * df_q * cdf_neg_d1 - df_q * pdf_d1 * d1_dt;
+            (p, d, th, rh, ch)
         }
     };
 
     let gamma = (df_q * pdf_d1) / (spot * vol_sqrt_t);
     let vega_annual = spot * df_q * pdf_d1 * sqrt_t;
+    let vanna = -df_q * pdf_d1 * d2 / sigma;
+    let vomma = vega_annual * d1 * d2 / sigma;
 
     OptionValuation {
         option_type,
@@ -212,12 +237,79 @@ pub fn bsm_price_and_greeks(
         theta_per_day: theta_annual / 365.0,
         vega_per_1pct: vega_annual / 100.0,
         rho_per_1pct: rho_annual / 100.0,
+        vanna,
+        charm_per_day: charm_annual / 365.0,
+        vomma,
         intrinsic,
         extrinsic: (price - intrinsic).max(0.0),
     }
 }
 
-/// Hybrid Newton-Raphson + bisection Implied Volatility (IV) solver for European calls/puts.
+/// Lightweight price + vega + vomma helper for fast IV inversion without computing unused Greeks.
+#[inline]
+fn bsm_price_vega_vomma(
+    option_type: OptionType,
+    spot: f64,
+    strike: f64,
+    t_years: f64,
+    sqrt_t: f64,
+    rate: f64,
+    dividend_yield: f64,
+    df_q: f64,
+    df_r: f64,
+    sigma: f64,
+) -> (f64, f64, f64) {
+    let vol_sqrt_t = sigma * sqrt_t;
+    let d1 = ((spot / strike).ln() + (rate - dividend_yield + 0.5 * sigma * sigma) * t_years)
+        / vol_sqrt_t;
+    let d2 = d1 - vol_sqrt_t;
+    let price = match option_type {
+        OptionType::Call => (spot * df_q * norm_cdf(d1) - strike * df_r * norm_cdf(d2)).max(0.0),
+        OptionType::Put => (strike * df_r * norm_cdf(-d2) - spot * df_q * norm_cdf(-d1)).max(0.0),
+    };
+    let vega = spot * df_q * norm_pdf(d1) * sqrt_t;
+    let vomma = vega * d1 * d2 / sigma;
+    (price, vega, vomma)
+}
+
+/// Modified Corrado-Miller closed-form initial seed for IV inversion (gleaned clean-room).
+#[inline]
+fn corrado_miller_seed(
+    option_type: OptionType,
+    market_price: f64,
+    spot: f64,
+    strike: f64,
+    sqrt_t: f64,
+    df_q: f64,
+    df_r: f64,
+) -> f64 {
+    let f_disc = spot * df_q;
+    let k_disc = strike * df_r;
+    // Map put to equivalent call via put-call parity for symmetric Corrado-Miller seed
+    let call_eq = match option_type {
+        OptionType::Call => market_price,
+        OptionType::Put => market_price + f_disc - k_disc,
+    };
+    let diff = f_disc - k_disc;
+    let term1 = call_eq - 0.5 * diff;
+    let rad = term1 * term1 - (diff * diff) / PI;
+    if rad >= 0.0 && (f_disc + k_disc) > 0.0 {
+        let sqrt_2pi = (2.0 * PI).sqrt();
+        let guess = (sqrt_2pi / (f_disc + k_disc)) * (term1 + rad.sqrt()) / sqrt_t;
+        if guess.is_finite() && guess > 0.0 {
+            return guess.clamp(0.01, 5.0);
+        }
+    }
+    // Fallback Brenner-Subrahmanyam ATM approximation
+    let bs_guess = (2.0 * PI).sqrt() * (market_price / spot) / sqrt_t;
+    if bs_guess.is_finite() && bs_guess > 0.0 {
+        bs_guess.clamp(0.01, 5.0)
+    } else {
+        0.25
+    }
+}
+
+/// Safeguarded Corrado-Miller + Halley/Newton + bisection Implied Volatility (IV) solver.
 pub fn implied_volatility_bsm(
     option_type: OptionType,
     market_price: f64,
@@ -240,6 +332,7 @@ pub fn implied_volatility_bsm(
     {
         return None;
     }
+    let sqrt_t = t_years.sqrt();
     let df_q = (-dividend_yield * t_years).exp();
     let df_r = (-rate * t_years).exp();
     let lower = match option_type {
@@ -254,49 +347,85 @@ pub fn implied_volatility_bsm(
         return None;
     }
 
-    // 1. Try fast Newton-Raphson from Brenner-Subrahmanyam-like seed
-    let mut sigma = 0.25_f64;
-    for _ in 0..16 {
-        let val = bsm_price_and_greeks(option_type, spot, strike, t_years, rate, dividend_yield, sigma);
-        let diff = val.price - market_price;
-        if diff.abs() < 1e-7 {
-            return Some(sigma);
-        }
-        let vega = val.vega_per_1pct * 100.0;
-        if vega < 1e-8 {
-            break;
-        }
-        let next = sigma - diff / vega;
-        if !(0.001..=5.0).contains(&next) {
-            break;
-        }
-        sigma = next;
-    }
-
-    // 2. Guaranteed-convergence bisection fallback over [0.001, 5.0]
-    let mut lo = 0.001_f64;
-    let mut hi = 5.0_f64;
-    let f_lo = bsm_price_and_greeks(option_type, spot, strike, t_years, rate, dividend_yield, lo).price
-        - market_price;
-    let f_hi = bsm_price_and_greeks(option_type, spot, strike, t_years, rate, dividend_yield, hi).price
-        - market_price;
+    let mut lo = 1e-4_f64;
+    let mut hi = 10.0_f64;
+    let (p_lo, _, _) = bsm_price_vega_vomma(
+        option_type, spot, strike, t_years, sqrt_t, rate, dividend_yield, df_q, df_r, lo,
+    );
+    let (p_hi, _, _) = bsm_price_vega_vomma(
+        option_type, spot, strike, t_years, sqrt_t, rate, dividend_yield, df_q, df_r, hi,
+    );
+    let f_lo = p_lo - market_price;
+    let f_hi = p_hi - market_price;
     if f_lo * f_hi > 0.0 {
         return None;
     }
+
+    let mut sigma = corrado_miller_seed(option_type, market_price, spot, strike, sqrt_t, df_q, df_r)
+        .clamp(lo + 1e-6, hi - 1e-6);
+
+    // Bracketed Halley/Newton with guaranteed bisection fallback on every wing step
     for _ in 0..64 {
-        let mid = 0.5 * (lo + hi);
-        let f_mid = bsm_price_and_greeks(option_type, spot, strike, t_years, rate, dividend_yield, mid).price
-            - market_price;
-        if f_mid.abs() < 1e-7 {
-            return Some(mid);
+        let (price, vega, vomma) = bsm_price_vega_vomma(
+            option_type, spot, strike, t_years, sqrt_t, rate, dividend_yield, df_q, df_r, sigma,
+        );
+        let diff = price - market_price;
+        if diff.abs() < 1e-9 || (hi - lo) < 1e-9 {
+            return Some(sigma);
         }
-        if f_lo * f_mid <= 0.0 {
-            hi = mid;
+        if diff < 0.0 {
+            lo = sigma;
         } else {
-            lo = mid;
+            hi = sigma;
         }
+
+        let mut next = 0.5 * (lo + hi);
+        if vega > 1e-10 {
+            // Try 3rd-order Halley step first, fall back to Newton if denominator ill-conditioned
+            let denom = vega - 0.5 * diff * (vomma / vega);
+            let candidate = if denom.is_finite() && denom.abs() > 1e-10 {
+                sigma - diff / denom
+            } else {
+                sigma - diff / vega
+            };
+            if candidate.is_finite() && candidate > lo && candidate < hi {
+                next = candidate;
+            } else {
+                let newton = sigma - diff / vega;
+                if newton.is_finite() && newton > lo && newton < hi {
+                    next = newton;
+                }
+            }
+        }
+        sigma = next;
     }
     Some(0.5 * (lo + hi))
+}
+
+/// American ex-dividend early-assignment risk check for short calls.
+/// Returns `true` when extrinsic value is less than or equal to an upcoming cash dividend
+/// occurring before option expiration (classic early-exercise trap on ETF/equity covered calls).
+pub fn has_american_ex_div_early_assignment_risk(
+    option_type: OptionType,
+    extrinsic: f64,
+    upcoming_dividend_usd: f64,
+    days_to_ex_div: f64,
+    dte_days: f64,
+) -> bool {
+    if option_type != OptionType::Call {
+        return false;
+    }
+    if !extrinsic.is_finite()
+        || !upcoming_dividend_usd.is_finite()
+        || !days_to_ex_div.is_finite()
+        || !dte_days.is_finite()
+    {
+        return true;
+    }
+    if upcoming_dividend_usd <= 0.0 {
+        return false;
+    }
+    days_to_ex_div >= 0.0 && days_to_ex_div <= dte_days && extrinsic <= upcoming_dividend_usd
 }
 
 /// Find nearest strike (snapped to `step`) whose |delta| matches `target_abs_delta`.
@@ -382,6 +511,9 @@ pub fn evaluate_option_quote(
         || !val.gamma.is_finite()
         || !val.theta_per_day.is_finite()
         || !val.vega_per_1pct.is_finite()
+        || !val.vanna.is_finite()
+        || !val.charm_per_day.is_finite()
+        || !val.vomma.is_finite()
         || !strike.is_finite()
         || !dte_days.is_finite()
         || !bid.is_finite()
@@ -394,6 +526,9 @@ pub fn evaluate_option_quote(
         || !cfg.max_abs_delta.is_finite()
         || !cfg.commission_per_contract_usd.is_finite()
         || !cfg.cash_collateral_budget_usd.is_finite()
+        || !cfg.max_abs_vanna.is_finite()
+        || !cfg.upcoming_dividend_usd.is_finite()
+        || !cfg.days_to_ex_div.is_finite()
     {
         return no_trade("non_finite_input");
     }
@@ -412,6 +547,9 @@ pub fn evaluate_option_quote(
     let abs_d = val.delta.abs();
     if abs_d < cfg.min_abs_delta || abs_d > cfg.max_abs_delta {
         return no_trade("delta_out_of_bounds");
+    }
+    if cfg.max_abs_vanna > 0.0 && val.vanna.abs() > cfg.max_abs_vanna {
+        return no_trade("vanna_crash_risk_exceeded");
     }
 
     let mid = 0.5 * (bid + ask);
@@ -433,6 +571,15 @@ pub fn evaluate_option_quote(
         // Strictly cash-secured for short puts; short calls require covered underlying shares (zero naked calls)
         let collateral = match val.option_type {
             OptionType::Call => {
+                if has_american_ex_div_early_assignment_risk(
+                    val.option_type,
+                    val.extrinsic,
+                    cfg.upcoming_dividend_usd,
+                    cfg.days_to_ex_div,
+                    dte_days,
+                ) {
+                    return no_trade("american_ex_div_early_assignment_risk");
+                }
                 let required_shares = cfg.contracts.saturating_mul(CONTRACT_MULTIPLIER as i64);
                 if cfg.owned_underlying_shares < required_shares {
                     return no_trade("uncovered_short_call_blocked_zero_leverage");
@@ -533,6 +680,78 @@ mod tests {
         let c_t = bsm_price_and_greeks(OptionType::Call, s, k, t - dt, r, q, sig).price;
         let fd_theta_day = ((c_t - call.price) / dt) / 365.0;
         assert!((call.theta_per_day - fd_theta_day).abs() < 1e-3);
+
+        // 2nd-order Greek finite-difference checks (Vanna, Charm, Vomma) on Call & Put
+        for (ot, val) in [(OptionType::Call, call), (OptionType::Put, put)] {
+            let v_up = bsm_price_and_greeks(ot, s, k, t, r, q, sig + dv);
+            let v_dn = bsm_price_and_greeks(ot, s, k, t, r, q, sig - dv);
+            let fd_vanna = (v_up.delta - v_dn.delta) / (2.0 * dv);
+            let fd_vomma = ((v_up.vega_per_1pct - v_dn.vega_per_1pct) * 100.0) / (2.0 * dv);
+            let t_dn = bsm_price_and_greeks(ot, s, k, t - dt, r, q, sig);
+            let fd_charm_day = ((t_dn.delta - val.delta) / dt) / 365.0;
+            assert!((val.vanna - fd_vanna).abs() < 1e-3, "vanna mismatch: {} vs {fd_vanna}", val.vanna);
+            assert!((val.vomma - fd_vomma).abs() < 1e-2, "vomma mismatch: {} vs {fd_vomma}", val.vomma);
+            assert!(
+                (val.charm_per_day - fd_charm_day).abs() < 1e-4,
+                "charm mismatch: {} vs {fd_charm_day}",
+                val.charm_per_day
+            );
+        }
+    }
+
+    #[test]
+    fn test_wing_iv_solver_vanna_and_ex_div_guards() {
+        // Extreme OTM wing & short-DTE IV recovery (where hardcoded 0.25 Newton fails)
+        let s = 100.0;
+        let k = 75.0;
+        let t = 7.0 / 365.0;
+        let true_sig = 0.85;
+        let wing_put = bsm_price_and_greeks(OptionType::Put, s, k, t, 0.045, 0.015, true_sig);
+        let solved = implied_volatility_bsm(OptionType::Put, wing_put.price, s, k, t, 0.045, 0.015)
+            .expect("wing IV must converge");
+        assert!((solved - true_sig).abs() < 1e-5, "wing IV mismatch: {solved}");
+
+        // Deep-OTM put delta must stay finite and negative without cancellation artifacts
+        let deep_otm = bsm_price_and_greeks(OptionType::Put, 100.0, 50.0, 14.0 / 365.0, 0.045, 0.01, 0.20);
+        assert!(deep_otm.delta <= 0.0 && deep_otm.delta.is_finite());
+
+        // Vanna safety gate blocks excessive crash-sensitivity short puts
+        let put_val = bsm_price_and_greeks(OptionType::Put, 53.0, 50.0, 30.0 / 365.0, 0.045, 0.015, 0.24);
+        let vanna_cfg = OptionQuoteGateConfig {
+            max_abs_vanna: 0.05,
+            ..Default::default()
+        };
+        let blocked = evaluate_option_quote(
+            put_val,
+            50.0,
+            30.0,
+            put_val.price + 0.08,
+            put_val.price + 0.14,
+            vanna_cfg,
+        );
+        assert_eq!(blocked.action, "NO_TRADE");
+        assert_eq!(blocked.reason, "vanna_crash_risk_exceeded");
+
+        // American ex-dividend early-assignment gate blocks covered call when extrinsic <= dividend
+        let itm_call = bsm_price_and_greeks(OptionType::Call, 100.0, 95.0, 10.0 / 365.0, 0.045, 0.02, 0.20);
+        let ex_div_cfg = OptionQuoteGateConfig {
+            min_abs_delta: 0.10,
+            max_abs_delta: 0.95,
+            owned_underlying_shares: 100,
+            upcoming_dividend_usd: itm_call.extrinsic + 0.05,
+            days_to_ex_div: 3.0,
+            ..Default::default()
+        };
+        let ex_div_rej = evaluate_option_quote(
+            itm_call,
+            95.0,
+            10.0,
+            itm_call.price + 0.08,
+            itm_call.price + 0.14,
+            ex_div_cfg,
+        );
+        assert_eq!(ex_div_rej.action, "NO_TRADE");
+        assert_eq!(ex_div_rej.reason, "american_ex_div_early_assignment_risk");
     }
 
     #[test]

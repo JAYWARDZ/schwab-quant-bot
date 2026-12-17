@@ -675,6 +675,9 @@ fn conformance_bsm_options_1to1() {
             theta_per_day: vo["theta_per_day"].as_f64(),
             vega_per_1pct: vo["vega_per_1pct"].as_f64(),
             rho_per_1pct: vo["rho_per_1pct"].as_f64(),
+            vanna: vo.get("vanna").map(|v| v.as_f64()).unwrap_or(0.0),
+            charm_per_day: vo.get("charm_per_day").map(|v| v.as_f64()).unwrap_or(0.0),
+            vomma: vo.get("vomma").map(|v| v.as_f64()).unwrap_or(0.0),
             intrinsic: vo["intrinsic"].as_f64(),
             extrinsic: vo["extrinsic"].as_f64(),
         };
@@ -690,6 +693,9 @@ fn conformance_bsm_options_1to1() {
             cash_collateral_budget_usd: co["cash_collateral_budget_usd"].as_f64(),
             contracts: co["contracts"].as_i64(),
             owned_underlying_shares: co["owned_underlying_shares"].as_i64(),
+            max_abs_vanna: co.get("max_abs_vanna").map(|v| v.as_f64()).unwrap_or(0.0),
+            upcoming_dividend_usd: co.get("upcoming_dividend_usd").map(|v| v.as_f64()).unwrap_or(0.0),
+            days_to_ex_div: co.get("days_to_ex_div").map(|v| v.as_f64()).unwrap_or(0.0),
         };
         let got = evaluate_option_quote(
             val,

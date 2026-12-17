@@ -7,6 +7,7 @@ from schwab_bot.options.black_scholes import (
     bsm_price_and_greeks,
     evaluate_option_quote,
     find_strike_for_delta,
+    has_american_ex_div_early_assignment_risk,
     implied_volatility_bsm,
 )
 from schwab_bot.options.core_blend_runner import (
@@ -68,6 +69,7 @@ __all__ = [
     "evaluate_option_quote",
     "fetch_or_load_vix_series",
     "find_strike_for_delta",
+    "has_american_ex_div_early_assignment_risk",
     "implied_volatility_bsm",
     "load_or_fetch_macro_daily_bars",
     "run_cash_secured_wheel_backtest",

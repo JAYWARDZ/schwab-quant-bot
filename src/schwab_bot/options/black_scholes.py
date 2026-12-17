@@ -31,6 +31,9 @@ class OptionValuation:
     rho_per_1pct: float
     intrinsic: float
     extrinsic: float
+    vanna: float = 0.0
+    charm_per_day: float = 0.0
+    vomma: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -50,6 +53,9 @@ class OptionQuoteGateConfig:
     cash_collateral_budget_usd: float = 5_500.0
     contracts: int = 1
     owned_underlying_shares: int = 0
+    max_abs_vanna: float = 0.0
+    upcoming_dividend_usd: float = 0.0
+    days_to_ex_div: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -127,6 +133,7 @@ def bsm_price_and_greeks(
     pdf_d1 = norm_pdf(d1)
     cdf_d1 = norm_cdf(d1)
     cdf_d2 = norm_cdf(d2)
+    d1_dt = (2.0 * (rate - dividend_yield) * t_years - d2 * vol_sqrt_t) / (2.0 * t_years * vol_sqrt_t)
 
     if ot == "call":
         price = max(0.0, spot * df_q * cdf_d1 - strike * df_r * cdf_d2)
@@ -137,20 +144,25 @@ def bsm_price_and_greeks(
             + dividend_yield * spot * df_q * cdf_d1
         )
         rho_annual = strike * t_years * df_r * cdf_d2
+        charm_annual = dividend_yield * df_q * cdf_d1 - df_q * pdf_d1 * d1_dt
     else:
         cdf_neg_d1 = norm_cdf(-d1)
         cdf_neg_d2 = norm_cdf(-d2)
         price = max(0.0, strike * df_r * cdf_neg_d2 - spot * df_q * cdf_neg_d1)
-        delta = df_q * (cdf_d1 - 1.0)
+        # Symmetric tail-safe put delta (avoids cancellation in cdf_d1 - 1.0)
+        delta = -df_q * cdf_neg_d1
         theta_annual = (
             -(spot * df_q * pdf_d1 * sigma) / (2.0 * sqrt_t)
             + rate * strike * df_r * cdf_neg_d2
             - dividend_yield * spot * df_q * cdf_neg_d1
         )
         rho_annual = -strike * t_years * df_r * cdf_neg_d2
+        charm_annual = -dividend_yield * df_q * cdf_neg_d1 - df_q * pdf_d1 * d1_dt
 
     gamma = (df_q * pdf_d1) / (spot * vol_sqrt_t)
     vega_annual = spot * df_q * pdf_d1 * sqrt_t
+    vanna = -df_q * pdf_d1 * d2 / sigma
+    vomma = vega_annual * d1 * d2 / sigma
 
     return OptionValuation(
         option_type=ot,
@@ -162,7 +174,59 @@ def bsm_price_and_greeks(
         rho_per_1pct=rho_annual / 100.0,
         intrinsic=intrinsic,
         extrinsic=max(0.0, price - intrinsic),
+        vanna=vanna,
+        charm_per_day=charm_annual / 365.0,
+        vomma=vomma,
     )
+
+
+def _bsm_price_vega_vomma(
+    ot: OptionType,
+    spot: float,
+    strike: float,
+    t_years: float,
+    sqrt_t: float,
+    rate: float,
+    dividend_yield: float,
+    df_q: float,
+    df_r: float,
+    sigma: float,
+) -> tuple[float, float, float]:
+    vol_sqrt_t = sigma * sqrt_t
+    d1 = (math.log(spot / strike) + (rate - dividend_yield + 0.5 * sigma * sigma) * t_years) / vol_sqrt_t
+    d2 = d1 - vol_sqrt_t
+    if ot == "call":
+        price = max(0.0, spot * df_q * norm_cdf(d1) - strike * df_r * norm_cdf(d2))
+    else:
+        price = max(0.0, strike * df_r * norm_cdf(-d2) - spot * df_q * norm_cdf(-d1))
+    vega = spot * df_q * norm_pdf(d1) * sqrt_t
+    vomma = vega * d1 * d2 / sigma
+    return price, vega, vomma
+
+
+def _corrado_miller_seed(
+    ot: OptionType,
+    market_price: float,
+    spot: float,
+    strike: float,
+    sqrt_t: float,
+    df_q: float,
+    df_r: float,
+) -> float:
+    f_disc = spot * df_q
+    k_disc = strike * df_r
+    call_eq = market_price if ot == "call" else market_price + f_disc - k_disc
+    diff = f_disc - k_disc
+    term1 = call_eq - 0.5 * diff
+    rad = term1 * term1 - (diff * diff) / math.pi
+    if rad >= 0.0 and (f_disc + k_disc) > 0.0:
+        guess = (math.sqrt(2.0 * math.pi) / (f_disc + k_disc)) * (term1 + math.sqrt(rad)) / sqrt_t
+        if math.isfinite(guess) and guess > 0.0:
+            return max(0.01, min(5.0, guess))
+    bs_guess = math.sqrt(2.0 * math.pi) * (market_price / spot) / sqrt_t
+    if math.isfinite(bs_guess) and bs_guess > 0.0:
+        return max(0.01, min(5.0, bs_guess))
+    return 0.25
 
 
 def implied_volatility_bsm(
@@ -174,7 +238,7 @@ def implied_volatility_bsm(
     rate: float,
     dividend_yield: float = 0.0,
 ) -> float | None:
-    """Hybrid Newton-Raphson + bisection Implied Volatility (IV) solver (1:1 with Rust)."""
+    """Safeguarded Corrado-Miller + Halley/Newton + bisection IV solver (1:1 with Rust)."""
     ot = _normalize_option_type(option_type)
     if (
         not _all_finite(market_price, spot, strike, t_years, rate, dividend_yield)
@@ -184,6 +248,7 @@ def implied_volatility_bsm(
         or t_years <= 0.0
     ):
         return None
+    sqrt_t = math.sqrt(t_years)
     df_q = math.exp(-dividend_yield * t_years)
     df_r = math.exp(-rate * t_years)
     if ot == "call":
@@ -195,35 +260,55 @@ def implied_volatility_bsm(
     if market_price <= lower + 1e-8 or market_price >= upper - 1e-8:
         return None
 
-    sigma = 0.25
-    for _ in range(16):
-        val = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, sigma)
-        diff = val.price - market_price
-        if abs(diff) < 1e-7:
-            return sigma
-        vega = val.vega_per_1pct * 100.0
-        if vega < 1e-8:
-            break
-        nxt = sigma - diff / vega
-        if not (0.001 <= nxt <= 5.0):
-            break
-        sigma = nxt
-
-    lo, hi = 0.001, 5.0
-    f_lo = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, lo).price - market_price
-    f_hi = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, hi).price - market_price
-    if f_lo * f_hi > 0.0:
+    lo, hi = 1e-4, 10.0
+    p_lo, _, _ = _bsm_price_vega_vomma(ot, spot, strike, t_years, sqrt_t, rate, dividend_yield, df_q, df_r, lo)
+    p_hi, _, _ = _bsm_price_vega_vomma(ot, spot, strike, t_years, sqrt_t, rate, dividend_yield, df_q, df_r, hi)
+    if (p_lo - market_price) * (p_hi - market_price) > 0.0:
         return None
+
+    sigma = max(lo + 1e-6, min(hi - 1e-6, _corrado_miller_seed(ot, market_price, spot, strike, sqrt_t, df_q, df_r)))
     for _ in range(64):
-        mid = 0.5 * (lo + hi)
-        f_mid = bsm_price_and_greeks(ot, spot, strike, t_years, rate, dividend_yield, mid).price - market_price
-        if abs(f_mid) < 1e-7:
-            return mid
-        if f_lo * f_mid <= 0.0:
-            hi = mid
+        price, vega, vomma = _bsm_price_vega_vomma(
+            ot, spot, strike, t_years, sqrt_t, rate, dividend_yield, df_q, df_r, sigma
+        )
+        diff = price - market_price
+        if abs(diff) < 1e-9 or (hi - lo) < 1e-9:
+            return sigma
+        if diff < 0.0:
+            lo = sigma
         else:
-            lo = mid
+            hi = sigma
+
+        nxt = 0.5 * (lo + hi)
+        if vega > 1e-10:
+            denom = vega - 0.5 * diff * (vomma / vega)
+            cand = (sigma - diff / denom) if (math.isfinite(denom) and abs(denom) > 1e-10) else (sigma - diff / vega)
+            if math.isfinite(cand) and lo < cand < hi:
+                nxt = cand
+            else:
+                newton = sigma - diff / vega
+                if math.isfinite(newton) and lo < newton < hi:
+                    nxt = newton
+        sigma = nxt
     return 0.5 * (lo + hi)
+
+
+def has_american_ex_div_early_assignment_risk(
+    option_type: OptionType,
+    extrinsic: float,
+    upcoming_dividend_usd: float,
+    days_to_ex_div: float,
+    dte_days: float,
+) -> bool:
+    """American ex-dividend early-assignment risk check for short calls (1:1 with Rust)."""
+    ot = _normalize_option_type(option_type)
+    if ot != "call":
+        return False
+    if not _all_finite(extrinsic, upcoming_dividend_usd, days_to_ex_div, dte_days):
+        return True
+    if upcoming_dividend_usd <= 0.0:
+        return False
+    return 0.0 <= days_to_ex_div <= dte_days and extrinsic <= upcoming_dividend_usd
 
 
 def find_strike_for_delta(
@@ -289,6 +374,9 @@ def evaluate_option_quote(
         val.gamma,
         val.theta_per_day,
         val.vega_per_1pct,
+        val.vanna,
+        val.charm_per_day,
+        val.vomma,
         strike,
         dte_days,
         bid,
@@ -301,6 +389,9 @@ def evaluate_option_quote(
         c.max_abs_delta,
         c.commission_per_contract_usd,
         c.cash_collateral_budget_usd,
+        c.max_abs_vanna,
+        c.upcoming_dividend_usd,
+        c.days_to_ex_div,
     ):
         return _no_trade("non_finite_input")
     if c.contracts <= 0:
@@ -314,6 +405,8 @@ def evaluate_option_quote(
     abs_d = abs(val.delta)
     if abs_d < c.min_abs_delta or abs_d > c.max_abs_delta:
         return _no_trade("delta_out_of_bounds")
+    if c.max_abs_vanna > 0.0 and abs(val.vanna) > c.max_abs_vanna:
+        return _no_trade("vanna_crash_risk_exceeded")
 
     mid = 0.5 * (bid + ask)
     spread_pct = (ask - bid) / mid
@@ -330,6 +423,14 @@ def evaluate_option_quote(
 
     if sell_net_edge >= c.min_net_edge_usd_per_share and sell_net_edge >= buy_net_edge:
         if val.option_type == "call":
+            if has_american_ex_div_early_assignment_risk(
+                val.option_type,
+                val.extrinsic,
+                c.upcoming_dividend_usd,
+                c.days_to_ex_div,
+                dte_days,
+            ):
+                return _no_trade("american_ex_div_early_assignment_risk")
             required_shares = int(c.contracts) * int(CONTRACT_MULTIPLIER)
             if int(c.owned_underlying_shares) < required_shares:
                 return _no_trade("uncovered_short_call_blocked_zero_leverage")

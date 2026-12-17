@@ -180,7 +180,36 @@ class PassiveMarketMaker:
         book: KalshiL2Book,
         net_yes_inventory: int,
         now_ms: int,
+        *,
+        ms_to_next_release: int | None = None,
     ) -> MmQuoteAction:
+        return self.on_book_update_with_news_window(
+            book, net_yes_inventory, now_ms, ms_to_next_release
+        )
+
+    def on_book_update_with_news_window(
+        self,
+        book: KalshiL2Book,
+        net_yes_inventory: int,
+        now_ms: int,
+        ms_to_next_release: int | None = None,
+    ) -> MmQuoteAction:
+        """1:1 Python twin of Rust `on_book_update_with_news_window` (T-5m..T+2m pull, T-15m..T-5m widen)."""
+        pre_news_pull_ms = 300_000
+        post_news_cooldown_ms = 120_000
+        pre_news_warn_ms = 900_000
+        pre_news_widen_ticks = 200
+
+        extra_widen_ticks = 0
+        if ms_to_next_release is not None:
+            if -post_news_cooldown_ms <= ms_to_next_release <= pre_news_pull_ms:
+                return MmQuoteAction(
+                    action="CANCEL_ALL",
+                    reason=f"macro_release_blackout_window (ms_to_release={ms_to_next_release})",
+                )
+            if pre_news_pull_ms < ms_to_next_release <= pre_news_warn_ms:
+                extra_widen_ticks = pre_news_widen_ticks
+
         best_bid_pair = book.best_yes_bid()
         best_ask_pair = book.best_yes_ask()
         if best_bid_pair is None or best_ask_pair is None:
@@ -215,7 +244,7 @@ class PassiveMarketMaker:
         step = max(1, self.config.tick_step)
         skew = net_yes_inventory * self.config.skew_ticks_per_contract
         reservation = mid - skew
-        half_edge = max(spread // 2, self.config.edge_inside_ticks)
+        half_edge = max(spread // 2, self.config.edge_inside_ticks) + extra_widen_ticks
 
         raw_yes_bid = max(step, min(best_ask - step, reservation - half_edge))
         snapped_yes_bid = max(
