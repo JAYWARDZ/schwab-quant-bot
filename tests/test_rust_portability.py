@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,41 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _FIXTURES_DIR = _REPO_ROOT / "tests" / "fixtures" / "conformance"
 _RUST_MANIFEST = _REPO_ROOT / "rust" / "schwab_core" / "Cargo.toml"
 
+_ALLOWED_PURE_STDLIB = frozenset(
+    {
+        "__future__",
+        "collections",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "enum",
+        "functools",
+        "itertools",
+        "math",
+        "numbers",
+        "operator",
+        "schwab_bot",
+        "statistics",
+        "typing",
+        "zoneinfo",
+    }
+)
+
+_BANNED_DYNAMIC_CALLS = frozenset(
+    {
+        "__import__",
+        "eval",
+        "exec",
+        "compile",
+        "getattr",
+        "open",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+    }
+)
+
 _FORBIDDEN_PURE_STDLIB = frozenset(
     {
         "pandas",
@@ -50,6 +86,19 @@ _FORBIDDEN_PURE_STDLIB = frozenset(
         "streamlit",
         "plotly",
         "vectorbt",
+        "socket",
+        "http",
+        "ssl",
+        "subprocess",
+        "importlib",
+        "os",
+        "sys",
+        "ctypes",
+        "pickle",
+        "shutil",
+        "pathlib",
+        "builtins",
+        "asyncio",
     }
 )
 
@@ -68,12 +117,26 @@ _FORBIDDEN_CORE = frozenset(
         "streamlit",
         "plotly",
         "vectorbt",
+        "socket",
+        "http",
+        "ssl",
+        "subprocess",
+        "importlib",
+        "os",
+        "ctypes",
+        "pickle",
+        "builtins",
+        "asyncio",
     }
 )
 
 
 def _imported_top_modules(path: Path) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return _imported_top_modules_from_tree(tree)
+
+
+def _imported_top_modules_from_tree(tree: ast.AST) -> set[str]:
     found: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -84,8 +147,28 @@ def _imported_top_modules(path: Path) -> set[str]:
     return found
 
 
+def _banned_dynamic_calls_in_tree(tree: ast.AST) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _BANNED_DYNAMIC_CALLS:
+                found.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _BANNED_DYNAMIC_CALLS:
+                found.add(node.func.attr)
+    return found
+
+
+def _audit_pure_stdlib_source(source: str, filename: str = "<memory>") -> tuple[set[str], set[str]]:
+    """Return (disallowed_imports, banned_dynamic_calls) for a pure-stdlib core module."""
+    tree = ast.parse(source, filename=filename)
+    imported = _imported_top_modules_from_tree(tree)
+    disallowed = (imported - _ALLOWED_PURE_STDLIB) | (imported & _FORBIDDEN_PURE_STDLIB)
+    banned_calls = _banned_dynamic_calls_in_tree(tree)
+    return disallowed, banned_calls
+
+
 def test_pure_stdlib_core_modules_have_zero_third_party_dependencies() -> None:
-    """ticks.py, session.py, signals.py, and incremental.py must use pure Python stdlib only."""
+    """Pure math/signal core modules must strictly obey the safe stdlib allowlist and ban dynamic execution."""
     pure_files = [
         _REPO_ROOT / "src" / "schwab_bot" / "session.py",
         _REPO_ROOT / "src" / "schwab_bot" / "engine" / "ticks.py",
@@ -96,11 +179,15 @@ def test_pure_stdlib_core_modules_have_zero_third_party_dependencies() -> None:
     ]
     stdlib_names = set(sys.stdlib_module_names) | {"__future__", "schwab_bot"}
     for path in pure_files:
+        source = path.read_text(encoding="utf-8")
         imported = _imported_top_modules(path)
         bad = imported & _FORBIDDEN_PURE_STDLIB
-        assert not bad, f"{path.name} imported forbidden non-stdlib modules: {bad}"
+        assert not bad, f"{path.name} imported forbidden modules: {bad}"
         non_stdlib = imported - stdlib_names
         assert not non_stdlib, f"{path.name} imported non-stdlib modules: {non_stdlib}"
+        disallowed, banned_calls = _audit_pure_stdlib_source(source, filename=str(path))
+        assert not disallowed, f"{path.name} imported modules outside strict safe allowlist: {disallowed}"
+        assert not banned_calls, f"{path.name} invoked banned dynamic calls: {banned_calls}"
 
 
 def test_strategy_core_and_execution_port_import_boundaries() -> None:
@@ -110,16 +197,32 @@ def test_strategy_core_and_execution_port_import_boundaries() -> None:
         _REPO_ROOT / "src" / "schwab_bot" / "engine" / "strategy_core.py",
     ]
     for path in core_files:
-        imported = _imported_top_modules(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imported = _imported_top_modules_from_tree(tree)
         bad = imported & _FORBIDDEN_CORE
         assert not bad, f"{path.name} imported forbidden modules: {bad}"
+        banned_calls = _banned_dynamic_calls_in_tree(tree)
+        assert not banned_calls, f"{path.name} invoked banned dynamic calls: {banned_calls}"
 
 
 def test_rust_crate_has_zero_external_dependencies() -> None:
-    """rust/schwab_core/Cargo.toml must stay pure std (zero external crates)."""
-    text = _RUST_MANIFEST.read_text(encoding="utf-8")
-    deps_section = text.split("[dependencies]", maxsplit=1)[1].strip()
-    assert deps_section == "", f"Expected zero external Rust crates, found: {deps_section!r}"
+    """rust/schwab_core/Cargo.toml must stay pure std (zero external crates, no build.rs, no .cargo override)."""
+    manifest = tomllib.loads(_RUST_MANIFEST.read_text(encoding="utf-8"))
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        deps = manifest.get(section, {})
+        assert not deps, f"Expected zero external Rust crates in [{section}], found: {deps!r}"
+    for forbidden_top in ("patch", "replace", "workspace"):
+        assert forbidden_top not in manifest, f"Forbidden Cargo.toml section [{forbidden_top}] present"
+    for target_cfg, target_table in (manifest.get("target") or {}).items():
+        if isinstance(target_table, dict):
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                deps = target_table.get(section, {})
+                assert not deps, f"Expected zero Rust crates in [target.{target_cfg}.{section}], found: {deps!r}"
+    build_rs = _RUST_MANIFEST.parent / "build.rs"
+    assert not build_rs.exists(), f"Forbidden Cargo build script found at {build_rs}"
+    cargo_dir = _RUST_MANIFEST.parent / ".cargo"
+    assert not cargo_dir.exists(), f"Forbidden .cargo config override directory found at {cargo_dir}"
+    assert "build" not in (manifest.get("package") or {}), "Cargo.toml must not specify a custom package.build script"
 
 
 def test_python_matches_shared_json_conformance_fixtures() -> None:

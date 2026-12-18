@@ -61,9 +61,15 @@ def _assert_not_killed(data_dir: Path) -> None:
     if kill_path.exists():
         try:
             payload = json.loads(kill_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            payload = None
-        if isinstance(payload, dict) and payload.get("active") is True:
+        except (OSError, json.JSONDecodeError) as exc:
+            raise WheelPaperHaltedError(
+                f"Method #4 Wheel paper blocked (fail-closed): corrupt or unreadable kill_switch.json ({exc})."
+            ) from exc
+        if not isinstance(payload, dict):
+            raise WheelPaperHaltedError(
+                "Method #4 Wheel paper blocked (fail-closed): kill_switch.json must be a JSON object."
+            )
+        if payload.get("active") is True or payload.get("tripped") is True:
             raise WheelPaperHaltedError(
                 "Method #4 Wheel paper blocked: emergency kill switch is ACTIVE (run `bot kill --reset` to clear)."
             )
@@ -87,6 +93,7 @@ def run_wheel_paper_step(
     bars: list[DailyBar] | None = None,
     vix_map: dict[date, float] | None = None,
     vix3m_map: dict[date, float] | None = None,
+    close_dte_days: int = 5,
 ) -> WheelPaperResult:
     """Execute one idempotent EOD paper step for Method #4 Cash-Secured ETF Wheel."""
     data_dir = Path(data_dir)
@@ -190,13 +197,17 @@ def run_wheel_paper_step(
     if not is_rerun_same_date and cash > 0.0 and state.get("last_trade_date") is not None:
         cash += cash * (rf / 252.0)
 
-    # 2. Manage existing short option (mark-to-market, 60% early profit take, or expiration/assignment)
+    # 2. Manage existing short option (mark-to-market, 60% early profit take, pin-risk close/roll, or expiration)
+    pin_risk_closed = False
+    pin_risk_close_reason = ""
+    skip_new_entry = False
     if open_opt is not None:
         if not is_rerun_same_date:
             open_opt["dte_remaining"] = max(0, int(open_opt["dte_remaining"]) - 1)
         rem_dte = int(open_opt["dte_remaining"])
         strike = float(open_opt["strike"])
         ot = str(open_opt["option_type"])
+        contracts = max(1, int(open_opt.get("contracts", 1)))
         entry_credit = float(open_opt["entry_credit_per_share"])
         mark_val = bsm_price_and_greeks(ot, spot, strike, rem_dte / 252.0, rf, 0.015, sigma)
         open_opt["mark_price"] = round(mark_val.price, 4)
@@ -206,16 +217,16 @@ def run_wheel_paper_step(
         if rem_dte <= 0:
             if ot == "put" and spot < strike:
                 # Cash-secured assignment: buy 100 shares at strike
-                cost = strike * CONTRACT_MULTIPLIER
+                cost = strike * CONTRACT_MULTIPLIER * contracts
                 cash -= cost
-                shares += int(CONTRACT_MULTIPLIER)
+                shares += int(CONTRACT_MULTIPLIER) * contracts
                 action = "PUT_ASSIGNED"
                 reason = f"Short {sym} ${strike:.0f}P assigned at expiry (spot ${spot:.2f}) -> now hold {shares} sh"
-            elif ot == "call" and spot > strike and shares >= int(CONTRACT_MULTIPLIER):
+            elif ot == "call" and spot > strike and shares >= int(CONTRACT_MULTIPLIER) * contracts:
                 # Covered call assignment: deliver 100 shares at strike
-                proceeds = strike * CONTRACT_MULTIPLIER
+                proceeds = strike * CONTRACT_MULTIPLIER * contracts
                 cash += proceeds
-                shares -= int(CONTRACT_MULTIPLIER)
+                shares -= int(CONTRACT_MULTIPLIER) * contracts
                 action = "CALL_ASSIGNED"
                 reason = f"Covered {sym} ${strike:.0f}C called away at expiry (spot ${spot:.2f})"
             else:
@@ -226,22 +237,103 @@ def run_wheel_paper_step(
             open_opt = None
         elif mark_val.price <= entry_credit * float(cfg.early_close_mark_ratio):
             buyback_px = mark_val.price + float(cfg.slippage_per_contract_pts)
-            cost = buyback_px * CONTRACT_MULTIPLIER + float(cfg.commission_per_leg_usd)
-            cash -= cost
-            state["total_commissions_usd"] = round(
-                float(state.get("total_commissions_usd", 0.0)) + float(cfg.commission_per_leg_usd), 2
-            )
-            state["completed_cycles"] = int(state.get("completed_cycles", 0)) + 1
-            action = "EARLY_PROFIT_TAKE"
-            reason = f"Closed short {sym} ${strike:.0f}{ot[0].upper()} at ${buyback_px:.2f} (<=40% mark)"
-            events.append({"event": action, "option_type": ot, "strike": strike, "buyback_px": round(buyback_px, 4)})
-            open_opt = None
+            cost = buyback_px * CONTRACT_MULTIPLIER * contracts + float(cfg.commission_per_leg_usd) * contracts
+            if cost <= cash:
+                cash -= cost
+                state["total_commissions_usd"] = round(
+                    float(state.get("total_commissions_usd", 0.0)) + float(cfg.commission_per_leg_usd) * contracts, 2
+                )
+                state["completed_cycles"] = int(state.get("completed_cycles", 0)) + 1
+                action = "EARLY_PROFIT_TAKE"
+                reason = f"Closed short {sym} ${strike:.0f}{ot[0].upper()} at ${buyback_px:.2f} (<=40% mark)"
+                events.append({"event": action, "option_type": ot, "strike": strike, "buyback_px": round(buyback_px, 4)})
+                open_opt = None
+            else:
+                action = "HOLD_SHORT_OPTION"
+                reason = (
+                    f"Holding short {sym} ${strike:.0f}{ot[0].upper()} ({rem_dte}d left; "
+                    f"early-close cost ${cost:.2f} > cash ${cash:.2f}, zero margin borrowing)"
+                )
+        elif close_dte_days > 0 and rem_dte <= int(close_dte_days):
+            # Pin-risk guard: close/roll before expiry Friday 5:30 PM ET after-hours assignment window
+            buyback_px = mark_val.price + float(cfg.slippage_per_contract_pts)
+            comm_usd = float(cfg.commission_per_leg_usd) * contracts
+            cost = buyback_px * CONTRACT_MULTIPLIER * contracts + comm_usd
+            unwind_shares = int(CONTRACT_MULTIPLIER) * contracts
+            if cost <= cash:
+                cash -= cost
+                state["total_commissions_usd"] = round(
+                    float(state.get("total_commissions_usd", 0.0)) + comm_usd, 2
+                )
+                state["completed_cycles"] = int(state.get("completed_cycles", 0)) + 1
+                action = "PIN_RISK_CLOSE"
+                reason = (
+                    f"Closed short {sym} ${strike:.0f}{ot[0].upper()} at ${buyback_px:.2f} "
+                    f"(pin-risk guard: {rem_dte}d <= {int(close_dte_days)}d DTE before expiry pin window)"
+                )
+                pin_risk_closed = True
+                pin_risk_close_reason = reason
+                events.append(
+                    {
+                        "event": action,
+                        "option_type": ot,
+                        "strike": strike,
+                        "rem_dte": rem_dte,
+                        "buyback_px": round(buyback_px, 4),
+                    }
+                )
+                open_opt = None
+            elif ot == "call" and shares >= unwind_shares:
+                # Cash-safe buy-write unwind: sell covered shares at spot & buy-to-close deep ITM call
+                # in the same step so cash remains strictly >= 0.0 (zero margin borrowing!)
+                share_proceeds = spot * unwind_shares
+                if cash + share_proceeds >= cost:
+                    cash = cash + share_proceeds - cost
+                    shares -= unwind_shares
+                    state["total_commissions_usd"] = round(
+                        float(state.get("total_commissions_usd", 0.0)) + comm_usd, 2
+                    )
+                    state["completed_cycles"] = int(state.get("completed_cycles", 0)) + 1
+                    action = "PIN_RISK_BUYWRITE_UNWIND"
+                    reason = (
+                        f"Buy-write unwind: sold {unwind_shares} sh {sym} @ ${spot:.2f} & closed deep-ITM "
+                        f"${strike:.0f}C @ ${buyback_px:.2f} (pin-risk guard {rem_dte}d <= {int(close_dte_days)}d, "
+                        f"cash-safe ${cash:.2f} >= $0)"
+                    )
+                    pin_risk_closed = True
+                    pin_risk_close_reason = reason
+                    skip_new_entry = True
+                    events.append(
+                        {
+                            "event": action,
+                            "option_type": ot,
+                            "strike": strike,
+                            "rem_dte": rem_dte,
+                            "shares_sold": unwind_shares,
+                            "spot": round(spot, 2),
+                            "buyback_px": round(buyback_px, 4),
+                            "cash_after_usd": round(cash, 2),
+                        }
+                    )
+                    open_opt = None
+                else:
+                    action = "HOLD_SHORT_OPTION"
+                    reason = (
+                        f"Holding short {sym} ${strike:.0f}C ({rem_dte}d left; buy-write unwind still below cost, "
+                        "zero margin borrowing)"
+                    )
+            else:
+                action = "HOLD_SHORT_OPTION"
+                reason = (
+                    f"Holding short {sym} ${strike:.0f}{ot[0].upper()} ({rem_dte}d left; "
+                    f"pin-risk close cost ${cost:.2f} > cash ${cash:.2f}, zero margin borrowing)"
+                )
         else:
             action = "HOLD_SHORT_OPTION"
             reason = f"Holding short {sym} ${strike:.0f}{ot[0].upper()} ({rem_dte}d left, mark ${mark_val.price:.2f}, delta {mark_val.delta:+.2f})"
 
     # 3. If no open option, check entry gates using hardened 1:1 BSM engine
-    if open_opt is None:
+    if open_opt is None and not skip_new_entry:
         vix_ok = (
             (not cfg.require_vix_contango)
             or (vix_val is not None and vix3m_val is not None and vix_val < vix3m_val)
@@ -289,9 +381,15 @@ def run_wheel_paper_step(
                     "delta": round(val.delta, 4),
                     "theta_per_day": round(val.theta_per_day, 4),
                 }
-                action = "SELL_COVERED_CALL"
-                reason = f"Sold 1 covered {sym} ${k_call:.0f}C @ ${fill_px:.2f} (delta {val.delta:+.2f})"
-                events.append({"event": action, "strike": k_call, "credit_per_share": fill_px})
+                leg_action = "SELL_COVERED_CALL"
+                leg_reason = f"Sold 1 covered {sym} ${k_call:.0f}C @ ${fill_px:.2f} (delta {val.delta:+.2f})"
+                events.append({"event": leg_action, "strike": k_call, "credit_per_share": fill_px})
+                if pin_risk_closed:
+                    action = "PIN_RISK_ROLL"
+                    reason = f"{pin_risk_close_reason} -> {leg_reason}"
+                else:
+                    action = leg_action
+                    reason = leg_reason
         elif sma_ok and vix_ok and vix_cap_ok:
             # Phase 1 of Wheel: sell cash-secured 25-delta OTM put
             k_put = find_strike_for_delta("put", spot, float(cfg.put_abs_delta), t_entry, rf, 0.015, sigma, step=1.0)
@@ -329,12 +427,18 @@ def run_wheel_paper_step(
                     "delta": round(val.delta, 4),
                     "theta_per_day": round(val.theta_per_day, 4),
                 }
-                action = "SELL_CASH_SECURED_PUT"
-                reason = f"Sold 1 cash-secured {sym} ${k_put:.0f}P @ ${fill_px:.2f} (collateral ${k_put * 100:,.0f}, delta {val.delta:+.2f})"
-                events.append({"event": action, "strike": k_put, "credit_per_share": fill_px})
-            else:
+                leg_action = "SELL_CASH_SECURED_PUT"
+                leg_reason = f"Sold 1 cash-secured {sym} ${k_put:.0f}P @ ${fill_px:.2f} (collateral ${k_put * 100:,.0f}, delta {val.delta:+.2f})"
+                events.append({"event": leg_action, "strike": k_put, "credit_per_share": fill_px})
+                if pin_risk_closed:
+                    action = "PIN_RISK_ROLL"
+                    reason = f"{pin_risk_close_reason} -> {leg_reason}"
+                else:
+                    action = leg_action
+                    reason = leg_reason
+            elif not pin_risk_closed:
                 reason = f"Entry gate skipped short put ({dec.reason})"
-        else:
+        elif not pin_risk_closed:
             blocks = []
             if not sma_ok:
                 blocks.append(f"{sym} ${spot:.2f} <= SMA200 ${sma200:.2f}")

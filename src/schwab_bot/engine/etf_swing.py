@@ -36,6 +36,14 @@ DEFAULT_ETF_UNIVERSE: tuple[str, ...] = (
 )
 DEFAULT_CASH_ETF = "SGOV"
 
+# Correlated US tech/semiconductor cluster capped to limit single-sector / Taiwan geopolitical shock exposure
+TECH_CLUSTER_ETFS: frozenset[str] = frozenset({"QQQ", "XLK", "SMH", "SCHG", "SOXQ"})
+
+# US equity beta ETFs blocked from Sleeve A IBS dip-buying during BEAR_RED regime
+EQUITY_BETA_ETFS: frozenset[str] = frozenset(
+    {"SPY", "QQQ", "IWM", "XLF", "XLK", "XLE", "SMH", "SPYM", "SCHG", "SCHA", "SOXQ"}
+)
+
 
 class MarketRegime(StrEnum):
     """Broad-market traffic-light regime derived from QQQ/SPY trend structure."""
@@ -119,10 +127,11 @@ class RegimeGate:
             )
         else:
             regime = MarketRegime.BEAR_RED
-            auto_sleeves = ("etf_dual_momentum", "etf_ibs_reversion", "sgov_cash_sweep")
+            auto_sleeves = ("etf_dual_momentum", "sgov_cash_sweep")
             auto_reason = (
                 f"BEAR_RED: benchmark ${benchmark_close:.2f} < 200d SMA (${benchmark_sma200:.2f}) — "
-                f"intraday momentum paused; ETF sleeves only trade assets above their own 200d SMA (else SGOV cash)."
+                f"intraday momentum paused; Sleeve A equity IBS dip-buying disabled; "
+                f"Sleeve B only trades assets above their own 200d SMA (else SGOV cash)."
             )
 
         if self.control_mode == ControlMode.MANUAL and self.manual_enabled_sleeves is not None:
@@ -168,6 +177,7 @@ class EtfSwingConfig:
     manual_enabled_sleeves: tuple[str, ...] | None = None
     auto_small_account_tier: bool = False
     small_account_tier_threshold_usd: float = SMALL_ACCOUNT_TIER_THRESHOLD_USD
+    max_tech_cluster_weight: float | None = 0.35
 
     def __post_init__(self) -> None:
         if self.sleeve_trend_weight < 0.0 or self.sleeve_ibs_weight < 0.0:
@@ -176,6 +186,8 @@ class EtfSwingConfig:
             raise ValueError("Total sleeve weights cannot exceed 1.0 (zero leverage invariant)")
         if self.ibs_max_slots < 1 or self.trend_top_n < 1:
             raise ValueError("ibs_max_slots and trend_top_n must be >= 1")
+        if self.max_tech_cluster_weight is not None and not (0.0 < self.max_tech_cluster_weight <= 1.0):
+            raise ValueError("max_tech_cluster_weight must be in (0.0, 1.0] or None")
 
 
 @dataclass(frozen=True)
@@ -229,6 +241,7 @@ class EtfSwingPortfolioEngine:
             manual_enabled_sleeves=self.config.manual_enabled_sleeves,
         )
         self._history: dict[str, list[DailyBar]] = {s: [] for s in self.config.universe}
+        self._history.setdefault(self.config.benchmark_symbol, [])
         self._ibs_positions: dict[str, dict[str, float]] = {}  # sym -> {entry, hold, weight}
         self._trend_weights: dict[str, float] = {}
         self._day_count: int = 0
@@ -262,19 +275,52 @@ class EtfSwingPortfolioEngine:
         for sym in self.config.universe:
             if sym in bars_by_symbol:
                 self._history[sym].append(bars_by_symbol[sym])
+        if (
+            self.config.benchmark_symbol not in self.config.universe
+            and self.config.benchmark_symbol in bars_by_symbol
+        ):
+            self._history[self.config.benchmark_symbol].append(bars_by_symbol[self.config.benchmark_symbol])
         self._day_count += 1
         notes: list[str] = []
 
-        # 1. Evaluate broad-market RegimeGate on benchmark (fallback to first available symbol)
-        bench_sym = (
-            self.config.benchmark_symbol
-            if self.config.benchmark_symbol in bars_by_symbol
-            else next(iter(bars_by_symbol))
-        )
-        bench_close = bars_by_symbol[bench_sym].close
-        bench_sma20 = self._sma(bench_sym, 20) or bench_close
-        bench_sma200 = self._sma(bench_sym, self.config.sma_days) or bench_close
-        regime_dec = self.gate.evaluate(bench_close, bench_sma20, bench_sma200)
+        # 1. Evaluate broad-market RegimeGate strictly on configured benchmark.
+        # NEVER fall back to an arbitrary symbol or fabricate sma200 = bench_close when history is missing:
+        # fail safe into BEAR_RED + 100% SGOV cash.
+        bench_sym = self.config.benchmark_symbol
+        bench_bar = bars_by_symbol.get(bench_sym)
+        sma20_period = min(20, self.config.sma_days)
+        bench_sma20 = self._sma(bench_sym, sma20_period) if bench_bar is not None else None
+        bench_sma200 = self._sma(bench_sym, self.config.sma_days) if bench_bar is not None else None
+
+        benchmark_missing = bench_bar is None or bench_sma20 is None or bench_sma200 is None
+        if benchmark_missing:
+            bench_close = float(bench_bar.close) if bench_bar is not None else 0.0
+            missing_reason = (
+                f"BEAR_RED (FAIL-SAFE): benchmark {bench_sym} missing from daily bars — "
+                f"failing safe to 100% {self.config.cash_park_symbol} cash."
+                if bench_bar is None
+                else f"BEAR_RED (FAIL-SAFE): benchmark {bench_sym} has insufficient history "
+                f"({len(self._history.get(bench_sym, []))}/{self.config.sma_days} bars) — "
+                f"failing safe to 100% {self.config.cash_park_symbol} cash."
+            )
+            regime_dec = RegimeDecision(
+                regime=MarketRegime.BEAR_RED,
+                control_mode=self.config.control_mode,
+                enabled_sleeves=("sgov_cash_sweep",),
+                reason=missing_reason,
+                benchmark_close=bench_close,
+                benchmark_sma20=float(bench_sma20 or 0.0),
+                benchmark_sma200=float(bench_sma200 or 0.0),
+            )
+            notes.append(missing_reason)
+            if bench_bar is None and self._ibs_positions:
+                notes.append(
+                    f"Fail-safe exit of Sleeve A positions {sorted(self._ibs_positions)} due to missing {bench_sym}"
+                )
+                self._ibs_positions.clear()
+        else:
+            bench_close = bench_bar.close
+            regime_dec = self.gate.evaluate(bench_close, bench_sma20, bench_sma200)
         enabled = set(regime_dec.enabled_sleeves)
 
         # 2. Sleeve A: IBS < 0.20 + close > 200-DMA (exits always processed even if sleeve paused)
@@ -299,6 +345,9 @@ class EtfSwingPortfolioEngine:
             for sym in self.config.universe:
                 if sym in self._ibs_positions or sym not in bars_by_symbol:
                     continue
+                # Explicitly block US equity beta IBS dip-buying during BEAR_RED (even under MANUAL override)
+                if regime_dec.regime == MarketRegime.BEAR_RED and sym in EQUITY_BETA_ETFS:
+                    continue
                 sma200 = self._sma(sym, self.config.sma_days)
                 if sma200 is None:
                     continue
@@ -316,7 +365,7 @@ class EtfSwingPortfolioEngine:
                 }
                 notes.append(f"Sleeve A enter {sym} (IBS={ibs_val:.2f} < {self.config.ibs_threshold:.2f})")
 
-        # 3. Sleeve B: Weekly Top-N 60d Dual-Momentum above 200-DMA
+        # 3. Sleeve B: Weekly Top-N 60d Dual-Momentum above 200-DMA + daily defensive SMA200 prune
         if "etf_dual_momentum" in enabled and self.config.sleeve_trend_weight > 0.0:
             if self._day_count >= self.config.sma_days and (
                 self._day_count % self.config.rebalance_every_days == 0
@@ -336,15 +385,39 @@ class EtfSwingPortfolioEngine:
                 per_w = self.config.sleeve_trend_weight / self.config.trend_top_n
                 self._trend_weights = {sym: per_w for sym in top}
                 notes.append(f"Sleeve B weekly top-{self.config.trend_top_n}: {top or ['SGOV_CASH']}")
+            else:
+                # Daily defensive prune: immediately rotate any held Sleeve B symbol breaking < 200-DMA
+                # into SGOV rather than waiting up to (rebalance_every_days - 1) days during a crash.
+                for sym in list(self._trend_weights):
+                    bar = bars_by_symbol.get(sym)
+                    sma200 = self._sma(sym, self.config.sma_days)
+                    if bar is None or sma200 is None or bar.close < sma200:
+                        del self._trend_weights[sym]
+                        notes.append(
+                            f"Sleeve B daily defensive prune {sym} -> {self.config.cash_park_symbol} "
+                            f"(close < {self.config.sma_days}-DMA)"
+                        )
         else:
             self._trend_weights = {}
 
-        # 4. Combine target weights (strictly <= 1.0x) and sweep unallocated cash into SGOV
+        # 4. Combine target weights (strictly <= 1.0x), apply tech-cluster cap, and sweep idle cash into SGOV
         target_weights: dict[str, float] = {}
         for sym, pos in self._ibs_positions.items():
             target_weights[sym] = target_weights.get(sym, 0.0) + pos["weight"]
         for sym, w in self._trend_weights.items():
             target_weights[sym] = target_weights.get(sym, 0.0) + w
+
+        if self.config.max_tech_cluster_weight is not None:
+            tech_w = sum(w for sym, w in target_weights.items() if sym in TECH_CLUSTER_ETFS)
+            if tech_w > self.config.max_tech_cluster_weight + 1e-9:
+                scale_k = self.config.max_tech_cluster_weight / tech_w
+                for sym in list(target_weights):
+                    if sym in TECH_CLUSTER_ETFS:
+                        target_weights[sym] *= scale_k
+                notes.append(
+                    f"Tech cluster cap applied: {tech_w:.2%} -> {self.config.max_tech_cluster_weight:.2%} "
+                    f"(excess swept to {self.config.cash_park_symbol})"
+                )
 
         total_w = sum(target_weights.values())
         if total_w > 1.0:

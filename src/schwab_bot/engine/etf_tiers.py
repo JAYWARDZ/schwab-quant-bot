@@ -16,6 +16,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 
 SMALL_ACCOUNT_TIER_THRESHOLD_USD: float = 15_000.0
+SMALL_ACCOUNT_GRADUATE_UP_USD: float = 16_500.0
+SMALL_ACCOUNT_STEP_DOWN_USD: float = 13_500.0
 
 # Signal benchmark ETF -> liquid, lower-ER institutional twin ($30-$85/share)
 SMALL_ACCOUNT_ETF_TWINS: dict[str, str] = {
@@ -37,6 +39,34 @@ def is_small_account_tier(
     return bool(enabled) and float(equity_usd) < float(threshold_usd)
 
 
+def resolve_tier_with_hysteresis(
+    equity_usd: float,
+    current_is_small: bool | None = None,
+    graduate_up_usd: float = SMALL_ACCOUNT_GRADUATE_UP_USD,
+    step_down_usd: float = SMALL_ACCOUNT_STEP_DOWN_USD,
+    *,
+    threshold_usd: float = SMALL_ACCOUNT_TIER_THRESHOLD_USD,
+    enabled: bool = True,
+) -> bool:
+    """Resolve small-account tier using a hysteresis band to prevent 100% churn across $15k.
+
+    - When ``enabled`` is False: always returns False (institutional primary tier).
+    - When ``current_is_small`` is None (cold start): uses ``equity_usd < threshold_usd``.
+    - When currently small (``True``): stays small until ``equity_usd >= graduate_up_usd`` ($16.5k).
+    - When currently primary (``False``): stays primary until ``equity_usd < step_down_usd`` ($13.5k).
+    """
+    if not enabled:
+        return False
+    if float(step_down_usd) > float(graduate_up_usd):
+        raise ValueError("step_down_usd must be <= graduate_up_usd")
+    eq = float(equity_usd)
+    if current_is_small is None:
+        return eq < float(threshold_usd)
+    if current_is_small:
+        return eq < float(graduate_up_usd)
+    return eq < float(step_down_usd)
+
+
 def describe_execution_tier(
     equity_usd: float,
     *,
@@ -56,14 +86,30 @@ def resolve_execution_symbol(
     available_prices: Mapping[str, float] | None = None,
     threshold_usd: float = SMALL_ACCOUNT_TIER_THRESHOLD_USD,
     enabled: bool = True,
+    current_is_small: bool | None = None,
+    graduate_up_usd: float = SMALL_ACCOUNT_GRADUATE_UP_USD,
+    step_down_usd: float = SMALL_ACCOUNT_STEP_DOWN_USD,
 ) -> str:
     """Resolve the execution ticker for `signal_symbol` based on current account equity.
 
     Only maps to the small-account twin when `available_prices` is None or contains a
     strictly positive price for the twin (safe fallback to `signal_symbol` otherwise).
+    When ``current_is_small`` is provided, applies the hysteresis band to avoid churn.
     """
     sym = signal_symbol.strip().upper()
-    if not is_small_account_tier(equity_usd, threshold_usd=threshold_usd, enabled=enabled):
+    use_small = (
+        is_small_account_tier(equity_usd, threshold_usd=threshold_usd, enabled=enabled)
+        if current_is_small is None
+        else resolve_tier_with_hysteresis(
+            equity_usd,
+            current_is_small,
+            graduate_up_usd=graduate_up_usd,
+            step_down_usd=step_down_usd,
+            threshold_usd=threshold_usd,
+            enabled=enabled,
+        )
+    )
+    if not use_small:
         return sym
     twin = SMALL_ACCOUNT_ETF_TWINS.get(sym)
     if not twin:
@@ -80,6 +126,9 @@ def map_target_weights_to_execution_tier(
     available_prices: Mapping[str, float] | None = None,
     threshold_usd: float = SMALL_ACCOUNT_TIER_THRESHOLD_USD,
     enabled: bool = True,
+    current_is_small: bool | None = None,
+    graduate_up_usd: float = SMALL_ACCOUNT_GRADUATE_UP_USD,
+    step_down_usd: float = SMALL_ACCOUNT_STEP_DOWN_USD,
 ) -> dict[str, float]:
     """Remap signal-universe target weights into the active execution tier (preserving <=1.0x)."""
     mapped: dict[str, float] = {}
@@ -92,6 +141,9 @@ def map_target_weights_to_execution_tier(
             available_prices=available_prices,
             threshold_usd=threshold_usd,
             enabled=enabled,
+            current_is_small=current_is_small,
+            graduate_up_usd=graduate_up_usd,
+            step_down_usd=step_down_usd,
         )
         mapped[exec_sym] = round(mapped.get(exec_sym, 0.0) + float(w), 6)
     tot = sum(mapped.values())

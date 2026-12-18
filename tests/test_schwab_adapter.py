@@ -337,9 +337,9 @@ def test_submit_limit_order_reconcile_and_kill_switch_cancels_disaster_stops(tmp
     assert stop_id in out["canceled_orders"]
     assert order2["order_id"] in out["canceled_orders"]
     assert out["flattened_symbols"] == ["XYZ"]
-    # 40 shares filled @ 6.80 ($272.00 debited); remaining $68 reservation released; exit proceeds settle T+1
+    # 40 shares filled @ 6.80 ($272.00 debited); remaining $68 reservation released; exit proceeds settle next Fedwire day (skipping Nov 11 Veterans Day)
     assert ledger.available_settled_cash(date(2026, 11, 10)) == pytest.approx(1800.0 - 272.0)
-    assert ledger.available_settled_cash(date(2026, 11, 11)) == pytest.approx(1800.0 - 272.0 + 40 * 6.72)
+    assert ledger.available_settled_cash(date(2026, 11, 12)) == pytest.approx(1800.0 - 272.0 + 40 * 6.72)
 
     # Failed place_order rolls back T+1 cash reservation and symbol lock cleanly
     failing_fake = FakeSchwabClient(fail_place=True)
@@ -906,7 +906,7 @@ def test_submit_limit_order_sell_cancels_stop_tracks_t1_proceeds_and_releases_lo
     assert adapter._last_open_long_mv == pytest.approx(0.0)
     assert guard.acquire_symbol_lock("XYZ", "orb_breakout") is True
     assert ledger.available_settled_cash(date(2026, 11, 10)) == pytest.approx(2000.0 - 40 * 6.80)
-    assert ledger.available_settled_cash(date(2026, 11, 11)) == pytest.approx(2000.0 - 40 * 6.80 + 40 * 7.00)
+    assert ledger.available_settled_cash(date(2026, 11, 12)) == pytest.approx(2000.0 - 40 * 6.80 + 40 * 7.00)
 
 
 def test_cancel_working_buy_preserves_symbol_lock_while_position_or_stop_open(tmp_path: Path):
@@ -1245,7 +1245,7 @@ def test_execute_exit_repricing_captures_cancel_race_partial_fill(tmp_path: Path
     assert res1["status"] == "FILLED"
     assert [p["quantity"] for p in c1.placed] == [40, 15]
     assert a1._positions == {}
-    assert ledger1.available_settled_cash(date(2026, 11, 11)) == pytest.approx(
+    assert ledger1.available_settled_cash(date(2026, 11, 12)) == pytest.approx(
         2000.0 + 25 * 6.74 + 15 * res1["limit_price"]
     )
 

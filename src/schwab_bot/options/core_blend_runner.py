@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,15 +18,17 @@ from schwab_bot.data.news_shield import NewsShieldAssessment, fetch_live_news_sh
 from schwab_bot.engine.etf_swing import (
     DEFAULT_CASH_ETF,
     DEFAULT_ETF_UNIVERSE,
+    TECH_CLUSTER_ETFS,
     EtfSwingConfig,
     EtfSwingPortfolioEngine,
 )
 from schwab_bot.engine.etf_tiers import (
     SMALL_ACCOUNT_TIER_THRESHOLD_USD,
-    describe_execution_tier,
     execution_twin_symbols_for,
     map_target_weights_to_execution_tier,
+    resolve_tier_with_hysteresis,
 )
+from schwab_bot.engine.ledger import UsMarketCalendar
 from schwab_bot.options.macro_wheel import (
     DEFAULT_MACRO_TREND_UNIVERSE,
     DailyMacroTrendConfig,
@@ -35,8 +37,10 @@ from schwab_bot.options.macro_wheel import (
 )
 from schwab_bot.options.xsp_overlay import fetch_or_load_vix_series
 
-# Defensive safe-haven ETFs that should NOT be trimmed into SGOV when News/VIX Shield fires
-SAFE_HAVEN_ETFS: frozenset[str] = frozenset({DEFAULT_CASH_ETF, "TLT", "GLD", "UUP", "SHY"})
+# Strictly T-bill cash equivalents exempt from News/VIX Shield crash scaling.
+# NEVER exempt duration, commodity, or FX ETFs (TLT, GLD, UUP) — sovereign/inflation shocks
+# can break stock-bond-FX correlations simultaneously and must de-risk into SGOV.
+SAFE_HAVEN_ETFS: frozenset[str] = frozenset({DEFAULT_CASH_ETF, "SHV", "BIL"})
 
 
 class CoreBlendHaltedError(RuntimeError):
@@ -48,9 +52,15 @@ def _assert_core_blend_not_killed(data_dir: Path) -> None:
     if kill_path.exists():
         try:
             payload = json.loads(kill_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            payload = None
-        if isinstance(payload, dict) and payload.get("active") is True:
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CoreBlendHaltedError(
+                f"Core Blend blocked: kill_switch.json is unreadable or corrupt ({type(exc).__name__}); failing closed."
+            ) from exc
+        if not isinstance(payload, dict):
+            raise CoreBlendHaltedError(
+                "Core Blend blocked: kill_switch.json has invalid non-object payload; failing closed."
+            )
+        if payload.get("active") is True or payload.get("tripped") is True:
             raise CoreBlendHaltedError(
                 "Core Blend blocked: emergency kill switch is ACTIVE (run `bot kill --reset` to clear)."
             )
@@ -60,9 +70,10 @@ def _resolve_latest_series_value(
     series: dict[date, float],
     target_date: date,
     *,
-    max_stale_calendar_days: int = 7,
+    max_stale_trading_days: int = 1,
+    max_stale_calendar_days: int | None = None,
 ) -> float | None:
-    """Return value on `target_date`, or the most recent prior date within `max_stale_calendar_days`."""
+    """Return value on `target_date`, or the most recent prior date within `max_stale_trading_days` NYSE sessions."""
     if not series:
         return None
     if target_date in series:
@@ -71,7 +82,18 @@ def _resolve_latest_series_value(
     if not prior_dates:
         return None
     latest = max(prior_dates)
-    if (target_date - latest).days > max_stale_calendar_days:
+    cal_gap = (target_date - latest).days
+    if max_stale_calendar_days is not None and cal_gap > max_stale_calendar_days:
+        return None
+    if cal_gap > max(10, max_stale_trading_days * 7):
+        return None
+    cal = UsMarketCalendar()
+    trading_days_elapsed = sum(
+        1
+        for offset in range(1, cal_gap + 1)
+        if cal.is_trading_day(latest + timedelta(days=offset))
+    )
+    if trading_days_elapsed > max_stale_trading_days:
         return None
     return float(series[latest])
 
@@ -108,8 +130,9 @@ def compute_shielded_core_blend_weights(
     risk_scale_factor: float = 1.0,
     track_a_share: float = 0.50,
     macro_share: float = 0.50,
+    max_tech_cluster_weight: float | None = 0.35,
 ) -> dict[str, float]:
-    """Blend Track A + Method #3a Macro Trend (zero leverage) and apply Defensive News/VIX Shield."""
+    """Blend Track A + Method #3a Macro Trend (zero leverage), enforce post-blend tech cap, and apply News/VIX Shield."""
     raw: dict[str, float] = {}
     for s, w in track_a_weights.items():
         if s != DEFAULT_CASH_ETF and w > 0.0:
@@ -121,10 +144,20 @@ def compute_shielded_core_blend_weights(
     scale = max(0.0, min(1.0, float(risk_scale_factor)))
     scaled: dict[str, float] = {}
     for s, w in raw.items():
-        # Only trim risky equity/cyclical sleeves when shield is AMBER/RED; preserve safe havens (TLT/GLD/UUP)
+        # Trim ALL non-T-bill positions (including TLT/GLD/UUP) into SGOV when shield is AMBER/RED
         eff_w = w if s in SAFE_HAVEN_ETFS else (w * scale)
         if eff_w > 1e-4:
             scaled[s] = eff_w
+
+    # Post-blend tech/semiconductor cluster concentration cap (sweep excess into SGOV)
+    if max_tech_cluster_weight is not None:
+        cap = max(0.0, min(1.0, float(max_tech_cluster_weight)))
+        tech_w = sum(w for s, w in scaled.items() if s in TECH_CLUSTER_ETFS)
+        if tech_w > cap + 1e-9:
+            k = cap / tech_w
+            for s in list(scaled):
+                if s in TECH_CLUSTER_ETFS:
+                    scaled[s] *= k
 
     tot = sum(scaled.values())
     if tot > 1.0:
@@ -252,11 +285,19 @@ def run_core_blend_paper_step(
     cash = float(state.get("cash_usd", starting_equity_usd))
     eq_before = cash + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
 
-    # Route execution through <$15k institutional twins (SPYM/SCHG/IAU/SCHA/SOXQ) automatically, kicking back >=$15k
-    exec_tier_label = describe_execution_tier(
+    # Route execution through <$15k institutional twins with hysteresis band to prevent boundary churn
+    raw_prev_tier = state.get("tier_is_small")
+    prev_tier_is_small: bool | None = raw_prev_tier if isinstance(raw_prev_tier, bool) else None
+    tier_is_small = resolve_tier_with_hysteresis(
         eq_before,
+        current_is_small=prev_tier_is_small,
         threshold_usd=tier_threshold_usd,
         enabled=auto_small_account_tier,
+    )
+    exec_tier_label = (
+        f"SMALL_ACCOUNT_TWINS(<${tier_threshold_usd:,.0f})"
+        if tier_is_small
+        else f"INSTITUTIONAL_PRIMARY(>=${tier_threshold_usd:,.0f})"
     )
     target_weights = map_target_weights_to_execution_tier(
         signal_target_weights,
@@ -264,6 +305,7 @@ def run_core_blend_paper_step(
         available_prices=latest_prices,
         threshold_usd=tier_threshold_usd,
         enabled=auto_small_account_tier,
+        current_is_small=prev_tier_is_small,
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -345,6 +387,7 @@ def run_core_blend_paper_step(
     }
     state["target_weights"] = target_weights
     state["execution_tier"] = exec_tier_label
+    state["tier_is_small"] = tier_is_small
     curve = [pt for pt in (state.get("equity_curve") or []) if pt.get("date") != latest_date.isoformat()]
     curve.append(
         {

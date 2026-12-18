@@ -21,6 +21,7 @@ from schwab_bot.session import SessionMode, SessionPolicy
 
 _ET_TZ = ZoneInfo("America/New_York")
 _RTH_OPEN_ET = time(9, 30)
+_EXTENDED_EARLY_CLOSE_CUTOFF_SEC = 16 * 3600 + 55 * 60  # 16:55 ET (5m before 17:00 ET half-day close)
 _RATE_WINDOW = timedelta(seconds=60)
 
 
@@ -270,13 +271,33 @@ class RiskGuard:
                         DecisionEventType.SKIPPED_RISK_LIMIT,
                         f"outside RTH trading day ({et_dt.date().isoformat()})",
                     )
-                if not (_RTH_OPEN_ET <= et_time < self._eod_flat_time):
+                rth_open_sec = _RTH_OPEN_ET.hour * 3600 + _RTH_OPEN_ET.minute * 60
+                eod_flat_sec = (
+                    self._eod_flat_time.hour * 3600
+                    + self._eod_flat_time.minute * 60
+                    + self._eod_flat_time.second
+                )
+                cal_cutoff_sec = self.ledger.calendar.market_close_seconds_et(et_dt.date()) - 300
+                effective_cutoff_sec = min(eod_flat_sec, cal_cutoff_sec)
+                if not (rth_open_sec <= et_sec < effective_cutoff_sec):
+                    cutoff_h, rem = divmod(effective_cutoff_sec, 3600)
+                    cutoff_m = rem // 60
                     return _reject(
                         DecisionEventType.SKIPPED_RISK_LIMIT,
                         f"outside RTH entry window ({et_time.strftime('%H:%M')} ET; "
-                        f"allowed 09:30-{self.config.eod_flat_et} ET)",
+                        f"allowed 09:30-{cutoff_h:02d}:{cutoff_m:02d} ET)",
                     )
             else:
+                if (
+                    self._session_policy.mode == SessionMode.EXTENDED_HOURS
+                    and self.ledger.calendar.is_early_close(et_dt.date())
+                    and et_sec >= _EXTENDED_EARLY_CLOSE_CUTOFF_SEC
+                ):
+                    return _reject(
+                        DecisionEventType.SKIPPED_RISK_LIMIT,
+                        f"outside EXTENDED_HOURS early-close entry window ({et_time.strftime('%H:%M')} ET; "
+                        "half-day cutoff 16:55 ET)",
+                    )
                 if not self._session_policy.is_entry_allowed(
                     et_sec=et_sec,
                     et_weekday=et_dt.weekday(),

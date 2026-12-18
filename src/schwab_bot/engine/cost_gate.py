@@ -22,6 +22,7 @@ class QuoteSnapshot(BaseModel):
     bid_size: int
     ask_size: int
     ts_utc: datetime
+    timestamp_missing: bool = False
 
 
 class CostGateDecision(BaseModel):
@@ -44,6 +45,8 @@ def evaluate_cost_gate(
     target_move_per_share: float,
     now_utc: datetime,
     config: BotConfig,
+    *,
+    min_ask_depth_shares: int = 0,
 ) -> CostGateDecision:
     """Validate quote quality, spread limit, price cap, and reward-to-cost expectancy."""
     age_ms = (_ensure_utc(now_utc) - _ensure_utc(quote.ts_utc)).total_seconds() * 1000.0
@@ -85,6 +88,12 @@ def evaluate_cost_gate(
     if not finite_inputs:
         passed = False
         reason = "non-finite quote or target move"
+    elif quote.timestamp_missing:
+        passed = False
+        reason = "missing or zero quote timestamp"
+    elif age_ms < -2000.0:
+        passed = False
+        reason = f"future quote timestamp clock skew ({age_ms:.0f}ms < -2000ms)"
     elif age_ms > config.max_quote_age_ms:
         passed = False
         reason = f"stale quote ({age_ms:.0f}ms > {config.max_quote_age_ms}ms)"
@@ -100,6 +109,9 @@ def evaluate_cost_gate(
     elif spread_pct > config.max_spread_pct + 1e-12:
         passed = False
         reason = f"spread {spread_pct * 100:.2f}% > max {config.max_spread_pct * 100:.2f}%"
+    elif min_ask_depth_shares > 0 and quote.ask_size < min_ask_depth_shares:
+        passed = False
+        reason = f"insufficient ask depth ({quote.ask_size} < {min_ask_depth_shares} shares)"
     elif shares <= 0 or target_ticks <= 0:
         passed = False
         reason = "non-positive shares or target move"

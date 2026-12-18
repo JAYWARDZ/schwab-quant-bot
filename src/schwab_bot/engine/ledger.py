@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import sqlite3
 import threading
+from collections.abc import Iterable
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -68,13 +69,15 @@ def _easter_sunday(year: int) -> date:
 
 
 class UsMarketCalendar:
-    """US NYSE trading and T+1 settlement calendar."""
+    """US NYSE trading and DTC/Fedwire T+1 settlement calendar."""
 
-    def __init__(self) -> None:
+    def __init__(self, extra_closed_dates: Iterable[date] | None = None) -> None:
         self._holiday_cache: dict[int, frozenset[date]] = {}
+        self._bank_holiday_cache: dict[int, frozenset[date]] = {}
+        self._extra_closed_dates: frozenset[date] = frozenset(extra_closed_dates or ())
 
     def holidays_for_year(self, year: int) -> frozenset[date]:
-        """Return observed NYSE holidays for the given calendar year."""
+        """Return observed NYSE trading holidays for the given calendar year."""
         cached = self._holiday_cache.get(year)
         if cached is not None:
             return cached
@@ -99,16 +102,48 @@ class UsMarketCalendar:
         self._holiday_cache[year] = frozen
         return frozen
 
+    def fedwire_bank_holidays_for_year(self, year: int) -> frozenset[date]:
+        """Return non-NYSE Fedwire/DTC bank holidays (Columbus Day & Veterans Day).
+
+        US equity exchanges remain OPEN on these dates, but DTC/Fedwire cash settlement
+        is CLOSED so T+1 trades effectively settle on the next open settlement day (T+2).
+        """
+        cached = self._bank_holiday_cache.get(year)
+        if cached is not None:
+            return cached
+
+        bank_holidays = frozenset(
+            {
+                _nth_weekday_of_month(year, 10, 0, 2),   # Columbus Day (2nd Mon of Oct)
+                _observed_holiday(date(year, 11, 11)),   # Veterans Day (Nov 11, obs Fri/Mon)
+            }
+        )
+        self._bank_holiday_cache[year] = bank_holidays
+        return bank_holidays
+
     def is_trading_day(self, day: date) -> bool:
-        """Return True if the NYSE is open for settlement/trading on ``day``."""
-        return day.weekday() < 5 and day not in self.holidays_for_year(day.year)
+        """Return True if the NYSE is open for trading on ``day``."""
+        return (
+            day.weekday() < 5
+            and day not in self.holidays_for_year(day.year)
+            and day not in self._extra_closed_dates
+        )
+
+    def is_settlement_day(self, day: date) -> bool:
+        """Return True if BOTH NYSE and DTC/Fedwire banks are open for settlement on ``day``."""
+        return (
+            self.is_trading_day(day)
+            and day not in self.fedwire_bank_holidays_for_year(day.year)
+        )
 
     def early_close_days_for_year(self, year: int) -> frozenset[date]:
         """Return standard NYSE 13:00 ET early-close sessions (July 3, Black Friday, Christmas Eve)."""
         early: set[date] = set()
         # Day after Thanksgiving (4th Thursday of November + 1 day = Friday)
         thanksgiving = _nth_weekday_of_month(year, 11, 3, 4)
-        early.add(thanksgiving + timedelta(days=1))
+        black_friday = thanksgiving + timedelta(days=1)
+        if self.is_trading_day(black_friday):
+            early.add(black_friday)
         # Day before Independence Day if Mon-Thu (and not itself a holiday)
         july3 = date(year, 7, 3)
         if july3.weekday() < 4 and self.is_trading_day(july3):
@@ -121,16 +156,16 @@ class UsMarketCalendar:
 
     def is_early_close(self, day: date) -> bool:
         """Return True if ``day`` is a scheduled NYSE 13:00 ET early-close session."""
-        return day in self.early_close_days_for_year(day.year)
+        return self.is_trading_day(day) and day in self.early_close_days_for_year(day.year)
 
     def market_close_seconds_et(self, day: date) -> int:
         """Return scheduled NYSE equity close in seconds from midnight ET (13:00 on half-days, 16:00 normal)."""
         return (13 * 3600) if self.is_early_close(day) else (16 * 3600)
 
     def next_settlement_date(self, trade_date: date) -> date:
-        """Return the T+1 US equity settlement date after ``trade_date``."""
+        """Return the T+1 US equity settlement date after ``trade_date`` (skipping Fedwire bank holidays)."""
         candidate = trade_date + timedelta(days=1)
-        while not self.is_trading_day(candidate):
+        while not self.is_settlement_day(candidate):
             candidate += timedelta(days=1)
         return candidate
 
@@ -156,7 +191,7 @@ class SettledCashLedger:
     def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 

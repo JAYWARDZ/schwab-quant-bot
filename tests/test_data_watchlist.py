@@ -16,19 +16,19 @@ from schwab_bot.data.watchlist import DailyScanner, ScannerCandidate, WatchlistS
 def test_daily_scanner_filters_price_tiers_and_respects_watchlist_edits(tmp_path: Path):
     raw = [
         {"symbol": "GOOD", "venue": "NASDAQ", "price": 7.10, "volume": 1_200_000, "rvol": 2.3, "bid": 7.09, "ask": 7.11},
-        {"symbol": "PENNY", "venue": "OTC", "price": 2.10, "volume": 900_000, "rvol": 4.5, "bid": 2.08, "ask": 2.12},
+        {"symbol": "PENX", "venue": "OTC", "price": 2.10, "volume": 900_000, "rvol": 4.5, "bid": 2.08, "ask": 2.12},
         {"symbol": "TOOHIGH", "venue": "NYSE", "price": 8.25, "volume": 5_000_000, "rvol": 3.0, "bid": 8.24, "ask": 8.26},
         {"symbol": "ILLIQ", "venue": "NASDAQ", "price": 6.50, "volume": 50_000, "rvol": 1.0, "bid": 6.40, "ask": 6.60},
     ]
     scanner = DailyScanner(BotConfig(), snapshot_provider=lambda: raw)
     candidates = scanner.scan()
     by_sym = {c.symbol: c for c in candidates}
-    assert set(by_sym) == {"GOOD", "PENNY"}
+    assert set(by_sym) == {"GOOD", "PENX"}
     assert by_sym["GOOD"].tier == "PRIMARY_6_8" and by_sym["GOOD"].commission == 0.0
-    assert by_sym["PENNY"].tier == "PENNY_UNDER_6" and by_sym["PENNY"].commission == 6.95
+    assert by_sym["PENX"].tier == "PENNY_UNDER_6" and by_sym["PENX"].commission == 6.95
 
     store = WatchlistStore(tmp_path / "wl.db", max_active=2)
-    store.blacklist("PENNY")
+    store.blacklist("PENX")
     store.add_manual("PINNED", "TXSE", 6.90)
     store.pin("PINNED")
     active = store.apply_scan(candidates)
@@ -619,10 +619,12 @@ def test_polygon_scanner_falls_back_to_grouped_daily_on_not_authorized_and_propa
     assert [c.symbol for c in candidates] == ["GOOD", "PENY"]
     assert candidates[0].tier == "PRIMARY_6_8"
     assert candidates[0].rvol == pytest.approx(2.0)
-    assert candidates[0].commission == 0.0
+    assert candidates[0].venue == "UNKNOWN"
+    assert candidates[0].commission == 6.95
     assert candidates[1].tier == "PENNY_UNDER_6"
     assert candidates[1].rvol == pytest.approx(3.0)
-    assert candidates[1].commission == 0.0
+    assert candidates[1].venue == "UNKNOWN"
+    assert candidates[1].commission == 6.95
 
     # AuthError must NOT be swallowed by the free-tier fallback
     class InvalidKeyPolygonClient:

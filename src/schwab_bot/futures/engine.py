@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 import httpx
 import pandas as pd
 
+from schwab_bot.engine.ledger import UsMarketCalendar
+
 ET_TZ = ZoneInfo("America/New_York")
 DEFAULT_YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart"
 
@@ -177,7 +179,7 @@ def fetch_yahoo_futures_bars(
 ) -> list[FuturesBar]:
     """Fetch free historical intraday bars from Yahoo Finance v8 chart API ($0 cost)."""
     spec = CME_MICRO_SPECS[symbol.strip().upper()]
-    with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+    with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
         resp = client.get(
             f"{DEFAULT_YAHOO_CHART_URL}/{spec.yahoo_symbol}",
             params={"interval": interval, "range": range_str, "includePrePost": "true"},
@@ -345,13 +347,30 @@ def _compute_window_metrics(
     )
 
 
-def _group_rth_days(bars: list[FuturesBar], cfg: FuturesRiskConfig) -> dict[date, list[tuple[datetime, FuturesBar]]]:
+_EARLY_CLOSE_HARD_FLAT_ET = time(12, 55)
+_EARLY_CLOSE_LAST_ENTRY_ET = time(12, 0)
+
+
+def _group_rth_days(
+    bars: list[FuturesBar],
+    cfg: FuturesRiskConfig,
+    calendar: UsMarketCalendar | None = None,
+) -> dict[date, list[tuple[datetime, FuturesBar]]]:
+    cal = calendar or UsMarketCalendar()
     days: dict[date, list[tuple[datetime, FuturesBar]]] = {}
     for b in bars:
         dt_et = b.ts_utc.astimezone(ET_TZ)
+        d_et = dt_et.date()
+        if not cal.is_trading_day(d_et):
+            continue
         t_et = dt_et.time()
-        if cfg.rth_start <= t_et <= cfg.hard_flat_time:
-            days.setdefault(dt_et.date(), []).append((dt_et, b))
+        day_hard_flat = (
+            min(cfg.hard_flat_time, _EARLY_CLOSE_HARD_FLAT_ET)
+            if cal.is_early_close(d_et)
+            else cfg.hard_flat_time
+        )
+        if cfg.rth_start <= t_et <= day_hard_flat:
+            days.setdefault(d_et, []).append((dt_et, b))
     return dict(sorted(days.items()))
 
 
@@ -373,7 +392,8 @@ def run_futures_backtest(
     contracts = max(1, int(cfg.max_contracts))
     slip_pts = spec.slippage_ticks_per_side * spec.tick_size
 
-    rth_days = _group_rth_days(bars, cfg)
+    cal = UsMarketCalendar()
+    rth_days = _group_rth_days(bars, cfg, calendar=cal)
     all_dates = list(rth_days.keys())
     if not all_dates:
         raise RuntimeError(f"No RTH bars found for {sym}")
@@ -461,27 +481,41 @@ def run_futures_backtest(
                 kill_hits_by_date.add(trade_dt)
             pos_side = None
 
+        is_early_close_day = cal.is_early_close(trade_dt)
+        day_hard_flat_time = (
+            min(cfg.hard_flat_time, _EARLY_CLOSE_HARD_FLAT_ET)
+            if is_early_close_day
+            else cfg.hard_flat_time
+        )
+        day_last_entry_time = (
+            min(cfg.last_entry_time, _EARLY_CLOSE_LAST_ENTRY_ET)
+            if is_early_close_day
+            else cfg.last_entry_time
+        )
+        eod_reason = "EOD_FLAT_EARLY_1255" if is_early_close_day else "EOD_FLAT_1555"
+
         for idx, (dt_et, bar) in enumerate(day_bars):
             t_et = dt_et.time()
             bar_min = t_et.hour * 60 + t_et.minute
-            is_last_bar = (idx == len(day_bars) - 1) or (t_et >= cfg.hard_flat_time)
+            is_last_bar = (idx == len(day_bars) - 1) or (t_et >= day_hard_flat_time)
 
-            # 1. Manage existing open position FIRST (worst-case intra-bar: stop checked BEFORE target)
+            # 1. Manage existing open position FIRST (worst-case intra-bar: stop checked BEFORE target;
+            #    account honestly for gaps through resting stops via min(stop, open) / max(stop, open))
             if pos_side is not None:
                 if pos_side == "LONG":
                     if bar.low <= stop_px:
-                        _close_position(stop_px, dt_et, "HARD_STOP")
+                        _close_position(min(stop_px, bar.open), dt_et, "HARD_STOP")
                     elif bar.high >= target_px:
                         _close_position(target_px, dt_et, "TAKE_PROFIT")
                     elif is_last_bar:
-                        _close_position(bar.close, dt_et, "EOD_FLAT_1555")
+                        _close_position(bar.close, dt_et, eod_reason)
                 else:
                     if bar.high >= stop_px:
-                        _close_position(stop_px, dt_et, "HARD_STOP")
+                        _close_position(max(stop_px, bar.open), dt_et, "HARD_STOP")
                     elif bar.low <= target_px:
                         _close_position(target_px, dt_et, "TAKE_PROFIT")
                     elif is_last_bar:
-                        _close_position(bar.close, dt_et, "EOD_FLAT_1555")
+                        _close_position(bar.close, dt_et, eod_reason)
 
             # 2. Update intraday indicators (VWAP, ATR, Opening Range) using current closed bar
             typical = (bar.high + bar.low + bar.close) / 3.0
@@ -514,7 +548,7 @@ def run_futures_backtest(
                 and not day_locked
                 and day_trades < cfg.max_trades_per_day
                 and not is_last_bar
-                and t_et <= cfg.last_entry_time
+                and t_et <= day_last_entry_time
                 and atr > 0.0
                 and idx < len(day_bars) - 1
             ):

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,8 +32,59 @@ class PortfolioRiskLimits:
     max_total_leverage: float = 1.0             # Strict <= 1.0x total cash/collateral discipline
     min_futures_margin_buffer_mult: float = 2.5 # Require >= 2.5x CME maintenance margin in cash
     max_options_net_abs_vanna: float = 250.0    # Portfolio vanna shock ceiling for Wheel safety
-    max_kalshi_event_concentration_pct: float = 0.15  # Max 15% of NAV in any single macro event
-    max_kalshi_total_pct: float = 0.25          # Max 25% of NAV across all binary macro contracts
+    max_kalshi_event_concentration_pct: float = 0.05  # Max 5% of NAV in any single macro event
+    max_kalshi_total_pct: float | None = None   # Default 10% of NAV across all binary macro contracts
+
+    def __post_init__(self) -> None:
+        if self.max_kalshi_total_pct is None:
+            # Default total cap is 10%, preserving backward compatibility when legacy callers
+            # explicitly pass only max_kalshi_event_concentration_pct in (0.10, 0.25].
+            resolved_total = (
+                float(self.max_kalshi_event_concentration_pct)
+                if isinstance(self.max_kalshi_event_concentration_pct, (int, float))
+                and not isinstance(self.max_kalshi_event_concentration_pct, bool)
+                and math.isfinite(self.max_kalshi_event_concentration_pct)
+                and 0.10 < float(self.max_kalshi_event_concentration_pct) <= 0.25
+                else 0.10
+            )
+            object.__setattr__(self, "max_kalshi_total_pct", resolved_total)
+
+        for field_name in (
+            "max_daily_loss_pct",
+            "max_total_leverage",
+            "min_futures_margin_buffer_mult",
+            "max_options_net_abs_vanna",
+            "max_kalshi_event_concentration_pct",
+            "max_kalshi_total_pct",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"{field_name} must be a finite number (got {val!r})")
+
+        if not (0.0 < float(self.max_daily_loss_pct) <= 0.05):
+            raise ValueError(
+                f"max_daily_loss_pct must be in (0.0, 0.05] (got {self.max_daily_loss_pct})"
+            )
+        if not (0.0 < float(self.max_total_leverage) <= 1.0):
+            raise ValueError(
+                f"max_total_leverage must be in (0.0, 1.0] (got {self.max_total_leverage})"
+            )
+        if float(self.min_futures_margin_buffer_mult) < 2.0:
+            raise ValueError(
+                f"min_futures_margin_buffer_mult must be >= 2.0 (got {self.min_futures_margin_buffer_mult})"
+            )
+        if float(self.max_options_net_abs_vanna) < 0.0:
+            raise ValueError(
+                f"max_options_net_abs_vanna must be >= 0.0 (got {self.max_options_net_abs_vanna})"
+            )
+        total_pct = float(self.max_kalshi_total_pct)  # type: ignore[arg-type]
+        event_pct = float(self.max_kalshi_event_concentration_pct)
+        if not (0.0 < total_pct <= 0.25):
+            raise ValueError(f"max_kalshi_total_pct must be in (0.0, 0.25] (got {total_pct})")
+        if not (0.0 < event_pct <= total_pct):
+            raise ValueError(
+                f"max_kalshi_event_concentration_pct ({event_pct}) must be in (0.0, max_kalshi_total_pct={total_pct}]"
+            )
 
 
 @dataclass(frozen=True)
@@ -72,25 +125,86 @@ class GlobalKillSwitch:
         self.flag_path = Path(flag_path)
 
     def is_tripped(self) -> bool:
-        return self.flag_path.exists()
+        if not self.flag_path.exists():
+            return False
+        try:
+            data = json.loads(self.flag_path.read_text(encoding="utf-8"))
+        except Exception:
+            # Fail closed on unreadable or corrupt kill-switch state
+            return True
+        if not isinstance(data, dict):
+            return True
+        if data.get("active") is True or data.get("tripped") is True:
+            return True
+        if (
+            ("active" in data or "tripped" in data)
+            and data.get("active", False) is False
+            and data.get("tripped", False) is False
+        ):
+            return False
+        # Existing kill-switch file with ambiguous/missing flags fails closed
+        return True
 
     def read_state(self) -> dict[str, Any] | None:
         if not self.flag_path.exists():
             return None
         try:
-            return json.loads(self.flag_path.read_text(encoding="utf-8"))
+            data = json.loads(self.flag_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return {
+                    "active": True,
+                    "tripped": True,
+                    "reason": "corrupt_kill_switch_file_fail_closed",
+                }
+            if "active" not in data and "tripped" not in data:
+                return {
+                    **data,
+                    "active": True,
+                    "tripped": True,
+                    "reason": data.get("reason") or "ambiguous_kill_switch_file_fail_closed",
+                }
+            return data
         except Exception:
-            return {"tripped": True, "reason": "corrupt_kill_switch_file_fail_closed"}
+            return {
+                "active": True,
+                "tripped": True,
+                "reason": "corrupt_kill_switch_file_fail_closed",
+            }
 
     def trip(self, reason: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
         self.flag_path.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = datetime.now(timezone.utc).isoformat()
         payload = {
+            "active": True,
             "tripped": True,
             "reason": reason,
-            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "ts_utc": now_iso,
+            "triggered_at": now_iso,
             "details": details or {},
         }
-        self.flag_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        serialized = json.dumps(payload, indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.flag_path.parent,
+                prefix=f".{self.flag_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.flag_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
         return payload
 
     def reset(self) -> None:

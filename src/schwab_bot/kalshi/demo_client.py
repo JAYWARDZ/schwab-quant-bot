@@ -146,9 +146,9 @@ class KalshiDemoRestClient:
         full_path = f"{self._base_path}{ep}"
         headers = build_kalshi_auth_headers(self.api_key_id, self._private_key_pem, method, full_path)
         url = f"{self.base_url}{ep}"
-        with httpx.Client(timeout=self.timeout_sec, follow_redirects=True) as client:
+        with httpx.Client(timeout=self.timeout_sec, follow_redirects=False) as client:
             resp = client.request(method.upper(), url, params=params, json=json_body, headers=headers)
-            if resp.is_error:
+            if resp.is_error or (300 <= resp.status_code < 400):
                 detail = resp.text.strip()[:300]
                 raise httpx.HTTPStatusError(
                     f"Kalshi HTTP {resp.status_code} for {method.upper()} {ep}: {detail}",
@@ -198,17 +198,22 @@ class KalshiDemoRestClient:
         *,
         post_only: bool = True,
         client_order_id: str | None = None,
+        expiration_ts: int | None = None,
     ) -> dict[str, Any]:
         """Submit a strictly passive V2 single-book LIMIT order (`post_only=True`).
 
         Uses Kalshi's V2 `/portfolio/events/orders` endpoint:
         - BUY YES at ``p`` cents -> ``side="bid"``, ``price=f"{p/100:.4f}"``
         - BUY NO  at ``p`` cents -> ``side="ask"``, ``price=f"{(100-p)/100:.4f}"``
+        - Optional ``expiration_ts`` (Unix epoch seconds) enforces exchange-side TTL so
+          stale passive quotes auto-expire if the client disconnects.
         """
         if count <= 0:
             raise ValueError("count must be positive")
         if not (1 <= int(price_cents) <= 99):
             raise ValueError(f"price_cents must be in [1, 99] (got {price_cents})")
+        if expiration_ts is not None and int(expiration_ts) <= 0:
+            raise ValueError(f"expiration_ts must be positive Unix epoch seconds (got {expiration_ts})")
         if side == "yes":
             book_side = "bid"
             price_dollars = f"{int(price_cents) / 100.0:.4f}"
@@ -229,6 +234,8 @@ class KalshiDemoRestClient:
         }
         if client_order_id:
             body["client_order_id"] = client_order_id
+        if expiration_ts is not None:
+            body["expiration_ts"] = int(expiration_ts)
         return self._request("POST", "/portfolio/events/orders", json_body=body)
 
     def cancel_order(self, order_id: str, *, market_ticker: str | None = None) -> dict[str, Any]:

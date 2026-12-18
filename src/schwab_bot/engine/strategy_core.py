@@ -25,6 +25,7 @@ from schwab_bot.engine.execution_port import (
     LatencyEventRecord,
     OpenOrderView,
 )
+from schwab_bot.engine.ledger import UsMarketCalendar
 from schwab_bot.engine.risk_guard import OrderIntent, RiskGuard
 from schwab_bot.engine.ticks import (
     TICKS_PER_DOLLAR,
@@ -47,6 +48,7 @@ from schwab_bot.session import SessionMode, SessionPolicy
 from schwab_bot.engine.signals import BarEvent, BarSignal, QuoteEvent, SignalEngine
 
 _ET_TZ = ZoneInfo("America/New_York")
+_EXTENDED_EARLY_CLOSE_CUTOFF_SEC = 16 * 3600 + 55 * 60  # 16:55 ET (5m before 17:00 ET half-day close)
 
 
 def _is_valid_quote(quote: QuoteSnapshot | None) -> bool:
@@ -107,6 +109,7 @@ class StrategyCore:
         self.signal_engine = signal_engine
         self.port = execution_port
         self.risk_guard = risk_guard
+        self._fallback_calendar = UsMarketCalendar()
         self.explanation_store = explanation_store
         self.trailing_stop = bool(trailing_stop)
         self.max_exit_reprices = max(0, int(max_exit_reprices))
@@ -206,14 +209,7 @@ class StrategyCore:
         self._last_indicators = indicators
 
         et_dt = bar_ts_utc.astimezone(_ET_TZ)
-        early_close_flatten = (
-            self.session_policy.mode == SessionMode.REGULAR_ONLY
-            and self.risk_guard.ledger.calendar.is_early_close(et_dt.date())
-            and bar.et_seconds_from_midnight >= (12 * 3600 + 55 * 60)
-        )
-        if early_close_flatten or self.session_policy.should_flatten(
-            bar.et_seconds_from_midnight, bar.et_weekday
-        ):
+        if self._should_flatten_now(et_dt, bar.et_seconds_from_midnight):
             self._enforce_eod_flat(quote, bar_ts_utc, et_dt, indicators, quote_recv_ns)
             return
 
@@ -495,7 +491,7 @@ class StrategyCore:
         open_qty = self._open_position_qty()
         et_dt = ts_utc.astimezone(_ET_TZ)
         et_sec = et_dt.hour * 3600 + et_dt.minute * 60 + et_dt.second
-        if self.session_policy.should_flatten(et_sec, et_dt.weekday()):
+        if self._should_flatten_now(et_dt, et_sec):
             self._enforce_eod_flat(quote, ts_utc, et_dt, self._last_indicators, recv_ns)
             return True
 
@@ -1091,14 +1087,46 @@ class StrategyCore:
             and not self._has_open_orders()
         )
 
+    def _calendar(self) -> UsMarketCalendar:
+        if self.risk_guard is not None:
+            return self.risk_guard.ledger.calendar
+        return self._fallback_calendar
+
+    def _should_flatten_now(self, et_dt: datetime, et_sec: int) -> bool:
+        cal = self._calendar()
+        if cal.is_early_close(et_dt.date()):
+            if (
+                self.session_policy.mode == SessionMode.REGULAR_ONLY
+                and et_sec >= (cal.market_close_seconds_et(et_dt.date()) - 300)
+            ):
+                return True
+            if (
+                self.session_policy.mode == SessionMode.EXTENDED_HOURS
+                and et_sec >= _EXTENDED_EARLY_CLOSE_CUTOFF_SEC
+            ):
+                return True
+        return self.session_policy.should_flatten(et_sec, et_dt.weekday())
+
     def _is_entry_window(self, ts_utc: datetime) -> bool:
         et_dt = ts_utc.astimezone(_ET_TZ)
+        cal = self._calendar()
         is_trading_day = (
-            self.risk_guard.ledger.calendar.is_trading_day(et_dt.date())
+            cal.is_trading_day(et_dt.date())
             if self.risk_guard is not None
             else et_dt.weekday() < 5
         )
         et_sec = et_dt.hour * 3600 + et_dt.minute * 60 + et_dt.second
+        if cal.is_early_close(et_dt.date()):
+            if (
+                self.session_policy.mode == SessionMode.REGULAR_ONLY
+                and et_sec >= (cal.market_close_seconds_et(et_dt.date()) - 300)
+            ):
+                return False
+            if (
+                self.session_policy.mode == SessionMode.EXTENDED_HOURS
+                and et_sec >= _EXTENDED_EARLY_CLOSE_CUTOFF_SEC
+            ):
+                return False
         return self.session_policy.is_entry_allowed(
             et_sec=et_sec,
             et_weekday=et_dt.weekday(),

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
+import threading
 import time as py_time
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel
 
@@ -64,6 +68,61 @@ def _is_retryable_broker_error(exc: Exception) -> bool:
     if isinstance(status_code, int) and status_code in _RETRYABLE_HTTP_CODES:
         return True
     return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+def _is_uncertain_place_error(exc: Exception) -> bool:
+    """Return True when place_order failed with an ambiguous outcome (order may have landed)."""
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if isinstance(status_code, int):
+        if status_code in _RETRYABLE_HTTP_CODES or status_code == 408:
+            return True
+        if 400 <= status_code < 500:
+            return False
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "timeout",
+            "timed out",
+            "gateway",
+            "connection",
+            "reset",
+            "broken pipe",
+            "missing orderid",
+            "location header",
+            "500",
+            "502",
+            "503",
+            "504",
+            "429",
+        )
+    )
+
+
+_HALTED_SECURITY_STATUSES = frozenset(
+    {"HALTED", "HALT", "H", "SUSPENDED", "LUDP", "T1", "T2", "M", "MWCB"}
+)
+
+
+def _is_halted_security_status(raw_status: Any) -> bool:
+    if raw_status is None:
+        return False
+    cleaned = str(raw_status).strip().upper()
+    if not cleaned or cleaned in ("NORMAL", "CLOSED", "UNKNOWN", "ACTIVE"):
+        return False
+    return (
+        cleaned in _HALTED_SECURITY_STATUSES
+        or cleaned.startswith("HALT")
+        or cleaned.startswith("SUSPEND")
+        or "HALT" in cleaned
+    )
+
+
+class UnexpectedShortPositionError(RuntimeError):
+    """Raised when a negative (short) position is detected in a long-only account."""
 _OPEN_ORDER_STATUSES = frozenset(
     {
         "AWAITING_PARENT_ORDER",
@@ -88,30 +147,54 @@ class SchwabRateLimitError(RuntimeError):
 
 
 class TokenBucketLimiter:
-    """Monotonic token-bucket rate limiter enforcing Schwab's per-minute request cap."""
+    """Thread-safe monotonic token-bucket rate limiter enforcing Schwab's per-minute request cap.
 
-    def __init__(self, max_per_minute: int = 100) -> None:
+    Supports an optional reserved priority lane (`priority=True`) so protective calls
+    (`CANCEL`, `SELL`, and `cancel_all_and_flatten`) cannot be starved by normal traffic.
+    """
+
+    def __init__(
+        self,
+        max_per_minute: int = 100,
+        *,
+        priority_reserve_ratio: float = 0.0,
+    ) -> None:
         if max_per_minute < 1:
             raise ValueError("max_per_minute must be at least 1")
+        if not (0.0 <= priority_reserve_ratio < 1.0):
+            raise ValueError("priority_reserve_ratio must be in [0.0, 1.0)")
         self.capacity = int(max_per_minute)
+        self.priority_reserve_ratio = float(priority_reserve_ratio)
+        self.priority_reserve = int(self.capacity * self.priority_reserve_ratio)
         self._tokens = float(max_per_minute)
         self._refill_per_sec = float(max_per_minute) / 60.0
         self._last_monotonic: float | None = None
+        self._lock = threading.Lock()
 
-    def acquire(self, now_monotonic: float | None = None) -> bool:
+    def acquire(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        priority: bool = False,
+    ) -> bool:
         """Consume one request token if available, refilling smoothly from elapsed monotonic time."""
-        now = py_time.monotonic() if now_monotonic is None else float(now_monotonic)
-        if self._last_monotonic is None:
-            self._last_monotonic = now
-        elif now > self._last_monotonic:
-            elapsed = now - self._last_monotonic
-            self._tokens = min(float(self.capacity), self._tokens + elapsed * self._refill_per_sec)
-            self._last_monotonic = now
+        with self._lock:
+            now = py_time.monotonic() if now_monotonic is None else float(now_monotonic)
+            if self._last_monotonic is None:
+                self._last_monotonic = now
+            elif now > self._last_monotonic:
+                elapsed = now - self._last_monotonic
+                self._tokens = min(
+                    float(self.capacity),
+                    self._tokens + elapsed * self._refill_per_sec,
+                )
+                self._last_monotonic = now
 
-        if self._tokens >= 1.0 - 1e-12:
-            self._tokens = max(0.0, self._tokens - 1.0)
-            return True
-        return False
+            min_required = 1.0 if priority else float(self.priority_reserve) + 1.0
+            if self._tokens >= min_required - 1e-12:
+                self._tokens = max(0.0, self._tokens - 1.0)
+                return True
+            return False
 
 
 class SchwabTokenStatus(BaseModel):
@@ -282,18 +365,46 @@ _EXCHANGE_CODE_MAP: dict[str, str] = {
     "Q": "NASDAQ",
     "NASD": "NASDAQ",
     "NASDAQ": "NASDAQ",
+    "XNAS": "NASDAQ",
+    "B": "NASDAQ",  # Nasdaq BX
+    "XBOS": "NASDAQ",
+    "X": "NASDAQ",  # Nasdaq PSX
+    "XPSX": "NASDAQ",
     "N": "NYSE",
     "NYSE": "NYSE",
+    "XNYS": "NYSE",
+    "C": "NYSE",  # NYSE National
+    "XCIS": "NYSE",
+    "M": "NYSE",  # NYSE Chicago
+    "XCHI": "NYSE",
     "P": "ARCA",
     "ARCX": "ARCA",
     "ARCA": "ARCA",
     "A": "AMEX",
     "ASE": "AMEX",
+    "XASE": "AMEX",
     "AMEX": "AMEX",
-    "Z": "BATS",
+    "Z": "BATS",  # Cboe BZX
     "BATS": "BATS",
-    "V": "IEX",
+    "BZX": "BATS",
+    "W": "BATS",  # Cboe Stock Exchange
+    "Y": "BYX",  # Cboe BYX
+    "BATY": "BYX",
+    "BYX": "BYX",
+    "J": "EDGA",  # Cboe EDGA
+    "EDGA": "EDGA",
+    "K": "EDGX",  # Cboe EDGX
+    "EDGX": "EDGX",
+    "H": "BATS",  # MIAX Pearl Equities (US national securities exchange)
+    "EPRL": "BATS",
+    "MIAX": "BATS",
+    "V": "IEX",  # Investors Exchange
     "IEX": "IEX",
+    "IEXG": "IEX",
+    "L": "IEX",  # Long-Term Stock Exchange (US national securities exchange)
+    "LTSE": "IEX",
+    "MEMX": "MEMX",
+    "TXSE": "TXSE",  # Texas Stock Exchange
     "U": "OTC",
     "OTCM": "OTC",
     "OTC": "OTC",
@@ -565,6 +676,25 @@ class SchwabPyClientBridge:
         if not isinstance(quote_block, Mapping):
             raise ValueError(f"Malformed quote payload for {sym}")
 
+        sec_status = (
+            quote_block.get("securityStatus")
+            if quote_block.get("securityStatus") is not None
+            else (
+                entry.get("securityStatus")
+                if entry.get("securityStatus") is not None
+                else (ref_block.get("securityStatus") if isinstance(ref_block, Mapping) else None)
+            )
+        )
+        is_halted_flag = bool(
+            quote_block.get("isHalted")
+            or entry.get("isHalted")
+            or (ref_block.get("isHalted") if isinstance(ref_block, Mapping) else False)
+        )
+        if is_halted_flag or _is_halted_security_status(sec_status):
+            raise ValueError(
+                f"Security {sym} is halted (securityStatus={sec_status!r})"
+            )
+
         raw_bid = quote_block.get("bidPrice") if quote_block.get("bidPrice") is not None else quote_block.get("bid")
         raw_ask = quote_block.get("askPrice") if quote_block.get("askPrice") is not None else quote_block.get("ask")
         bid = float(raw_bid or 0.0)
@@ -573,8 +703,18 @@ class SchwabPyClientBridge:
             raise ValueError(
                 f"Invalid or missing live L1 quote for {sym}: bid={bid}, ask={ask}"
             )
-        bid_size = max(1, int(quote_block.get("bidSize") or quote_block.get("bid_size") or 100))
-        ask_size = max(1, int(quote_block.get("askSize") or quote_block.get("ask_size") or 100))
+        raw_bsz = (
+            quote_block.get("bidSize")
+            if quote_block.get("bidSize") is not None
+            else quote_block.get("bid_size")
+        )
+        raw_asz = (
+            quote_block.get("askSize")
+            if quote_block.get("askSize") is not None
+            else quote_block.get("ask_size")
+        )
+        bid_size = max(0, int(raw_bsz)) if raw_bsz is not None else 100
+        ask_size = max(0, int(raw_asz)) if raw_asz is not None else 100
 
         raw_venue = None
         if isinstance(ref_block, Mapping):
@@ -591,10 +731,15 @@ class SchwabPyClientBridge:
             parsed = float(raw_ts)
             if math.isfinite(parsed) and parsed > 0.0:
                 ts_val = parsed / 1000.0 if parsed > 1e12 else parsed
+        timestamp_missing = False
         if ts_val is not None:
             ts_utc = datetime.fromtimestamp(ts_val, tz=timezone.utc)
         else:
-            ts_utc = datetime.now(timezone.utc)
+            # Never forge a fresh "now" timestamp when broker omits/zeros quoteTime:
+            # mark stale (-60s) and timestamp_missing=True so new BUY entries fail closed
+            # while emergency kill-switch flattens still settle T+1 from today (not 1970).
+            ts_utc = datetime.now(timezone.utc) - timedelta(seconds=60)
+            timestamp_missing = True
 
         return QuoteSnapshot(
             symbol=sym,
@@ -604,6 +749,7 @@ class SchwabPyClientBridge:
             bid_size=bid_size,
             ask_size=ask_size,
             ts_utc=ts_utc,
+            timestamp_missing=timestamp_missing,
         )
 
 
@@ -742,6 +888,7 @@ class SchwabLiveAdapter:
         token_path: Path | str | None = None,
         for_kill_switch: bool = False,
         managed_by_core: bool = False,
+        exit_poll_dwell_sec: float | None = None,
     ) -> None:
         if config.stage != TradingStage.LIVE:
             raise LiveStageLockedError(
@@ -761,15 +908,24 @@ class SchwabLiveAdapter:
         self.managed_by_core = bool(managed_by_core)
         self._emergency_flattening: bool = False
         self._last_reconciled_stop_fill: dict[str, Any] | None = None
+        self._reconciled_stop_fills: list[dict[str, Any]] = []
         self.explanation_store = explanation_store
         self.token_path = Path(token_path) if token_path is not None else None
-        self.rate_limiter = TokenBucketLimiter(config.schwab_max_req_per_min)
+        self.rate_limiter = TokenBucketLimiter(
+            config.schwab_max_req_per_min,
+            priority_reserve_ratio=0.25,
+        )
+        if exit_poll_dwell_sec is not None:
+            self.exit_poll_dwell_sec = max(0.0, float(exit_poll_dwell_sec))
+        else:
+            self.exit_poll_dwell_sec = 0.25 if isinstance(client, SchwabPyClientBridge) else 0.0
 
         self.orders: dict[str, dict[str, Any]] = {}
         self.latency_records: list[LatencyRecord] = []
         self._working_orders: dict[str, dict[str, Any]] = {}
         self._active_disaster_stops: dict[str, str] = {}
         self._reserved_orders: dict[str, str] = {}
+        self._uncertain_orders: dict[str, dict[str, Any]] = {}
         self._client_to_broker_id: dict[str, str] = {}
         self._order_filled_qty: dict[str, int] = {}
         self._positions: dict[str, int] = {}
@@ -779,12 +935,21 @@ class SchwabLiveAdapter:
         self._last_balances: dict[str, float] | None = None
         self._last_equity: float | None = None
         self._last_open_long_mv: float = 0.0
+        self.unexpected_short_position_detected: bool = False
+        self.unexpected_short_positions: dict[str, int] = {}
 
-    def _call_client(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+    def _call_client(
+        self,
+        method_name: str,
+        *args: Any,
+        _priority: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        is_priority = bool(_priority or self._emergency_flattening or method_name == "cancel_order")
         max_attempts = 3 if method_name in _IDEMPOTENT_READ_METHODS else 1
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
-            if not self.rate_limiter.acquire():
+            if not self.rate_limiter.acquire(priority=is_priority):
                 raise SchwabRateLimitError(
                     f"Schwab API rate limit exceeded ({self.config.schwab_max_req_per_min} req/min)"
                 )
@@ -801,12 +966,31 @@ class SchwabLiveAdapter:
 
     def _sync_positions_from_broker(self, positions: list[dict[str, Any]]) -> float:
         new_positions: dict[str, int] = {}
+        detected_shorts: dict[str, int] = {}
         total_mv = 0.0
         for pos in positions:
             sym = str(pos.get("symbol") or "").strip().upper()
-            raw_qty = pos.get("qty") if pos.get("qty") is not None else pos.get("longQuantity")
-            qty = int(round(float(raw_qty or 0)))
-            if not sym or qty <= 0:
+            if not sym:
+                continue
+            short_q = int(round(float(pos.get("shortQuantity") or 0)))
+            if pos.get("qty") is not None:
+                qty = int(round(float(pos.get("qty") or 0)))
+            else:
+                long_q = int(round(float(pos.get("longQuantity") or 0)))
+                qty = long_q - short_q
+
+            if qty < 0 or short_q > 0:
+                short_val = qty if qty < 0 else -short_q
+                detected_shorts[sym] = short_val
+                logger.critical(
+                    "UNEXPECTED SHORT POSITION DETECTED in long-only account: %s qty=%d (raw=%r)",
+                    sym,
+                    short_val,
+                    pos,
+                )
+                continue
+
+            if qty == 0:
                 continue
             new_positions[sym] = new_positions.get(sym, 0) + qty
             raw_venue = pos.get("venue")
@@ -828,7 +1012,44 @@ class SchwabLiveAdapter:
                 self._position_avg_prices.pop(stale_sym, None)
                 self._position_venues.pop(stale_sym, None)
         self._last_open_long_mv = float(total_mv)
+
+        if detected_shorts:
+            self.unexpected_short_position_detected = True
+            self.unexpected_short_positions.update(detected_shorts)
+            if not self._emergency_flattening:
+                raise UnexpectedShortPositionError(
+                    f"Unexpected short position(s) detected in long-only account: {detected_shorts}"
+                )
         return float(total_mv)
+
+    def _enqueue_reconciled_stop_fill(self, stop_fill: dict[str, Any]) -> None:
+        rec_copy = dict(stop_fill)
+        key = (str(rec_copy.get("stop_id") or ""), int(rec_copy.get("sold_qty") or 0))
+        if not any(
+            (str(x.get("stop_id") or ""), int(x.get("sold_qty") or 0)) == key
+            for x in self._reconciled_stop_fills
+        ):
+            self._reconciled_stop_fills.append(rec_copy)
+        self._last_reconciled_stop_fill = rec_copy
+
+    def pop_reconciled_stop_fills(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        if symbol is None:
+            out = list(self._reconciled_stop_fills)
+            self._reconciled_stop_fills.clear()
+            self._last_reconciled_stop_fill = None
+            return out
+        sym = symbol.strip().upper()
+        matched: list[dict[str, Any]] = []
+        remaining: list[dict[str, Any]] = []
+        for item in self._reconciled_stop_fills:
+            item_sym = str(item.get("symbol") or "").strip().upper()
+            if not item_sym or item_sym == sym:
+                matched.append(item)
+            else:
+                remaining.append(item)
+        self._reconciled_stop_fills = remaining
+        self._last_reconciled_stop_fill = remaining[-1] if remaining else None
+        return matched
 
     def _cancel_active_disaster_stop(
         self,
@@ -838,70 +1059,24 @@ class SchwabLiveAdapter:
         prior_stop_id = self._active_disaster_stops.get(symbol)
         if prior_stop_id is None:
             return None
-        try:
-            self.cancel_order(prior_stop_id)
-            self._active_disaster_stops.pop(symbol, None)
-            return {
-                "stop_id": prior_stop_id,
-                "canceled": True,
-                "reconciled": False,
-                "sold_qty": 0,
-                "fill_price": 0.0,
-                "open_qty": self._positions.get(symbol, 0),
-            }
-        except Exception:
-            has_get_order = callable(getattr(self.client, "get_order", None))
-            stop_rec = self.orders.get(prior_stop_id)
-            prev_local_qty = self._positions.get(symbol, 0)
-            prev_filled = self._order_filled_qty.get(prior_stop_id, 0)
-            fallback_px = float(
-                (stop_rec or {}).get("limit_price")
-                or (stop_rec or {}).get("stop_price")
-                or self._position_avg_prices.get(symbol)
-                or 0.0
-            )
+        has_get_order = callable(getattr(self.client, "get_order", None))
+        stop_rec = self.orders.get(prior_stop_id)
+        prev_local_qty = self._positions.get(symbol, 0)
+        prev_filled = self._order_filled_qty.get(prior_stop_id, 0)
+        fallback_px = float(
+            (stop_rec or {}).get("limit_price")
+            or (stop_rec or {}).get("stop_price")
+            or self._position_avg_prices.get(symbol)
+            or 0.0
+        )
 
-            if has_get_order:
-                stop_info = self._call_client("get_order", prior_stop_id)
-                raw_status = str(stop_info.get("status") or "").upper()
-                stop_filled = int(stop_info.get("filled_qty") or 0)
-                if raw_status in _OPEN_ORDER_STATUSES and stop_filled == 0:
-                    raise
-                stop_status = raw_status or "FILLED"
-                if stop_filled > 0:
-                    sold_total = stop_filled
-                elif raw_status == "FILLED":
-                    sold_total = int((stop_rec or {}).get("quantity") or prev_local_qty)
-                else:
-                    sold_total = 0
-                delta_sold = max(0, sold_total - prev_filled)
-                raw_px = stop_info.get("avg_fill_price")
-                stop_px = float(raw_px if raw_px is not None else fallback_px)
-                positions = self._call_client("get_positions")
-            else:
-                if not allow_position_fallback:
-                    raise
-                positions = self._call_client("get_positions")
-                broker_qty = sum(
-                    int(
-                        round(
-                            float(
-                                (p.get("qty") if p.get("qty") is not None else p.get("longQuantity"))
-                                or 0
-                            )
-                        )
-                    )
-                    for p in positions
-                    if str(p.get("symbol") or "").strip().upper() == symbol
-                )
-                if (prev_local_qty > 0 and broker_qty >= prev_local_qty) or (
-                    prev_local_qty == 0 and broker_qty > 0
-                ):
-                    raise
-                stop_status = "FILLED" if broker_qty == 0 else "CANCELED"
-                delta_sold = max(0, prev_local_qty - broker_qty)
-                stop_px = fallback_px
-
+        def _reconcile_stop_fill_result(
+            *,
+            stop_status: str,
+            delta_sold: int,
+            stop_px: float,
+            positions: list[dict[str, Any]] | None,
+        ) -> dict[str, Any]:
             self._active_disaster_stops.pop(symbol, None)
             self._working_orders.pop(prior_stop_id, None)
             if stop_rec is not None:
@@ -922,16 +1097,148 @@ class SchwabLiveAdapter:
                     fill_price=stop_px,
                     trade_date=datetime.now(timezone.utc).astimezone(_ET_TZ).date(),
                 )
-            self._sync_positions_from_broker(positions)
+            if positions is not None:
+                self._sync_positions_from_broker(positions)
             self._maybe_release_symbol_lock(symbol)
-            return {
+            result = {
                 "stop_id": prior_stop_id,
+                "symbol": symbol,
                 "canceled": False,
                 "reconciled": True,
                 "sold_qty": delta_sold,
                 "fill_price": stop_px,
                 "open_qty": self._positions.get(symbol, 0),
             }
+            if delta_sold > 0:
+                self._enqueue_reconciled_stop_fill(result)
+            return result
+
+        try:
+            self.cancel_order(prior_stop_id)
+            if has_get_order:
+                post_status = ""
+                post_filled = prev_filled
+                stop_px = fallback_px
+                is_live_bridge = isinstance(self.client, SchwabPyClientBridge)
+                for poll_idx in range(3):
+                    stop_info = self._call_client("get_order", prior_stop_id, _priority=True)
+                    post_status = str(stop_info.get("status") or "").upper()
+                    raw_sf = (
+                        stop_info.get("filled_qty")
+                        if stop_info.get("filled_qty") is not None
+                        else stop_info.get("filled_quantity")
+                    )
+                    if raw_sf is not None:
+                        post_filled = max(post_filled, int(float(raw_sf)))
+                    elif post_status == "FILLED":
+                        post_filled = max(
+                            post_filled,
+                            int((stop_rec or {}).get("quantity") or prev_local_qty),
+                        )
+                    if stop_info.get("avg_fill_price") is not None:
+                        stop_px = float(stop_info["avg_fill_price"])
+
+                    if post_status == "FILLED" or post_filled > prev_filled:
+                        break
+                    if post_status in ("CANCELED", "EXPIRED", "REJECTED"):
+                        break
+                    # Keep polling while PENDING_CANCEL (or still open on live SchwabPyClientBridge)
+                    if post_status == "PENDING_CANCEL" or (
+                        is_live_bridge and post_status in _OPEN_ORDER_STATUSES
+                    ):
+                        if poll_idx < 2:
+                            py_time.sleep(0.05)
+                        continue
+                    break
+
+                delta_sold = max(0, post_filled - prev_filled)
+                if post_status == "FILLED" or delta_sold > 0:
+                    positions_now = (
+                        self._call_client("get_positions", _priority=True)
+                        if callable(getattr(self.client, "get_positions", None))
+                        else None
+                    )
+                    return _reconcile_stop_fill_result(
+                        stop_status=post_status or "FILLED",
+                        delta_sold=delta_sold,
+                        stop_px=stop_px,
+                        positions=positions_now,
+                    )
+                if post_status == "PENDING_CANCEL" or (
+                    is_live_bridge and post_status in _OPEN_ORDER_STATUSES
+                ):
+                    self._active_disaster_stops[symbol] = prior_stop_id
+                    if stop_rec is not None:
+                        stop_rec["status"] = post_status
+                        self._working_orders[prior_stop_id] = stop_rec
+                    raise RuntimeError(
+                        f"Disaster stop {prior_stop_id} cancel for {symbol} not confirmed "
+                        f"(status={post_status}); refusing to proceed with duplicate sell."
+                    )
+
+            self._active_disaster_stops.pop(symbol, None)
+            return {
+                "stop_id": prior_stop_id,
+                "symbol": symbol,
+                "canceled": True,
+                "reconciled": False,
+                "sold_qty": 0,
+                "fill_price": 0.0,
+                "open_qty": self._positions.get(symbol, 0),
+            }
+        except Exception:
+            if has_get_order:
+                stop_info = self._call_client("get_order", prior_stop_id, _priority=True)
+                raw_status = str(stop_info.get("status") or "").upper()
+                raw_sf = (
+                    stop_info.get("filled_qty")
+                    if stop_info.get("filled_qty") is not None
+                    else stop_info.get("filled_quantity")
+                )
+                stop_filled = int(float(raw_sf or 0))
+                if (raw_status in _OPEN_ORDER_STATUSES or raw_status == "PENDING_CANCEL") and stop_filled == 0:
+                    raise
+                stop_status = raw_status or "FILLED"
+                if stop_filled > 0:
+                    sold_total = stop_filled
+                elif raw_status == "FILLED":
+                    sold_total = int((stop_rec or {}).get("quantity") or prev_local_qty)
+                else:
+                    sold_total = 0
+                delta_sold = max(0, sold_total - prev_filled)
+                raw_px = stop_info.get("avg_fill_price")
+                stop_px = float(raw_px if raw_px is not None else fallback_px)
+                positions = self._call_client("get_positions", _priority=True)
+            else:
+                if not allow_position_fallback:
+                    raise
+                positions = self._call_client("get_positions", _priority=True)
+                broker_qty = sum(
+                    int(
+                        round(
+                            float(
+                                (p.get("qty") if p.get("qty") is not None else p.get("longQuantity"))
+                                or 0
+                            )
+                        )
+                    )
+                    for p in positions
+                    if str(p.get("symbol") or "").strip().upper() == symbol
+                )
+                if (prev_local_qty > 0 and broker_qty >= prev_local_qty) or (
+                    prev_local_qty == 0 and broker_qty > 0
+                ):
+                    raise
+                stop_status = "FILLED" if broker_qty == 0 else "CANCELED"
+                delta_sold = max(0, prev_local_qty - broker_qty)
+                stop_px = fallback_px
+
+            return _reconcile_stop_fill_result(
+                stop_status=stop_status,
+                delta_sold=delta_sold,
+                stop_px=stop_px,
+                positions=positions,
+            )
 
     def _apply_sell_fill_tracking(
         self,
@@ -1064,7 +1371,74 @@ class SchwabLiveAdapter:
                         self.ledger.on_buy_cancel(client_order_id)
             for sym, stop_oid in list(self._active_disaster_stops.items()):
                 if stop_oid not in open_ids:
-                    del self._active_disaster_stops[sym]
+                    still_open = False
+                    if has_get_order:
+                        try:
+                            stop_info = self._call_client("get_order", stop_oid, _priority=True)
+                            stop_st = str(stop_info.get("status") or "").upper()
+                            raw_sf = (
+                                stop_info.get("filled_qty")
+                                if stop_info.get("filled_qty") is not None
+                                else stop_info.get("filled_quantity")
+                            )
+                            stop_rec = self.orders.get(stop_oid) or {}
+                            if raw_sf is not None:
+                                stop_filled = int(float(raw_sf))
+                            elif stop_st == "FILLED":
+                                stop_filled = int(
+                                    stop_rec.get("quantity") or self._positions.get(sym, 0)
+                                )
+                            else:
+                                stop_filled = 0
+                            prev_sf = self._order_filled_qty.get(stop_oid, 0)
+                            delta_sold = max(0, stop_filled - prev_sf)
+                            if delta_sold > 0:
+                                stop_px = float(
+                                    stop_info.get("avg_fill_price")
+                                    or stop_rec.get("limit_price")
+                                    or stop_rec.get("stop_price")
+                                    or self._position_avg_prices.get(sym)
+                                    or 0.0
+                                )
+                                stop_venue = str(
+                                    stop_rec.get("venue")
+                                    or self._position_venues.get(sym)
+                                    or "UNKNOWN"
+                                )
+                                self._order_filled_qty[stop_oid] = prev_sf + delta_sold
+                                self._apply_sell_fill_tracking(
+                                    order_id=stop_oid,
+                                    symbol=sym,
+                                    venue=stop_venue,
+                                    sold_qty=delta_sold,
+                                    fill_price=stop_px,
+                                    trade_date=as_of,
+                                )
+                                self._enqueue_reconciled_stop_fill(
+                                    {
+                                        "stop_id": stop_oid,
+                                        "symbol": sym,
+                                        "canceled": False,
+                                        "reconciled": True,
+                                        "sold_qty": delta_sold,
+                                        "fill_price": stop_px,
+                                        "open_qty": self._positions.get(sym, 0),
+                                    }
+                                )
+                            if stop_oid in self.orders and stop_st:
+                                self.orders[stop_oid]["status"] = stop_st
+                            if stop_st in _OPEN_ORDER_STATUSES:
+                                still_open = True
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to verify vanished disaster stop %s for %s during reconcile: %s",
+                                stop_oid,
+                                sym,
+                                exc,
+                            )
+                    if not still_open:
+                        del self._active_disaster_stops[sym]
+                        self._working_orders.pop(stop_oid, None)
 
         if self._positions or self._symbol_strategies or self._working_orders:
             positions = self._call_client("get_positions")
@@ -1105,6 +1479,10 @@ class SchwabLiveAdapter:
             raise LiveStageLockedError(
                 "Live BUY orders are blocked when SchwabLiveAdapter is initialized with for_kill_switch=True"
             )
+        if self.unexpected_short_position_detected and intent.side == "BUY":
+            raise UnexpectedShortPositionError(
+                f"Live BUY orders halted due to unexpected short position(s): {self.unexpected_short_positions}"
+            )
         if any(
             o.get("client_order_id") == intent.order_id and o.get("status") != "REJECTED"
             for o in self.orders.values()
@@ -1129,7 +1507,6 @@ class SchwabLiveAdapter:
         limit_price = _round_equity_price(intent.limit_price)
         commission = commission_for_venue(intent.quote.venue)
         core_owned = self.managed_by_core and not self._emergency_flattening
-        self._last_reconciled_stop_fill = None
 
         if intent.side == "BUY" and not core_owned:
             current_equity = (
@@ -1192,7 +1569,7 @@ class SchwabLiveAdapter:
             stop_res = self._cancel_active_disaster_stop(symbol, allow_position_fallback=True)
             if stop_res is not None and stop_res["reconciled"]:
                 if int(stop_res["sold_qty"]) > 0:
-                    self._last_reconciled_stop_fill = dict(stop_res)
+                    self._enqueue_reconciled_stop_fill(stop_res)
                 order_qty = min(
                     order_qty,
                     max(0, order_qty - int(stop_res["sold_qty"])),
@@ -1222,10 +1599,144 @@ class SchwabLiveAdapter:
             session=self.config.order_session,
         )
         ts_order_emit_ns = py_time.monotonic_ns()
+        prev_sym_qty = self._positions.get(symbol, 0)
 
         try:
-            resp = self._call_client("place_order", payload)
-        except Exception:
+            resp = self._call_client(
+                "place_order",
+                payload,
+                _priority=(intent.side == "SELL"),
+            )
+        except Exception as place_exc:
+            if intent.side == "BUY" and _is_uncertain_place_error(place_exc):
+                # Reconcile against broker open orders & positions (both standalone and managed_by_core=True)
+                # BEFORE releasing T+1 cash reserve & lock or allowing duplicate BUY submission.
+                confirmed_absent = False
+                reconciled_open_oid: str | None = None
+                reconciled_filled_delta = 0
+                has_open_orders = callable(getattr(self.client, "get_open_orders", None))
+                has_positions = callable(getattr(self.client, "get_positions", None))
+                if has_open_orders or has_positions:
+                    try:
+                        open_orders_after = (
+                            self._call_client("get_open_orders", _priority=True)
+                            if has_open_orders
+                            else []
+                        )
+                        for o in open_orders_after or []:
+                            o_sym = str(o.get("symbol") or "").strip().upper()
+                            o_id = str(o.get("order_id") or "").strip()
+                            if (
+                                o_sym == symbol
+                                and o_id
+                                and o_id not in self._working_orders
+                                and o_id not in self.orders
+                            ):
+                                reconciled_open_oid = o_id
+                                break
+                        if reconciled_open_oid is None and has_positions:
+                            positions_after = self._call_client("get_positions", _priority=True) or []
+                            broker_sym_qty = sum(
+                                int(
+                                    round(
+                                        float(
+                                            (p.get("qty") if p.get("qty") is not None else p.get("longQuantity"))
+                                            or 0
+                                        )
+                                    )
+                                )
+                                for p in positions_after
+                                if str(p.get("symbol") or "").strip().upper() == symbol
+                            )
+                            if broker_sym_qty > prev_sym_qty:
+                                reconciled_filled_delta = broker_sym_qty - prev_sym_qty
+                                self._sync_positions_from_broker(positions_after)
+                            else:
+                                confirmed_absent = True
+                        elif reconciled_open_oid is None:
+                            confirmed_absent = True
+                    except Exception as recon_exc:
+                        logger.error(
+                            "Uncertain place_order reconciliation failed for %s (%s); keeping reserve & lock fail-closed: %s",
+                            symbol,
+                            intent.order_id,
+                            recon_exc,
+                        )
+                        confirmed_absent = False
+
+                if reconciled_open_oid is not None:
+                    self._symbol_strategies[symbol] = intent.strategy
+                    self._client_to_broker_id[intent.order_id] = reconciled_open_oid
+                    rec_open: dict[str, Any] = {
+                        "order_id": reconciled_open_oid,
+                        "client_order_id": intent.order_id,
+                        "symbol": symbol,
+                        "venue": intent.quote.venue,
+                        "strategy": intent.strategy,
+                        "side": "BUY",
+                        "quantity": order_qty,
+                        "limit_price": limit_price,
+                        "status": "WORKING",
+                        "orderType": "LIMIT",
+                    }
+                    self.orders[reconciled_open_oid] = rec_open
+                    self._working_orders[reconciled_open_oid] = rec_open
+                    if reserved_buy:
+                        self._reserved_orders[reconciled_open_oid] = intent.order_id
+                    logger.warning(
+                        "Uncertain BUY place_order for %s actually landed as open order %s; keeping reserve & lock.",
+                        symbol,
+                        reconciled_open_oid,
+                    )
+                elif reconciled_filled_delta > 0:
+                    self._symbol_strategies[symbol] = intent.strategy
+                    self._order_filled_qty[intent.order_id] = reconciled_filled_delta
+                    if reserved_buy:
+                        self.ledger.on_buy_fill(
+                            order_id=intent.order_id,
+                            filled_notional=reconciled_filled_delta * limit_price,
+                            commission=commission,
+                            is_final=True,
+                        )
+                    fill_px = float(self._position_avg_prices.get(symbol) or limit_price)
+                    fill_venue = str(intent.quote.venue or self._position_venues.get(symbol) or "UNKNOWN")
+                    try:
+                        self.on_entry_partial_or_full_fill(
+                            order_id=intent.order_id,
+                            symbol=symbol,
+                            venue=fill_venue,
+                            filled_qty=reconciled_filled_delta,
+                            avg_price=fill_px,
+                            disaster_stop_pct=self.config.disaster_stop_pct,
+                            is_final=True,
+                        )
+                    except Exception as stop_exc:
+                        logger.error(
+                            "Failed to attach disaster STOP_LIMIT after reconciled uncertain BUY fill on %s: %s",
+                            symbol,
+                            stop_exc,
+                        )
+                    logger.warning(
+                        "Uncertain BUY place_order for %s actually filled (+%d sh); booked fill, attached stop & kept lock.",
+                        symbol,
+                        reconciled_filled_delta,
+                    )
+                elif confirmed_absent:
+                    if reserved_buy:
+                        self.ledger.on_buy_cancel(intent.order_id)
+                    if locked_buy:
+                        self._maybe_release_symbol_lock(symbol, strategy=intent.strategy)
+                else:
+                    # Fail closed: could not prove order didn't execute -> keep cash reserve & symbol lock!
+                    self._symbol_strategies[symbol] = intent.strategy
+                    self._uncertain_orders[intent.order_id] = {
+                        "symbol": symbol,
+                        "strategy": intent.strategy,
+                        "shares": order_qty,
+                        "limit_price": limit_price,
+                    }
+                raise
+
             if reserved_buy:
                 self.ledger.on_buy_cancel(intent.order_id)
             if locked_buy:
@@ -1397,7 +1908,7 @@ class SchwabLiveAdapter:
             limit_price=limit_price,
             stop_price=stop_price,
         )
-        resp = self._call_client("place_order", payload)
+        resp = self._call_client("place_order", payload, _priority=True)
         stop_order_id = str(resp.get("order_id") or f"stop-{sym}-{order_id}")
         status = str(resp.get("status", "WORKING")).upper()
 
@@ -1429,12 +1940,18 @@ class SchwabLiveAdapter:
         qty: int,
         quote_fn: Callable[[], QuoteSnapshot],
         max_retries: int = 3,
+        poll_dwell_sec: float | None = None,
     ) -> dict[str, Any]:
         """Cancel and reprice marketable-limit sells downward per retry; never emit MARKET orders."""
         if qty <= 0:
             raise ValueError(f"qty must be positive (got {qty})")
         if max_retries < 1:
             raise ValueError(f"max_retries must be at least 1 (got {max_retries})")
+        dwell_sec = (
+            self.exit_poll_dwell_sec
+            if poll_dwell_sec is None
+            else max(0.0, float(poll_dwell_sec))
+        )
 
         sym = symbol.strip().upper()
         stop_res = self._cancel_active_disaster_stop(sym, allow_position_fallback=True)
@@ -1501,11 +2018,18 @@ class SchwabLiveAdapter:
             quote = quote_fn()
             if not math.isfinite(quote.bid) or quote.bid <= 0.0:
                 raise ValueError(f"Cannot exit {sym} with non-positive bid quote {quote.bid}")
+            if quote.bid_size <= 0:
+                raise ValueError(
+                    f"Cannot exit {sym}: halted or empty bid depth (bid={quote.bid}, bid_size={quote.bid_size})"
+                )
 
             slip_factor = max(1e-4, 1.0 - self.config.max_exit_slippage_pct * (attempt + 1))
             limit_price = _round_equity_price(max(1e-4, quote.bid * slip_factor))
             last_limit_price = limit_price
-            trade_dt = _ensure_utc(quote.ts_utc).astimezone(_ET_TZ).date()
+            if quote.timestamp_missing:
+                trade_dt = datetime.now(timezone.utc).astimezone(_ET_TZ).date()
+            else:
+                trade_dt = _ensure_utc(quote.ts_utc).astimezone(_ET_TZ).date()
 
             payload = _build_equity_order_payload(
                 symbol=sym,
@@ -1515,14 +2039,17 @@ class SchwabLiveAdapter:
                 limit_price=limit_price,
                 session=self.config.order_session,
             )
-            resp = self._call_client("place_order", payload)
+            resp = self._call_client("place_order", payload, _priority=True)
             oid = str(resp.get("order_id") or f"exit-{sym}-{len(self.orders) + 1}")
             status = str(resp.get("status", "WORKING")).upper()
             avg_fill_price = float(resp.get("avg_fill_price") or limit_price)
             filled_so_far = 0
 
+            if status in _OPEN_ORDER_STATUSES and dwell_sec > 0.0:
+                py_time.sleep(dwell_sec)
+
             if status in _OPEN_ORDER_STATUSES and has_get_order:
-                order_info = self._call_client("get_order", oid)
+                order_info = self._call_client("get_order", oid, _priority=True)
                 status = str(order_info.get("status", status)).upper()
                 if order_info.get("avg_fill_price") is not None:
                     avg_fill_price = float(order_info["avg_fill_price"])
@@ -1556,7 +2083,7 @@ class SchwabLiveAdapter:
                     self.cancel_order(oid)
                 except Exception:
                     if has_get_order:
-                        recheck = self._call_client("get_order", oid)
+                        recheck = self._call_client("get_order", oid, _priority=True)
                         recheck_status = str(recheck.get("status") or "").upper()
                         recheck_filled = max(filled_so_far, int(recheck.get("filled_qty") or 0))
                         recheck_px = (
@@ -1586,7 +2113,7 @@ class SchwabLiveAdapter:
                     if has_get_order:
                         post_status = ""
                         for poll_idx in range(3):
-                            post_cancel = self._call_client("get_order", oid)
+                            post_cancel = self._call_client("get_order", oid, _priority=True)
                             if post_cancel.get("avg_fill_price") is not None:
                                 avg_fill_price = float(post_cancel["avg_fill_price"])
                             raw_pf = (
@@ -1675,10 +2202,11 @@ class SchwabLiveAdapter:
                         if stop_oid == oid:
                             del self._active_disaster_stops[stop_sym]
 
-            positions = self._call_client("get_positions")
+            positions = self._call_client("get_positions", _priority=True)
             self._sync_positions_from_broker(positions)
             flattened_symbols: list[str] = []
             failed_symbols: list[str] = []
+            flatten_errors: list[dict[str, str]] = []
             exits: list[dict[str, Any]] = []
 
             for pos in positions:
@@ -1687,30 +2215,37 @@ class SchwabLiveAdapter:
                 if not sym or qty <= 0:
                     continue
 
-                raw_venue = pos.get("venue")
-                if raw_venue and str(raw_venue).strip().upper() != "UNKNOWN":
-                    venue = str(raw_venue)
-                    quote_fn: Callable[[], QuoteSnapshot] = lambda s=sym: quote_map(s)
-                else:
-                    first_quote = quote_map(sym)
-                    venue = first_quote.venue or "UNKNOWN"
-                    used_first = False
+                try:
+                    raw_venue = pos.get("venue")
+                    if raw_venue and str(raw_venue).strip().upper() != "UNKNOWN":
+                        venue = str(raw_venue)
+                        quote_fn: Callable[[], QuoteSnapshot] = lambda s=sym: quote_map(s)
+                    else:
+                        first_quote = quote_map(sym)
+                        venue = first_quote.venue or "UNKNOWN"
+                        used_first = False
 
-                    def _quote_with_first(s: str = sym, fq: QuoteSnapshot = first_quote) -> QuoteSnapshot:
-                        nonlocal used_first
-                        if not used_first:
-                            used_first = True
-                            return fq
-                        return quote_map(s)
+                        def _quote_with_first(s: str = sym, fq: QuoteSnapshot = first_quote) -> QuoteSnapshot:
+                            nonlocal used_first
+                            if not used_first:
+                                used_first = True
+                                return fq
+                            return quote_map(s)
 
-                    quote_fn = _quote_with_first
+                        quote_fn = _quote_with_first
 
-                res = self.execute_exit_with_repricing(
-                    symbol=sym,
-                    venue=venue,
-                    qty=qty,
-                    quote_fn=quote_fn,
-                )
+                    res = self.execute_exit_with_repricing(
+                        symbol=sym,
+                        venue=venue,
+                        qty=qty,
+                        quote_fn=quote_fn,
+                    )
+                except Exception as exc:
+                    logger.error("Kill-switch flatten failed for %s: %s", sym, exc)
+                    failed_symbols.append(sym)
+                    flatten_errors.append({"symbol": sym, "error": str(exc)})
+                    continue
+
                 exits.append(res)
                 if res.get("status") == "FILLED":
                     flattened_symbols.append(sym)
@@ -1756,6 +2291,8 @@ class SchwabLiveAdapter:
                 "cancel_errors": cancel_errors,
                 "flattened_symbols": flattened_symbols,
                 "failed_symbols": failed_symbols,
+                "flatten_errors": flatten_errors,
+                "unexpected_short_positions": dict(self.unexpected_short_positions),
                 "exits": exits,
             }
         finally:
@@ -1924,28 +2461,41 @@ class SchwabExecutionPort:
 
         core = self._cores.get((sym, strat))
 
-        # Route any reconciled disaster-stop fill discovered during SELL stop cancellation.
-        stop_fill = rec.get("reconciled_stop_fill") or self.adapter._last_reconciled_stop_fill
-        if stop_fill is not None and int(stop_fill.get("sold_qty") or 0) > 0 and core is not None:
-            self.adapter._last_reconciled_stop_fill = None
-            stop_px = float(stop_fill.get("fill_price") or ticks_to_price(limit_price_ticks))
-            stop_qty = int(stop_fill["sold_qty"])
-            stop_is_final = int(stop_fill.get("open_qty") or 0) == 0
-            core.on_order_filled(
-                FillEvent(
-                    order_id=order_id,
-                    side="SELL",
-                    fill_price_ticks=price_to_ticks(max(1e-4, stop_px)),
-                    fill_qty=stop_qty,
-                    ts_utc=now_utc,
-                    is_final=stop_is_final,
+        # Route all queued reconciled disaster-stop fills cleanly in FIFO order.
+        queued_stop_fills = self.adapter.pop_reconciled_stop_fills(sym)
+        rec_stop_fill = rec.get("reconciled_stop_fill")
+        if rec_stop_fill is not None:
+            rec_key = (str(rec_stop_fill.get("stop_id") or ""), int(rec_stop_fill.get("sold_qty") or 0))
+            if not any(
+                (str(x.get("stop_id") or ""), int(x.get("sold_qty") or 0)) == rec_key
+                for x in queued_stop_fills
+            ):
+                queued_stop_fills.append(dict(rec_stop_fill))
+
+        last_stop_px = ticks_to_price(limit_price_ticks)
+        if queued_stop_fills and core is not None:
+            for stop_fill in queued_stop_fills:
+                stop_qty = int(stop_fill.get("sold_qty") or 0)
+                if stop_qty <= 0:
+                    continue
+                stop_px = float(stop_fill.get("fill_price") or ticks_to_price(limit_price_ticks))
+                last_stop_px = stop_px
+                stop_is_final = int(stop_fill.get("open_qty") or 0) == 0
+                core.on_order_filled(
+                    FillEvent(
+                        order_id=order_id,
+                        side="SELL",
+                        fill_price_ticks=price_to_ticks(max(1e-4, stop_px)),
+                        fill_qty=stop_qty,
+                        ts_utc=now_utc,
+                        is_final=stop_is_final,
+                    )
                 )
-            )
             if int(rec.get("quantity") or 0) <= 0:
                 return OrderSubmissionAck(
                     order_id=order_id,
                     accepted=True,
-                    exec_limit_price_ticks=price_to_ticks(max(1e-4, stop_px)),
+                    exec_limit_price_ticks=price_to_ticks(max(1e-4, last_stop_px)),
                 )
 
         if status == "REJECTED":
@@ -1989,14 +2539,116 @@ class SchwabExecutionPort:
             exec_limit_price_ticks=exec_ticks,
         )
 
+    def _resolve_core_for_stop(self, rec: Mapping[str, Any], sym: str) -> Any | None:
+        parent_oid = rec.get("parent_order_id")
+        if parent_oid is not None:
+            parent_str = str(parent_oid)
+            parent_client = self._broker_to_client.get(parent_str, parent_str)
+            owner = self._order_owners.get(parent_client)
+            if owner is not None and owner in self._cores:
+                return self._cores[owner]
+        strat = self.adapter._symbol_strategies.get(sym)
+        if strat is not None and (sym, strat) in self._cores:
+            return self._cores[(sym, strat)]
+        for (core_sym, _), core in self._cores.items():
+            if core_sym == sym:
+                return core
+        return None
+
     def cancel_order(self, order_id: str) -> None:
         broker_oid = self._client_to_broker.get(order_id, order_id)
-        self.adapter.cancel_order(broker_oid)
-        owner = self._order_owners.get(order_id)
-        if owner is not None:
-            core = self._cores.get(owner)
-            if core is not None:
-                core.on_order_canceled(order_id)
+        rec = self.adapter.orders.get(broker_oid)
+        has_get_order = callable(getattr(self.adapter.client, "get_order", None))
+
+        if not has_get_order:
+            self.adapter.cancel_order(broker_oid)
+            owner = self._order_owners.get(order_id)
+            if owner is not None:
+                core = self._cores.get(owner)
+                if core is not None:
+                    core.on_order_canceled(order_id)
+            return
+
+        # Call raw cancel_order directly WITHOUT prematurely releasing _reserved_orders/ledger
+        # until get_order() confirms terminal CANCELED/EXPIRED/REJECTED!
+        cancel_exc: Exception | None = None
+        try:
+            self.adapter._call_client("cancel_order", broker_oid, _priority=True)
+        except Exception as exc:
+            cancel_exc = exc
+
+        info = self.adapter._call_client("get_order", broker_oid, _priority=True)
+        status = str(info.get("status") or "").upper()
+        raw_filled = (
+            info.get("filled_qty")
+            if info.get("filled_qty") is not None
+            else info.get("filled_quantity")
+        )
+        filled_total = int(float(raw_filled or 0))
+        if status == "FILLED" and filled_total == 0 and rec is not None:
+            filled_total = int(rec.get("quantity") or 0)
+
+        prev_filled = self.adapter._order_filled_qty.get(broker_oid, 0)
+        delta = max(0, filled_total - prev_filled)
+        rec_qty = int(rec.get("quantity") or 0) if rec is not None else 0
+        fully_filled = status == "FILLED" or (rec_qty > 0 and filled_total >= rec_qty)
+
+        if delta > 0 and rec is not None:
+            avg_px = float(info.get("avg_fill_price") or rec.get("limit_price") or 0.0)
+            self.ingest_broker_fill(
+                order_id=broker_oid,
+                side=rec["side"],
+                symbol=rec["symbol"],
+                venue=str(rec.get("venue") or "UNKNOWN"),
+                fill_qty=delta,
+                fill_price=avg_px,
+                ts_utc=datetime.now(timezone.utc),
+                is_final=fully_filled,
+            )
+
+        if fully_filled:
+            self.adapter._working_orders.pop(broker_oid, None)
+            self.adapter._reserved_orders.pop(broker_oid, None)
+            if rec is not None:
+                rec["status"] = "FILLED"
+            return
+
+        if status in ("CANCELED", "EXPIRED", "REJECTED"):
+            self.adapter._working_orders.pop(broker_oid, None)
+            if rec is not None:
+                rec["status"] = status
+            for sym, stop_oid in list(self.adapter._active_disaster_stops.items()):
+                if stop_oid == broker_oid:
+                    del self.adapter._active_disaster_stops[sym]
+
+            core_owned = self.adapter.managed_by_core and not self.adapter._emergency_flattening
+            client_res_id = self.adapter._reserved_orders.pop(broker_oid, None)
+            if not core_owned:
+                if client_res_id is not None:
+                    self.adapter.ledger.on_buy_cancel(client_res_id)
+                if rec is not None and rec.get("symbol"):
+                    self.adapter._maybe_release_symbol_lock(str(rec["symbol"]))
+
+            owner = self._order_owners.get(order_id)
+            if owner is not None:
+                core = self._cores.get(owner)
+                if core is not None:
+                    if status == "REJECTED":
+                        core.on_order_rejected(order_id, "broker rejected")
+                    elif status == "EXPIRED":
+                        core.on_order_expired(order_id)
+                    else:
+                        core.on_order_canceled(order_id)
+            return
+
+        # Cancel not yet confirmed terminal (e.g., WORKING / PENDING_CANCEL):
+        # keep _working_orders & _reserved_orders intact, mark PENDING_CANCEL when cancel HTTP succeeded,
+        # and do NOT prematurely fire core.on_order_canceled()!
+        if rec is not None:
+            rec["status"] = "PENDING_CANCEL" if cancel_exc is None else (status or "PENDING_CANCEL")
+            self.adapter._working_orders[broker_oid] = rec
+        if cancel_exc is not None:
+            raise cancel_exc
 
     def ingest_broker_fill(
         self,
@@ -2055,19 +2707,96 @@ class SchwabExecutionPort:
                 )
 
     def poll_open_orders(self, now_utc: datetime | None = None) -> int:
-        """Poll broker for working non-disaster order updates and dispatch fills/cancels to core."""
+        """Poll broker for working order updates (including disaster STOP_LIMITs) and dispatch fills/cancels."""
         if not callable(getattr(self.adapter.client, "get_order", None)):
             return 0
         ts = now_utc or datetime.now(timezone.utc)
         dispatched = 0
+        # First drain any disaster-stop fills queued by reconcile_account() / _cancel_active_disaster_stop()
+        for stop_fill in self.adapter.pop_reconciled_stop_fills():
+            stop_qty = int(stop_fill.get("sold_qty") or 0)
+            if stop_qty <= 0:
+                continue
+            stop_oid = str(stop_fill.get("stop_id") or "")
+            stop_sym = str(stop_fill.get("symbol") or "").strip().upper()
+            stop_rec = self.adapter.orders.get(stop_oid) or {}
+            core = self._resolve_core_for_stop(stop_rec, stop_sym)
+            if core is not None:
+                stop_px = float(stop_fill.get("fill_price") or stop_rec.get("limit_price") or 0.0)
+                core.on_order_filled(
+                    FillEvent(
+                        order_id=stop_oid,
+                        side="SELL",
+                        fill_price_ticks=price_to_ticks(max(1e-4, stop_px)),
+                        fill_qty=stop_qty,
+                        ts_utc=ts,
+                        is_final=int(stop_fill.get("open_qty") or 0) == 0,
+                    )
+                )
+                dispatched += 1
+
         for broker_oid, rec in list(self.adapter._working_orders.items()):
-            if rec.get("orderType") == "STOP_LIMIT":
+            if broker_oid not in self.adapter._working_orders:
                 continue
             info = self.adapter._call_client("get_order", broker_oid)
             status = str(info.get("status", "")).upper()
-            filled_total = int(info.get("filled_qty") or 0)
+            raw_filled = (
+                info.get("filled_qty")
+                if info.get("filled_qty") is not None
+                else info.get("filled_quantity")
+            )
+            filled_total = int(float(raw_filled or 0))
+            if status == "FILLED" and filled_total == 0:
+                filled_total = int(rec.get("quantity") or 0)
             prev_filled = self.adapter._order_filled_qty.get(broker_oid, 0)
             delta = max(0, filled_total - prev_filled)
+
+            if rec.get("orderType") == "STOP_LIMIT":
+                sym = str(rec.get("symbol") or "").strip().upper()
+                if delta > 0:
+                    avg_px = float(
+                        info.get("avg_fill_price")
+                        or rec.get("limit_price")
+                        or rec.get("stop_price")
+                        or 0.0
+                    )
+                    is_final = status in _TERMINAL_ORDER_STATUSES or filled_total >= int(
+                        rec.get("quantity") or filled_total
+                    )
+                    self.adapter._order_filled_qty[broker_oid] = prev_filled + delta
+                    self.adapter._apply_sell_fill_tracking(
+                        order_id=broker_oid,
+                        symbol=sym,
+                        venue=str(rec.get("venue") or "UNKNOWN"),
+                        sold_qty=delta,
+                        fill_price=avg_px,
+                        trade_date=_ensure_utc(ts).astimezone(_ET_TZ).date(),
+                    )
+                    if is_final:
+                        self.adapter._working_orders.pop(broker_oid, None)
+                        rec["status"] = "FILLED"
+                        if self.adapter._active_disaster_stops.get(sym) == broker_oid:
+                            del self.adapter._active_disaster_stops[sym]
+                    core = self._resolve_core_for_stop(rec, sym)
+                    if core is not None:
+                        core.on_order_filled(
+                            FillEvent(
+                                order_id=broker_oid,
+                                side="SELL",
+                                fill_price_ticks=price_to_ticks(max(1e-4, avg_px)),
+                                fill_qty=delta,
+                                ts_utc=ts,
+                                is_final=is_final,
+                            )
+                        )
+                    dispatched += 1
+                elif status in ("CANCELED", "EXPIRED", "REJECTED"):
+                    self.adapter._working_orders.pop(broker_oid, None)
+                    rec["status"] = status
+                    if self.adapter._active_disaster_stops.get(sym) == broker_oid:
+                        del self.adapter._active_disaster_stops[sym]
+                continue
+
             client_oid = self._broker_to_client.get(broker_oid, broker_oid)
             if delta > 0:
                 avg_px = float(info.get("avg_fill_price") or rec.get("limit_price") or 0.0)
@@ -2128,7 +2857,7 @@ class SchwabExecutionPort:
                     side=rec["side"],
                     leaves_qty=leaves,
                     limit_price_ticks=price_to_ticks(float(rec["limit_price"])),
-                    is_pending_cancel=False,
+                    is_pending_cancel=(str(rec.get("status", "")).upper() == "PENDING_CANCEL"),
                     is_inflight=False,
                 )
             )

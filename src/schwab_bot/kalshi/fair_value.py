@@ -317,6 +317,87 @@ class EwmaBasisAnchor:
         return max(MIN_CONTRACT_TICKS, min(MAX_CONTRACT_TICKS, adj))
 
 
+class CashRatioCalibrator:
+    """Periodically re-calibrates futures-to-cash ratio (e.g., every 60s during RTH).
+
+    Requires BOTH futures and cash timestamps to be fresh relative to wall-clock `now_epoch`
+    before accepting a live ratio, avoids cross-day `cash_px / fut_prev` mismatches, clamps
+    index ratios conservatively within `[0.97, 1.03]`, and retains the last valid ratio when
+    markets are closed or unsynchronized.
+    """
+
+    def __init__(
+        self,
+        recalibrate_interval_sec: float = 60.0,
+        live_skew_max_sec: int = 300,
+        min_ratio: float = 0.97,
+        max_ratio: float = 1.03,
+    ) -> None:
+        self.recalibrate_interval_sec = max(1.0, float(recalibrate_interval_sec))
+        self.live_skew_max_sec = max(1, int(live_skew_max_sec))
+        self.min_ratio = float(min_ratio)
+        self.max_ratio = float(max_ratio)
+        self.ratio_by_sym: dict[str, float] = {}
+        self.last_calibrated_monotonic: dict[str, float] = {}
+        self.last_is_live: dict[str, bool] = {}
+
+    def needs_recalibration(self, sym: str, now_monotonic: float) -> bool:
+        """Return True on first run or once `recalibrate_interval_sec` has elapsed."""
+        last = self.last_calibrated_monotonic.get(sym)
+        if last is None:
+            return True
+        return (float(now_monotonic) - last) >= self.recalibrate_interval_sec
+
+    def update(
+        self,
+        sym: str,
+        *,
+        fut_px: float | None,
+        fut_prev: float | None,
+        fut_ts: int | None,
+        cash_px: float | None,
+        cash_prev: float | None,
+        cash_ts: int | None,
+        now_monotonic: float,
+        now_epoch: float | None = None,
+    ) -> float:
+        """Compute and store timestamp-aligned cash/futures ratio for `sym`."""
+        now_ts = time.time() if now_epoch is None else float(now_epoch)
+        cash_is_live = (
+            cash_ts is not None
+            and fut_ts is not None
+            and abs(now_ts - float(fut_ts)) <= self.live_skew_max_sec
+            and abs(now_ts - float(cash_ts)) <= self.live_skew_max_sec
+            and abs(int(fut_ts) - int(cash_ts)) <= self.live_skew_max_sec
+        )
+        ratio: float | None = None
+        if (
+            cash_is_live
+            and cash_px is not None
+            and cash_px > 0.0
+            and fut_px is not None
+            and fut_px > 0.0
+        ):
+            ratio = cash_px / fut_px
+        elif (
+            sym not in self.ratio_by_sym
+            and cash_prev is not None
+            and cash_prev > 0.0
+            and fut_prev is not None
+            and fut_prev > 0.0
+        ):
+            # Initial closed-market seed from aligned prior closes only (never cross-day cash_px/fut_prev).
+            # Once calibrated, retain the last valid ratio unchanged while markets are closed/unsynchronized.
+            ratio = cash_prev / fut_prev
+
+        if ratio is not None and math.isfinite(ratio) and ratio > 0.0:
+            clamped = max(self.min_ratio, min(self.max_ratio, float(ratio)))
+            self.ratio_by_sym[sym] = clamped
+        self.last_calibrated_monotonic[sym] = float(now_monotonic)
+        self.last_is_live[sym] = cash_is_live
+        return self.ratio_by_sym.get(sym, 1.0)
+
+
 @dataclass(frozen=True)
 class FairValueMmConfig:
     """1:1 Python twin of Rust `FairValueMmConfig` with gamma-aware widening & quadratic skew."""
@@ -476,6 +557,7 @@ class KalshiFvShadowConfig:
     duration_sec: float = 120.0
     poll_interval_sec: float = 1.0
     spot_poll_interval_sec: float = 0.5
+    cash_ratio_recalibrate_interval_sec: float = 60.0
     record_tape: bool = True
     session_window: str = "ad_hoc"
 
@@ -759,7 +841,10 @@ async def run_kalshi_fair_value_shadow_sim(
     errors: list[str] = []
     spot_start_by_sym: dict[str, float] = {}
     spot_last_by_sym: dict[str, float] = {}
-    cash_ratio_by_sym: dict[str, float] = {}
+    cash_calibrator = CashRatioCalibrator(
+        recalibrate_interval_sec=cfg.cash_ratio_recalibrate_interval_sec,
+    )
+    cash_ratio_by_sym: dict[str, float] = cash_calibrator.ratio_by_sym
     last_fv_vs_mid: dict[str, dict[str, float]] = {}
 
     unique_spot_specs: dict[str, tuple[Literal["yahoo", "coinbase"], str | None]] = {}
@@ -887,27 +972,34 @@ async def run_kalshi_fair_value_shadow_sim(
                         if sym not in spot_start_by_sym:
                             spot_start_by_sym[sym] = px
                         spot_last_by_sym[sym] = px
-                        if calibrate_cash_ratio and cash_sym:
+                        now_mono = time.monotonic()
+                        should_recal = bool(
+                            cash_sym
+                            and (
+                                calibrate_cash_ratio
+                                or cash_calibrator.needs_recalibration(sym, now_mono)
+                            )
+                        )
+                        if should_recal and cash_sym:
                             cash_px, cash_prev, cash_ts = await fetch_live_spot_quote(
                                 client,
                                 cash_sym,
                                 source="yahoo",
                                 yahoo_base_url=yahoo_base_url,
                             )
-                            # Only use live cash/futures ratio when both timestamps are fresh (cash market open).
-                            # Overnight/pre-market, align using prior-close ratio so overnight futures moves are preserved!
-                            cash_is_live = (
-                                cash_ts is not None
-                                and fut_ts is not None
-                                and abs(fut_ts - cash_ts) <= 300
+                            # Periodically recalibrate (every cash_ratio_recalibrate_interval_sec, default 60s):
+                            # uses live cash/futures ratio during RTH and prior-close ratio overnight.
+                            cash_calibrator.update(
+                                sym,
+                                fut_px=px,
+                                fut_prev=fut_prev,
+                                fut_ts=fut_ts,
+                                cash_px=cash_px,
+                                cash_prev=cash_prev,
+                                cash_ts=cash_ts,
+                                now_monotonic=now_mono,
+                                now_epoch=time.time(),
                             )
-                            if cash_is_live and cash_px is not None and cash_px > 0.0:
-                                cash_ratio_by_sym[sym] = cash_px / px
-                            elif cash_px is not None and fut_prev is not None and fut_prev > 0.0:
-                                # Outside RTH, cash_px is the latest cash close; pair it with futures prev close
-                                cash_ratio_by_sym[sym] = cash_px / fut_prev
-                            elif cash_prev is not None and fut_prev is not None and fut_prev > 0.0:
-                                cash_ratio_by_sym[sym] = cash_prev / fut_prev
                         if tape_writer is not None:
                             tape_writer.write_event(
                                 "spot",

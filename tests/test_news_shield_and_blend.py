@@ -83,8 +83,8 @@ def test_parse_polygon_news_and_evaluate_green_amber_red_states():
 
 def test_shielded_core_blend_trims_equities_but_preserves_safe_havens():
     # Track A holds 60% SPY + 40% SGOV; Macro holds 40% QQQ + 30% UUP + 30% TLT
-    # Under RED shield (0.50x): risky equities (SPY, QQQ) get cut in half into SGOV,
-    # while safe havens (UUP, TLT) stay intact and total weight == 1.00 (zero leverage).
+    # Under RED shield (0.50x): all non-T-bill assets (SPY, QQQ, UUP, TLT) get cut in half into SGOV,
+    # protecting against simultaneous stock+bond+FX crashes with total weight == 1.00 (zero leverage).
     w = compute_shielded_core_blend_weights(
         track_a_weights={"SPY": 0.60, "SGOV": 0.40},
         macro_trend_weights={"QQQ": 0.40, "UUP": 0.30, "TLT": 0.30},
@@ -92,9 +92,9 @@ def test_shielded_core_blend_trims_equities_but_preserves_safe_havens():
     )
     assert abs(w["SPY"] - 0.15) < 1e-5   # 0.60 * 0.50 * 0.50
     assert abs(w["QQQ"] - 0.10) < 1e-5   # 0.40 * 0.50 * 0.50
-    assert abs(w["UUP"] - 0.15) < 1e-5   # 0.30 * 0.50 (untrimmed safe haven)
-    assert abs(w["TLT"] - 0.15) < 1e-5   # 0.30 * 0.50 (untrimmed safe haven)
-    assert abs(w["SGOV"] - 0.45) < 1e-5  # Remainder swept cleanly into SGOV
+    assert abs(w["UUP"] - 0.075) < 1e-5  # 0.30 * 0.50 * 0.50 (trimmed under T-bill-only safe-haven rule)
+    assert abs(w["TLT"] - 0.075) < 1e-5  # 0.30 * 0.50 * 0.50 (trimmed under T-bill-only safe-haven rule)
+    assert abs(w["SGOV"] - 0.60) < 1e-5  # Remainder swept cleanly into SGOV
     assert abs(sum(w.values()) - 1.0) < 1e-5
 
 

@@ -63,10 +63,24 @@ def _parse_levels(raw_levels: list[Any] | None) -> list[tuple[int, int]]:
     return out
 
 
-def apply_kalshi_ws_message(book: KalshiL2Book, message: Mapping[str, Any]) -> bool:
-    """Apply a Kalshi v2 WebSocket `orderbook_snapshot` or `orderbook_delta` JSON message."""
+def apply_kalshi_ws_message(
+    book: KalshiL2Book,
+    message: Mapping[str, Any],
+    *,
+    strict_seq: bool = False,
+) -> bool:
+    """Apply a Kalshi v2 WebSocket `orderbook_snapshot` or `orderbook_delta` JSON message.
+
+    When ``strict_seq=True``, ``orderbook_delta`` frames are applied via ``apply_delta_strict()``,
+    raising ``ValueError`` on any sequence gap/duplicate/missing sequence so callers can
+    immediately trigger ``CANCEL_ALL`` and re-sync from a fresh L2 snapshot.
+    """
     msg_type = str(message.get("type", "")).strip().lower()
-    seq = int(message.get("seq", book.last_seq + 1) or 0)
+    raw_seq = message.get("seq")
+    if raw_seq is None:
+        seq = 0 if (strict_seq and msg_type == "orderbook_delta") else int(book.last_seq + 1)
+    else:
+        seq = int(raw_seq or 0)
     payload = message.get("msg")
     if not isinstance(payload, Mapping):
         return False
@@ -101,7 +115,8 @@ def apply_kalshi_ws_message(book: KalshiL2Book, message: Mapping[str, Any]) -> b
         if raw_price is None:
             return False
         delta = int(round(float(payload.get("delta_fp", payload.get("delta", 0)) or 0)))
-        book.apply_delta(
+        delta_fn = book.apply_delta_strict if strict_seq else book.apply_delta
+        delta_fn(
             ContractSide.YES if raw_side == "yes" else ContractSide.NO,
             parse_kalshi_price_to_ticks(raw_price),
             delta,

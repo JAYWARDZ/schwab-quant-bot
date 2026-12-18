@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 from collections.abc import Mapping
@@ -21,6 +22,7 @@ from schwab_bot.adapters.schwab_adapter import (
     _round_equity_price,
     inspect_schwab_token,
 )
+from schwab_bot.analytics.tca import FillTcaRecord, TcaStore
 from schwab_bot.config import (
     AccountMode,
     BotConfig,
@@ -37,6 +39,24 @@ from schwab_bot.engine.etf_swing import (
 )
 from schwab_bot.engine.ledger import SettledCashLedger, UsMarketCalendar
 from schwab_bot.engine.risk_guard import LiveStageLockedError
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_record_tca(tca_store: TcaStore | None, record: FillTcaRecord) -> None:
+    """Persist TCA telemetry best-effort; never abort execution or audit logging on SQLite errors."""
+    if tca_store is None:
+        return
+    try:
+        tca_store.record_fill(record)
+    except Exception as exc:
+        logger.warning(
+            "TCA telemetry record_fill failed for %s (%s %s): %s",
+            record.order_id,
+            record.side,
+            record.symbol,
+            exc,
+        )
 
 
 class EtfExecutionHaltedError(RuntimeError):
@@ -147,16 +167,38 @@ def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _assert_not_killed(data_dir: Path) -> None:
-    kill_state = _read_json(data_dir / "kill_switch.json")
-    if kill_state and kill_state.get("active") is True:
-        raise EtfExecutionHaltedError(
-            "Execution blocked: emergency kill switch is ACTIVE (run `bot kill --reset` to clear)."
-        )
-    paper_state = _read_json(data_dir / "etf_paper_state.json")
-    if paper_state and paper_state.get("halted") is True:
-        raise EtfExecutionHaltedError(
-            "Execution blocked: ETF paper portfolio is halted."
-        )
+    kill_path = data_dir / "kill_switch.json"
+    if kill_path.exists():
+        try:
+            kill_state = json.loads(kill_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EtfExecutionHaltedError(
+                f"Execution blocked (fail-closed): corrupt or unreadable kill_switch.json ({exc})."
+            ) from exc
+        if not isinstance(kill_state, dict):
+            raise EtfExecutionHaltedError(
+                "Execution blocked (fail-closed): kill_switch.json must be a JSON object."
+            )
+        if kill_state.get("active") is True or kill_state.get("tripped") is True:
+            raise EtfExecutionHaltedError(
+                "Execution blocked: emergency kill switch is ACTIVE (run `bot kill --reset` to clear)."
+            )
+    paper_path = data_dir / "etf_paper_state.json"
+    if paper_path.exists():
+        try:
+            paper_state = json.loads(paper_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EtfExecutionHaltedError(
+                f"Execution blocked (fail-closed): corrupt or unreadable etf_paper_state.json ({exc})."
+            ) from exc
+        if not isinstance(paper_state, dict):
+            raise EtfExecutionHaltedError(
+                "Execution blocked (fail-closed): etf_paper_state.json must be a JSON object."
+            )
+        if paper_state.get("halted") is True:
+            raise EtfExecutionHaltedError(
+                "Execution blocked: ETF paper portfolio is halted."
+            )
 
 
 def evaluate_etf_paper_graduation(
@@ -214,6 +256,7 @@ class EtfPaperExecutor:
         sgov_annual_yield: float = 0.045,
         cash_park_symbol: str = "SGOV",
         calendar: UsMarketCalendar | None = None,
+        tca_store: TcaStore | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -227,6 +270,7 @@ class EtfPaperExecutor:
         self.sgov_annual_yield = float(sgov_annual_yield)
         self.cash_park_symbol = cash_park_symbol.strip().upper()
         self.calendar = calendar or UsMarketCalendar()
+        self.tca_store = tca_store
         self.ledger = SettledCashLedger(
             self.ledger_path,
             initial_settled_cash=self.starting_equity,
@@ -412,6 +456,24 @@ class EtfPaperExecutor:
                         reason=f"{order.reason}; {settle_note}",
                     )
                 )
+                _safe_record_tca(
+                    self.tca_store,
+                    FillTcaRecord(
+                        order_id=order_id,
+                        ts_utc=now_utc.isoformat(),
+                        venue="PAPER_ETF",
+                        asset_bucket="equities_etf",
+                        symbol=order.symbol,
+                        side="SELL",
+                        quantity=float(sell_qty),
+                        arrival_bid=float(order.reference_price),
+                        arrival_ask=float(order.reference_price),
+                        fill_price=float(limit_px),
+                        commission_usd=float(commission),
+                        strategy=order.sleeve,
+                        is_paper=True,
+                    ),
+                )
             else:
                 # BUY order (both modes draw cleanly from available ledger buying power; zero leverage)
                 avail = self.ledger.available_settled_cash(trade_date)
@@ -469,6 +531,24 @@ class EtfPaperExecutor:
                         sleeve=order.sleeve,
                         reason=reason,
                     )
+                )
+                _safe_record_tca(
+                    self.tca_store,
+                    FillTcaRecord(
+                        order_id=order_id,
+                        ts_utc=now_utc.isoformat(),
+                        venue="PAPER_ETF",
+                        asset_bucket="equities_etf",
+                        symbol=order.symbol,
+                        side="BUY",
+                        quantity=float(buy_qty),
+                        arrival_bid=float(order.reference_price),
+                        arrival_ask=float(order.reference_price),
+                        fill_price=float(limit_px),
+                        commission_usd=float(commission),
+                        strategy=order.sleeve,
+                        is_paper=True,
+                    ),
                 )
 
         # Persist updated state
@@ -569,34 +649,103 @@ class EtfPaperExecutor:
         return reports, grad
 
 
+_MAPPING_TS_KEYS: tuple[str, ...] = (
+    "ts_utc",
+    "timestamp",
+    "quoteTime",
+    "quoteTimeInLong",
+    "quote_time",
+    "quote_time_ms",
+)
+
+
+def _parse_quote_timestamp_utc(raw_ts: Any) -> datetime | None:
+    """Parse a datetime, epoch (sec/ms/ns), or ISO-8601 quote timestamp to UTC."""
+    if isinstance(raw_ts, datetime):
+        return raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=timezone.utc)
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        val = float(raw_ts)
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        if val > 1e14:
+            val /= 1e9
+        elif val > 1e11:
+            val /= 1e3
+        try:
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(raw_ts, str):
+        text = raw_ts.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
 def _validate_live_quote_nbbo(
     raw_quote: QuoteSnapshot | Mapping[str, Any] | None,
     *,
     max_spread_pct: float,
     max_quote_age_ms: int,
     now_utc: datetime,
+    max_clock_skew_ms: float = 2000.0,
+    require_timestamp: bool = False,
 ) -> tuple[float | None, float | None, str | None]:
     """Validate live L1 NBBO quote (never fall back silently to stale daily close)."""
     if raw_quote is None:
         return (None, None, "missing_live_quote")
+    ts_aware: datetime | None = None
     if isinstance(raw_quote, QuoteSnapshot):
         bid = float(raw_quote.bid)
         ask = float(raw_quote.ask)
-        ts_utc = raw_quote.ts_utc
-        if ts_utc is not None:
-            ts_aware = ts_utc if ts_utc.tzinfo is not None else ts_utc.replace(tzinfo=timezone.utc)
-            age_ms = (now_utc - ts_aware).total_seconds() * 1000.0
-            if age_ms > float(max_quote_age_ms):
-                return (None, None, f"stale_quote({age_ms:.0f}ms>{max_quote_age_ms}ms)")
+        if raw_quote.ts_utc is None:
+            return (None, None, "missing_quote_timestamp")
+        ts_aware = _parse_quote_timestamp_utc(raw_quote.ts_utc)
+        if ts_aware is None:
+            return (None, None, "invalid_quote_timestamp")
     elif isinstance(raw_quote, Mapping):
         raw_b = raw_quote.get("bid", raw_quote.get("bidPrice"))
         raw_a = raw_quote.get("ask", raw_quote.get("askPrice"))
         if raw_b is None or raw_a is None:
             return (None, None, "missing_bid_or_ask")
-        bid = float(raw_b)
-        ask = float(raw_a)
+        try:
+            bid = float(raw_b)
+            ask = float(raw_a)
+        except (TypeError, ValueError):
+            return (None, None, "non_numeric_bid_or_ask")
+        present_ts_keys = [key for key in _MAPPING_TS_KEYS if key in raw_quote]
+        if present_ts_keys:
+            parsed_any = False
+            for key in present_ts_keys:
+                raw_val = raw_quote[key]
+                if raw_val is None:
+                    continue
+                ts_aware = _parse_quote_timestamp_utc(raw_val)
+                if ts_aware is None:
+                    return (None, None, f"invalid_quote_timestamp({key})")
+                parsed_any = True
+                break
+            if not parsed_any:
+                return (None, None, "missing_quote_timestamp")
+        elif require_timestamp:
+            return (None, None, "missing_quote_timestamp")
     else:
         return (None, None, "invalid_quote_type")
+
+    if ts_aware is not None:
+        now_aware = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+        age_ms = (now_aware - ts_aware).total_seconds() * 1000.0
+        if age_ms < -abs(float(max_clock_skew_ms)):
+            return (None, None, f"future_clock_skew_quote({age_ms:.0f}ms<-{abs(float(max_clock_skew_ms)):.0f}ms)")
+        if age_ms > float(max_quote_age_ms):
+            return (None, None, f"stale_quote({age_ms:.0f}ms>{max_quote_age_ms}ms)")
 
     if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0.0 or ask <= 0.0:
         return (None, None, f"non_positive_or_non_finite_quote(bid={bid},ask={ask})")
@@ -620,6 +769,8 @@ class EtfSchwabLiveExecutor:
         bot_config: BotConfig | None = None,
         slippage_bps: float = 5.0,
         token_path: Path | None = None,
+        risk_reducing_exit_max_spread_pct: float = 0.05,
+        tca_store: TcaStore | None = None,
     ) -> None:
         self.client = client
         self.data_dir = Path(data_dir)
@@ -629,6 +780,8 @@ class EtfSchwabLiveExecutor:
         self.token_path = token_path or (self.data_dir / "schwab_token.json")
         self.log_path = self.data_dir / "etf_rebalance_log.jsonl"
         self.limiter = TokenBucketLimiter(max_per_minute=self.bot_config.schwab_max_req_per_min)
+        self.risk_reducing_exit_max_spread_pct = max(0.0, float(risk_reducing_exit_max_spread_pct))
+        self.tca_store = tca_store
 
     def _acquire_rate_slot(self) -> None:
         if not self.limiter.acquire():
@@ -780,11 +933,17 @@ class EtfSchwabLiveExecutor:
                 )
                 continue
 
+            effective_max_spread = (
+                max(self.bot_config.max_spread_pct, self.risk_reducing_exit_max_spread_pct)
+                if order.side == "SELL"
+                else self.bot_config.max_spread_pct
+            )
             bid, ask, quote_err = _validate_live_quote_nbbo(
                 raw_quote,
-                max_spread_pct=self.bot_config.max_spread_pct,
+                max_spread_pct=effective_max_spread,
                 max_quote_age_ms=self.bot_config.max_quote_age_ms,
                 now_utc=datetime.now(timezone.utc),
+                require_timestamp=not dry_run,
             )
             if quote_err is not None or bid is None or ask is None:
                 executions.append(
@@ -863,6 +1022,7 @@ class EtfSchwabLiveExecutor:
                 ack_status = str(ack.get("status", "SUBMITTED")).upper()
                 exec_status: Literal["FILLED", "PARTIALLY_FILLED", "SUBMITTED", "REJECTED"] = "SUBMITTED"
                 exec_shares = qty
+                info: Mapping[str, Any] = {}
 
                 if ack_status == "REJECTED":
                     exec_status = "REJECTED"
@@ -894,6 +1054,39 @@ class EtfSchwabLiveExecutor:
 
                 if order.side == "BUY" and exec_status != "REJECTED":
                     remaining_settled = max(0.0, remaining_settled - (qty * limit_px))
+                raw_fill_px = (
+                    info.get("avg_fill_price")
+                    or info.get("average_price")
+                    or info.get("fill_price")
+                    or ack.get("fill_price")
+                )
+                resolved_fill_px: float | None = None
+                if exec_status in ("FILLED", "PARTIALLY_FILLED") and exec_shares > 0:
+                    resolved_fill_px = (
+                        float(raw_fill_px)
+                        if raw_fill_px is not None and math.isfinite(float(raw_fill_px)) and float(raw_fill_px) > 0.0
+                        else float(limit_px)
+                    )
+                    if self.tca_store is not None:
+                        tca_oid = oid or f"etf-live-{trade_date.isoformat()}-{order.side.lower()}-{order.symbol}"
+                        _safe_record_tca(
+                            self.tca_store,
+                            FillTcaRecord(
+                                order_id=tca_oid,
+                                ts_utc=datetime.now(timezone.utc).isoformat(),
+                                venue="SCHWAB_LIVE",
+                                asset_bucket="equities_etf",
+                                symbol=order.symbol,
+                                side=order.side,
+                                quantity=float(exec_shares),
+                                arrival_bid=float(bid),
+                                arrival_ask=float(ask),
+                                fill_price=resolved_fill_px,
+                                commission_usd=commission_for_venue("ARCA"),
+                                strategy=order.sleeve,
+                                is_paper=False,
+                            ),
+                        )
                 executions.append(
                     EtfOrderExecution(
                         symbol=order.symbol,
@@ -901,6 +1094,7 @@ class EtfSchwabLiveExecutor:
                         requested_shares=order.shares,
                         executed_shares=exec_shares,
                         limit_price=limit_px,
+                        fill_price=resolved_fill_px,
                         status=exec_status,
                         order_id=oid,
                         sleeve=order.sleeve,

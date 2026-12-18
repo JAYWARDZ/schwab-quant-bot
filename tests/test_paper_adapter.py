@@ -145,8 +145,8 @@ def test_paper_adapter_sell_realism_otc_commissions_t1_settlement_and_scorecard(
     assert snap_t0["settled_cash"] == pytest.approx(1493.05)
     assert snap_t0["equity"] == pytest.approx(2000.0 + expected_net_pnl)
 
-    # Next trading day (T+1 = 2026-11-11) settles proceeds
-    assert ledger.available_settled_cash(datetime(2026, 11, 11, 15, 0, tzinfo=timezone.utc).date()) == pytest.approx(
+    # Next Fedwire settlement day (skipping 2026-11-11 Veterans Day -> 2026-11-12) settles proceeds
+    assert ledger.available_settled_cash(datetime(2026, 11, 12, 15, 0, tzinfo=timezone.utc).date()) == pytest.approx(
         2000.0 + expected_net_pnl
     )
 

@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any
+
+from schwab_bot.engine.ledger import UsMarketCalendar
 
 from schwab_bot.futures.engine import (
     CME_MICRO_SPECS,
@@ -60,9 +62,15 @@ def _assert_not_killed(data_dir: Path) -> None:
     if kill_path.exists():
         try:
             payload = json.loads(kill_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            payload = None
-        if isinstance(payload, dict) and payload.get("active") is True:
+        except (OSError, json.JSONDecodeError) as exc:
+            raise FuturesPaperHaltedError(
+                f"Track C futures paper blocked (fail-closed): corrupt or unreadable kill_switch.json ({exc})."
+            ) from exc
+        if not isinstance(payload, dict):
+            raise FuturesPaperHaltedError(
+                "Track C futures paper blocked (fail-closed): kill_switch.json must be a JSON object."
+            )
+        if payload.get("active") is True or payload.get("tripped") is True:
             raise FuturesPaperHaltedError(
                 "Track C futures paper blocked: emergency kill switch is ACTIVE (run `bot kill --reset` to clear)."
             )
@@ -76,11 +84,16 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _rth_bars_by_date(bars: list[FuturesBar], cfg: FuturesRiskConfig) -> dict[date, list[FuturesBar]]:
+    cal = UsMarketCalendar()
     out: dict[date, list[FuturesBar]] = {}
     for b in bars:
         dt_et = b.ts_utc.astimezone(ET_TZ)
-        if cfg.rth_start <= dt_et.time() <= cfg.hard_flat_time:
-            out.setdefault(dt_et.date(), []).append(b)
+        d_et = dt_et.date()
+        if not cal.is_trading_day(d_et):
+            continue
+        day_hard_flat = min(cfg.hard_flat_time, time(12, 55)) if cal.is_early_close(d_et) else cfg.hard_flat_time
+        if cfg.rth_start <= dt_et.time() <= day_hard_flat:
+            out.setdefault(d_et, []).append(b)
     return out
 
 
@@ -150,7 +163,12 @@ def run_futures_paper_step(
                 refresh=refresh,
             )
         sources[sym] = src
-        by_d = {d: bl for d, bl in _rth_bars_by_date(bars, cfg).items() if len(bl) >= min_rth_bars}
+        cal = UsMarketCalendar()
+        by_d = {
+            d: bl
+            for d, bl in _rth_bars_by_date(bars, cfg).items()
+            if len(bl) >= (max(6, int(min_rth_bars * 0.5)) if cal.is_early_close(d) else min_rth_bars)
+        }
         if not by_d:
             raise RuntimeError(f"No completed RTH sessions (>={min_rth_bars} bars) available for {sym}")
         rth_map[sym] = by_d

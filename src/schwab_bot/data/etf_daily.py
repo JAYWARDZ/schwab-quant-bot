@@ -74,6 +74,8 @@ def _dataframe_to_bars(df: pd.DataFrame) -> list[DailyBar]:
     for r in df.itertuples(index=False):
         raw_date = getattr(r, "date", None)
         if raw_date is None:
+            raw_date = getattr(r, "trade_date", None)
+        if raw_date is None:
             continue
         td = raw_date if isinstance(raw_date, date) and not isinstance(raw_date, datetime) else pd.Timestamp(raw_date).date()
         bars.append(
@@ -161,24 +163,17 @@ def _fetch_yahoo_daily_bars(
     end: date,
     timeout_sec: float = 15.0,
 ) -> list[DailyBar]:
-    span_days = max(5, (end - start).days + 5)
-    if span_days <= 30:
-        rng = "1mo"
-    elif span_days <= 90:
-        rng = "3mo"
-    elif span_days <= 180:
-        rng = "6mo"
-    elif span_days <= 365:
-        rng = "1y"
-    else:
-        rng = "5y"
+    p1_dt = datetime(start.year, start.month, start.day, tzinfo=timezone.utc) - timedelta(days=5)
+    p2_dt = datetime(end.year, end.month, end.day, tzinfo=timezone.utc) + timedelta(days=2)
+    p1 = max(0, int(p1_dt.timestamp()))
+    p2 = max(p1 + 86400, int(p2_dt.timestamp()))
     url = _YAHOO_CHART_URL_TEMPLATE.format(sym=symbol.strip().upper())
     resp = httpx.get(
         url,
-        params={"range": rng, "interval": "1d"},
+        params={"period1": p1, "period2": p2, "interval": "1d"},
         headers={"User-Agent": "Mozilla/5.0"},
         timeout=timeout_sec,
-        follow_redirects=True,
+        follow_redirects=False,
     )
     resp.raise_for_status()
     bars = parse_yahoo_chart_json(resp.json())
@@ -187,7 +182,7 @@ def _fetch_yahoo_daily_bars(
 
 def _fetch_stooq_bars(symbol: str, timeout_sec: float = 15.0) -> list[DailyBar]:
     url = _STOOQ_URL_TEMPLATE.format(sym=symbol.strip().lower())
-    resp = httpx.get(url, timeout=timeout_sec, follow_redirects=True)
+    resp = httpx.get(url, timeout=timeout_sec, follow_redirects=False)
     resp.raise_for_status()
     return parse_stooq_daily_csv(resp.text)
 
@@ -285,11 +280,15 @@ class EtfDailyDataLoader:
             return cached_bars
 
         if last_cached is not None:
-            safe_anchor = min(last_cached, finalized_cutoff)
-            fetch_start = safe_anchor + timedelta(days=1)
+            # Overlap the last 5 cached trading days so retroactive ex-dividend / split
+            # adjustments in adjusted-close history are detected immediately.
+            overlap_bars = cached_bars[-5:]
+            fetch_start = min(overlap_bars[0].trade_date, finalized_cutoff)
         else:
             fetch_start = end_date - timedelta(days=365 * 2)
         fetched: list[DailyBar] = []
+        winning_src: Literal["yahoo", "polygon", "stooq"] | None = None
+        all_stooq_cache: list[DailyBar] = []
         sources_to_try: list[Literal["yahoo", "polygon", "stooq"]]
         if source == "auto":
             sources_to_try = ["yahoo"]
@@ -308,9 +307,10 @@ class EtfDailyDataLoader:
                         raise RuntimeError("POLYGON_API_KEY is not configured")
                     fetched = self._polygon_fetcher(sym, fetch_start, end_date, api_key)
                 elif src == "stooq":
-                    all_stooq = self._stooq_fetcher(sym)
-                    fetched = [b for b in all_stooq if fetch_start <= b.trade_date <= end_date]
+                    all_stooq_cache = self._stooq_fetcher(sym)
+                    fetched = [b for b in all_stooq_cache if fetch_start <= b.trade_date <= end_date]
                 if fetched:
+                    winning_src = src
                     break
             except Exception as exc:
                 logger.warning("ETF daily refresh failed for %s (%s): %s", sym, src, exc)
@@ -318,7 +318,48 @@ class EtfDailyDataLoader:
         if not fetched:
             return cached_bars
 
-        merged = _normalize_bars(cached_bars + fetched)
+        adjustment_detected = False
+        if cached_bars:
+            cached_by_date = {b.trade_date: b for b in cached_bars}
+            for fb in fetched:
+                cb = cached_by_date.get(fb.trade_date)
+                if cb is not None and cb.close > 0.0 and abs((fb.close / cb.close) - 1.0) > 1e-4:
+                    adjustment_detected = True
+                    logger.info(
+                        "Adjusted-close drift detected for %s on %s (cached=%.4f vs fetched=%.4f); "
+                        "triggering clean full-history re-download.",
+                        sym,
+                        fb.trade_date.isoformat(),
+                        cb.close,
+                        fb.close,
+                    )
+                    break
+
+        merged: list[DailyBar] | None = None
+        if adjustment_detected and cached_bars and winning_src is not None:
+            full_start = min(cached_bars[0].trade_date, end_date - timedelta(days=365 * 2))
+            try:
+                full_fetched: list[DailyBar] = []
+                if winning_src == "yahoo":
+                    full_fetched = self._yahoo_fetcher(sym, full_start, end_date)
+                elif winning_src == "polygon":
+                    api_key = os.environ.get("POLYGON_API_KEY", "").strip()
+                    if api_key:
+                        full_fetched = self._polygon_fetcher(sym, full_start, end_date, api_key)
+                elif winning_src == "stooq":
+                    full_fetched = [b for b in all_stooq_cache if full_start <= b.trade_date <= end_date]
+                if full_fetched:
+                    merged = _normalize_bars(full_fetched)
+            except Exception as exc:
+                logger.warning(
+                    "Full-history re-download failed for %s (%s) after adjustment drift: %s",
+                    sym,
+                    winning_src,
+                    exc,
+                )
+
+        if merged is None:
+            merged = _normalize_bars(cached_bars + fetched)
         # Only persist finalized EOD bars to Parquet; keep unfinalized intraday bars in-memory only
         finalized_bars = [b for b in merged if b.trade_date <= finalized_cutoff]
         if finalized_bars:
@@ -408,7 +449,7 @@ def fetch_or_load_irx_yield_series(
     p1 = int(datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc).timestamp())
     p2 = int(datetime.now(timezone.utc).timestamp())
     try:
-        with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+        with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
             resp = client.get(
                 _YAHOO_CHART_URL_TEMPLATE.format(sym="^IRX"),
                 params={"period1": p1, "period2": p2, "interval": "1d"},

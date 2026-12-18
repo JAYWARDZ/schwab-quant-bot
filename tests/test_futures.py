@@ -91,7 +91,7 @@ def test_orb_worst_case_stop_priority_and_exact_net_pnl():
 def test_daily_kill_switch_locks_out_second_trade_and_eod_flattens():
     # Daily loss limit = $20; first trade stops out for >$20 -> MUST lock out any second entry same day!
     day = _make_day_bars(
-        "2026-12-12",
+        "2026-12-15",
         [
             (6000.0, 6004.0, 6000.0, 6002.0, 500),  # 09:30
             (6002.0, 6004.0, 6000.0, 6003.0, 500),  # 09:35

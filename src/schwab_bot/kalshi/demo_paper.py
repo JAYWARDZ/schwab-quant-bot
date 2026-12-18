@@ -8,6 +8,7 @@ and sub-second cancel-on-news protection, and cancels all resting quotes on exit
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 import uuid
@@ -56,6 +57,7 @@ class KalshiDemoPaperConfig:
     penny_improve_min_spread_ticks: int = 0
     duration_sec: float = 30.0
     max_tickers: int = 2
+    order_ttl_sec: int = 30
     dry_run: bool = False
 
 
@@ -65,6 +67,7 @@ class _RestingSideOrder:
     side: Literal["yes", "no"]
     price_cents: int
     count: int
+    cancel_pending: bool = False
 
 
 @dataclass
@@ -589,10 +592,10 @@ class _TickerQuoteController:
         self.events: list[dict[str, Any]] = []
         self.errors: list[str] = []
 
-    def _cancel_side(self, side: Literal["yes", "no"], reason: str) -> None:
+    def _cancel_side(self, side: Literal["yes", "no"], reason: str) -> bool:
         cur = self.resting.get(side)
         if cur is None:
-            return
+            return True
         if self.cfg.dry_run:
             self.orders_canceled += 1
             self.events.append(
@@ -606,7 +609,7 @@ class _TickerQuoteController:
                 }
             )
             self.resting[side] = None
-            return
+            return True
         try:
             self.client.cancel_order(cur.order_id, market_ticker=self.ticker)
             self.orders_canceled += 1
@@ -620,10 +623,30 @@ class _TickerQuoteController:
                     "reason": reason,
                 }
             )
-        except Exception as exc:
-            self.errors.append(f"cancel {self.ticker} {side} {cur.order_id}: {exc}")
-        finally:
             self.resting[side] = None
+            return True
+        except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code == 404:
+                # Order already gone/filled/expired server-side -> clear local resting state
+                # so the controller recovers cleanly instead of sticking in cancel_pending forever.
+                self.resting[side] = None
+                self.events.append(
+                    {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "ticker": self.ticker,
+                        "event": "CANCELED_404_ALREADY_GONE",
+                        "side": side,
+                        "order_id": cur.order_id,
+                        "reason": reason,
+                    }
+                )
+                return True
+            # FAIL CLOSED for all other errors (5xx, 429, timeout, network):
+            # NEVER wipe self.resting[side] when cancel fails!
+            cur.cancel_pending = True
+            self.errors.append(f"cancel {self.ticker} {side} {cur.order_id}: {exc}")
+            return False
 
     def cancel_all(self, reason: str) -> None:
         self._cancel_side("yes", reason)
@@ -650,11 +673,23 @@ class _TickerQuoteController:
             return
 
         cur = self.resting.get(side)
-        if cur is not None and cur.price_cents == target_cents and cur.count == qty:
+        if (
+            cur is not None
+            and not cur.cancel_pending
+            and cur.price_cents == target_cents
+            and cur.count == qty
+        ):
             return  # Already resting at desired price; preserve queue priority
 
         if cur is not None:
-            self._cancel_side(side, f"reprice_{cur.price_cents}c_to_{target_cents}c")
+            cancel_reason = (
+                f"retry_cancel_{cur.price_cents}c_to_{target_cents}c"
+                if cur.cancel_pending
+                else f"reprice_{cur.price_cents}c_to_{target_cents}c"
+            )
+            if not self._cancel_side(side, cancel_reason):
+                # Do NOT place a replacement order while prior resting order failed to cancel!
+                return
 
         cid = str(uuid.uuid4())
         if self.cfg.dry_run:
@@ -679,14 +714,27 @@ class _TickerQuoteController:
             return
 
         try:
-            resp = self.client.place_passive_limit_order(
-                ticker=self.ticker,
-                side=side,
-                count=qty,
-                price_cents=target_cents,
-                post_only=True,
-                client_order_id=cid,
-            )
+            place_kwargs: dict[str, Any] = {
+                "ticker": self.ticker,
+                "side": side,
+                "count": qty,
+                "price_cents": target_cents,
+                "post_only": True,
+                "client_order_id": cid,
+            }
+            if int(self.cfg.order_ttl_sec) > 0:
+                exp_ts = int(time.time()) + int(self.cfg.order_ttl_sec)
+                try:
+                    sig = inspect.signature(self.client.place_passive_limit_order)
+                    accepts_exp = "expiration_ts" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_exp = False
+                if accepts_exp:
+                    place_kwargs["expiration_ts"] = exp_ts
+            resp = self.client.place_passive_limit_order(**place_kwargs)
             order_obj = resp.get("order") if isinstance(resp.get("order"), dict) else resp
             oid = str(order_obj.get("order_id") or cid)
             status = str(order_obj.get("status", "resting"))

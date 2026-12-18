@@ -8,10 +8,14 @@ into a cumulative equity curve and window breakdown persisted at
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from schwab_bot.engine.portfolio_risk import GlobalKillSwitch
 
 
 class KalshiPaperHaltedError(RuntimeError):
@@ -19,23 +23,41 @@ class KalshiPaperHaltedError(RuntimeError):
 
 
 def assert_kalshi_not_killed(data_dir: Path) -> None:
-    kill_path = Path(data_dir) / "kill_switch.json"
-    if kill_path.exists():
-        try:
-            payload = json.loads(kill_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            payload = None
-        if isinstance(payload, dict) and payload.get("active") is True:
-            raise KalshiPaperHaltedError(
-                "Track B Kalshi paper blocked: emergency kill switch is ACTIVE (run `bot kill --reset` to clear)."
-            )
+    ks = GlobalKillSwitch(Path(data_dir) / "kill_switch.json")
+    if ks.is_tripped():
+        state = ks.read_state() or {}
+        reason = state.get("reason")
+        suffix = f" ({reason})" if reason else ""
+        raise KalshiPaperHaltedError(
+            f"Track B Kalshi paper blocked: emergency kill switch is ACTIVE{suffix} (run `bot kill --reset` to clear)."
+        )
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    serialized = json.dumps(payload, indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def sync_kalshi_paper_portfolio(

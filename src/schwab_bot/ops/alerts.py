@@ -10,11 +10,16 @@ Monitors Mission Gate operational safety invariants:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import shutil
+import tempfile
+import time as py_time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -58,11 +63,84 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _read_json_strict(path: Path) -> tuple[bool, dict[str, Any] | None, str | None]:
+    """Read a JSON object fail-closed, distinguishing missing files from corrupt ones."""
+    if not path.exists():
+        return False, None, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return True, None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(raw, dict):
+        return True, None, f"expected JSON object, got {type(raw).__name__}"
+    return True, raw, None
+
+
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    serialized = json.dumps(payload, indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def check_clock_drift_seconds(
+    server_http_date: str,
+    max_drift_sec: float = 2.0,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[bool, float]:
+    """Validate local UTC clock against an authoritative HTTP Date header (fail-closed)."""
+    if not isinstance(server_http_date, str) or not server_http_date.strip():
+        return False, float("inf")
+    if not isinstance(max_drift_sec, (int, float)) or isinstance(max_drift_sec, bool):
+        return False, float("inf")
+    if not math.isfinite(max_drift_sec) or max_drift_sec < 0.0:
+        return False, float("inf")
+
+    raw = server_http_date.strip()
+    server_dt: datetime | None = None
+    try:
+        server_dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        server_dt = None
+    if server_dt is None:
+        try:
+            server_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return False, float("inf")
+
+    if server_dt.tzinfo is None:
+        server_dt = server_dt.replace(tzinfo=timezone.utc)
+    else:
+        server_dt = server_dt.astimezone(timezone.utc)
+
+    local_dt = (
+        datetime.now(timezone.utc)
+        if now_utc is None
+        else (now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc))
+    )
+    drift_sec = abs((local_dt - server_dt).total_seconds())
+    return (drift_sec <= float(max_drift_sec)), drift_sec
 
 
 def _redact(text: str, secrets: list[str]) -> str:
@@ -117,7 +195,7 @@ def dispatch_ops_alert(
 
     if webhook_url:
         try:
-            with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+            with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
                 resp = client.post(
                     webhook_url,
                     json={
@@ -137,7 +215,7 @@ def dispatch_ops_alert(
     if ntfy_url:
         try:
             prio = "urgent" if severity == "CRITICAL" else ("high" if severity == "WARNING" else "default")
-            with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+            with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
                 resp = client.post(
                     ntfy_url,
                     content=message.encode("utf-8"),
@@ -150,7 +228,7 @@ def dispatch_ops_alert(
 
     if tg_token and tg_chat:
         try:
-            with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
+            with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
                 resp = client.post(
                     f"https://api.telegram.org/bot{tg_token}/sendMessage",
                     json={"chat_id": tg_chat, "text": formatted},
@@ -185,6 +263,7 @@ def evaluate_ops_health(
     token_warn_hours: float = 48.0,
     notify: bool = False,
     env: Mapping[str, str] | None = None,
+    required_tracks: tuple[str, ...] = (),
 ) -> OpsHealthReport:
     """Evaluate all Mission Gate operational health checks and optionally dispatch alerts."""
     data_dir = Path(data_dir)
@@ -197,16 +276,41 @@ def evaluate_ops_health(
     expected_iso = expected_td.isoformat()
     checks: list[OpsCheckItem] = []
 
-    # 1. Kill switch & halt state
-    ks = _read_json(data_dir / "kill_switch.json")
-    etf_state = _read_json(data_dir / "etf_paper_state.json")
-    if (ks and ks.get("active") is True) or (etf_state and etf_state.get("halted") is True):
+    env_map = os.environ if env is None else env
+    live_confirmed = env_map.get("LIVE_TRADING_CONFIRMED", "").strip().lower() == "true"
+
+    # 1. Kill switch & halt state (fail-closed on corrupt/ambiguous JSON)
+    ks_exists, ks, ks_err = _read_json_strict(data_dir / "kill_switch.json")
+    etf_exists, etf_state, etf_err = _read_json_strict(data_dir / "etf_paper_state.json")
+    ks_tripped = False
+    if ks_exists:
+        if ks_err is not None or ks is None:
+            ks_tripped = True
+        elif ks.get("active") is True or ks.get("tripped") is True:
+            ks_tripped = True
+        elif not (
+            ("active" in ks or "tripped" in ks)
+            and ks.get("active", False) is False
+            and ks.get("tripped", False) is False
+        ):
+            ks_tripped = True
+    etf_halted = bool(etf_exists and (etf_err is not None or etf_state is None or etf_state.get("halted") is True))
+    if ks_tripped or etf_halted:
+        detail_parts: list[str] = []
+        if ks_exists and (ks_err is not None or ks is None):
+            detail_parts.append(f"kill_switch.json unreadable/corrupt (fail-closed): {ks_err}")
+        elif ks_tripped:
+            detail_parts.append("Emergency kill switch is ACTIVE.")
+        if etf_exists and (etf_err is not None or etf_state is None):
+            detail_parts.append(f"etf_paper_state.json unreadable/corrupt (fail-closed): {etf_err}")
+        elif etf_halted:
+            detail_parts.append("ETF paper halt is ACTIVE.")
         checks.append(
             OpsCheckItem(
                 name="kill_switch",
                 severity="CRITICAL",
                 ok=False,
-                detail="Emergency kill switch or ETF paper halt is ACTIVE.",
+                detail=" ".join(detail_parts),
             )
         )
     else:
@@ -261,6 +365,15 @@ def evaluate_ops_health(
                     detail=f"Schwab token file unreadable/corrupt: {exc}",
                 )
             )
+    elif live_confirmed:
+        checks.append(
+            OpsCheckItem(
+                name="schwab_oauth",
+                severity="CRITICAL",
+                ok=False,
+                detail="LIVE_TRADING_CONFIRMED=true but schwab_token.json is MISSING — run `bot schwab-auth` immediately.",
+            )
+        )
     else:
         checks.append(
             OpsCheckItem(
@@ -271,7 +384,7 @@ def evaluate_ops_health(
             )
         )
 
-    # 3. Dead-man cron freshness across all scheduled paper tracks
+    # 3. Dead-man cron freshness across all scheduled paper tracks (fail-closed on corrupt JSON)
     monitored_tracks: tuple[tuple[str, str, AlertSeverity], ...] = (
         ("track_a_etf", "etf_paper_state.json", "CRITICAL"),
         ("core_blend", "core_blend_paper_state.json", "WARNING"),
@@ -279,9 +392,39 @@ def evaluate_ops_health(
         ("track_c_futures", "futures_paper_state.json", "WARNING"),
         ("track_b_kalshi", "kalshi_paper_portfolio_state.json", "WARNING"),
     )
+    required_set = {str(t).strip() for t in required_tracks if str(t).strip()}
+    known_track_names = {t[0] for t in monitored_tracks}
+    for unknown_req in sorted(required_set - known_track_names):
+        checks.append(
+            OpsCheckItem(
+                name=f"cron_{unknown_req}",
+                severity="CRITICAL",
+                ok=False,
+                detail=f"Unknown required track configured (fail-closed): {unknown_req}",
+            )
+        )
     for track_name, fname, miss_sev in monitored_tracks:
-        st_obj = _read_json(data_dir / fname)
-        if st_obj is None:
+        exists, st_obj, read_err = _read_json_strict(data_dir / fname)
+        if not exists:
+            if track_name in required_set:
+                checks.append(
+                    OpsCheckItem(
+                        name=f"cron_{track_name}",
+                        severity="CRITICAL",
+                        ok=False,
+                        detail=f"Required track state file missing/deleted (fail-closed): {fname}",
+                    )
+                )
+            continue
+        if read_err is not None or st_obj is None:
+            checks.append(
+                OpsCheckItem(
+                    name=f"cron_{track_name}",
+                    severity="CRITICAL",
+                    ok=False,
+                    detail=f"{fname} unreadable/corrupt JSON (fail-closed): {read_err}",
+                )
+            )
             continue
         last_td = str(st_obj.get("last_trade_date") or "")
         if not last_td or last_td < expected_iso:
@@ -303,27 +446,139 @@ def evaluate_ops_health(
                 )
             )
 
-    # 4. Live News/VIX Shield posture & error check
-    ns = _read_json(data_dir / "news_shield_latest.json")
-    if ns is not None:
-        ns_status = str(ns.get("status", "GREEN")).upper()
-        ns_err = ns.get("error")
-        if ns_status == "RED" or ns_err:
+    # 4. Live News/VIX Shield posture, corrupt JSON, error, and >24h staleness check
+    ns_path = data_dir / "news_shield_latest.json"
+    ns_exists, ns, ns_read_err = _read_json_strict(ns_path)
+    if ns_exists:
+        if ns_read_err is not None or ns is None:
             checks.append(
                 OpsCheckItem(
                     name="news_shield",
-                    severity="WARNING",
+                    severity="CRITICAL",
                     ok=False,
-                    detail=f"News Shield {ns_status}" + (f" | error={ns_err}" if ns_err else ""),
+                    detail=f"news_shield_latest.json unreadable/corrupt JSON (fail-closed): {ns_read_err}",
+                )
+            )
+        else:
+            ns_status = str(ns.get("status", "GREEN")).upper()
+            ns_err = ns.get("error")
+            stale_detail: str | None = None
+            raw_ts = ns.get("evaluated_at_utc") or ns.get("ts_utc") or ns.get("updated_at_utc")
+            if raw_ts is not None:
+                try:
+                    parsed_ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                    if parsed_ts.tzinfo is None:
+                        parsed_ts = parsed_ts.replace(tzinfo=timezone.utc)
+                    age_sec = (cur_et.astimezone(timezone.utc) - parsed_ts.astimezone(timezone.utc)).total_seconds()
+                    if age_sec > 24.0 * 3600.0:
+                        stale_detail = f"stale ({age_sec / 3600.0:.1f}h old > 24.0h threshold)"
+                except ValueError:
+                    stale_detail = f"unparseable timestamp ({raw_ts!r})"
+            else:
+                try:
+                    mtime_age_sec = py_time.time() - ns_path.stat().st_mtime
+                    if mtime_age_sec > 24.0 * 3600.0:
+                        stale_detail = f"stale file mtime ({mtime_age_sec / 3600.0:.1f}h old > 24.0h threshold)"
+                except OSError:
+                    pass
+
+            if ns_status == "RED" or ns_err or stale_detail:
+                parts = [f"News Shield {ns_status}"]
+                if ns_err:
+                    parts.append(f"error={ns_err}")
+                if stale_detail:
+                    parts.append(stale_detail)
+                checks.append(
+                    OpsCheckItem(
+                        name="news_shield",
+                        severity="WARNING",
+                        ok=False,
+                        detail=" | ".join(parts),
+                    )
+                )
+            else:
+                checks.append(
+                    OpsCheckItem(
+                        name="news_shield",
+                        severity="INFO",
+                        ok=True,
+                        detail=f"News Shield {ns_status} (VIX={ns.get('vix')}, VIX3M={ns.get('vix3m')}).",
+                    )
+                )
+
+    # 5. Disk free space check (< 500 MiB -> CRITICAL)
+    min_free_bytes = 500 * 1024 * 1024
+    try:
+        disk_target = data_dir if data_dir.exists() else (data_dir.parent if data_dir.parent.exists() else Path("."))
+        free_bytes = int(shutil.disk_usage(disk_target).free)
+        free_mib = free_bytes / (1024 * 1024)
+        if free_bytes < min_free_bytes:
+            checks.append(
+                OpsCheckItem(
+                    name="disk_free",
+                    severity="CRITICAL",
+                    ok=False,
+                    detail=f"Low disk space on {disk_target}: {free_mib:.1f} MiB free (< 500.0 MiB threshold).",
                 )
             )
         else:
             checks.append(
                 OpsCheckItem(
-                    name="news_shield",
+                    name="disk_free",
                     severity="INFO",
                     ok=True,
-                    detail=f"News Shield {ns_status} (VIX={ns.get('vix')}, VIX3M={ns.get('vix3m')}).",
+                    detail=f"Disk space healthy ({free_mib:.1f} MiB free).",
+                )
+            )
+    except OSError as exc:
+        checks.append(
+            OpsCheckItem(
+                name="disk_free",
+                severity="CRITICAL",
+                ok=False,
+                detail=f"Disk usage check failed (fail-closed): {exc}",
+            )
+        )
+
+    # 6. Authoritative clock-drift validation when OPS_CLOCK_REF_URL is configured
+    clock_ref_url = env_map.get("OPS_CLOCK_REF_URL", "").strip()
+    if clock_ref_url:
+        try:
+            with httpx.Client(timeout=3.0, follow_redirects=False) as client:
+                resp = client.head(clock_ref_url)
+                resp.raise_for_status()
+                server_date = resp.headers.get("Date") or resp.headers.get("date") or ""
+            clk_ok, drift_sec = check_clock_drift_seconds(
+                server_date,
+                max_drift_sec=2.0,
+                now_utc=cur_et.astimezone(timezone.utc),
+            )
+            if not clk_ok:
+                drift_txt = f"{drift_sec:.2f}s" if math.isfinite(drift_sec) else "invalid/missing Date header"
+                checks.append(
+                    OpsCheckItem(
+                        name="clock_drift",
+                        severity="CRITICAL",
+                        ok=False,
+                        detail=f"Clock drift exceeded 2.0s threshold (fail-closed): {drift_txt}.",
+                    )
+                )
+            else:
+                checks.append(
+                    OpsCheckItem(
+                        name="clock_drift",
+                        severity="INFO",
+                        ok=True,
+                        detail=f"Clock synchronized within {drift_sec:.2f}s (<= 2.0s threshold).",
+                    )
+                )
+        except Exception as exc:
+            checks.append(
+                OpsCheckItem(
+                    name="clock_drift",
+                    severity="CRITICAL",
+                    ok=False,
+                    detail=f"Clock reference unreachable (fail-closed): {_redact(f'{type(exc).__name__}: {exc}', [clock_ref_url])}",
                 )
             )
 
@@ -341,8 +596,19 @@ def evaluate_ops_health(
             "\n".join(failed_lines),
             severity=overall,
             data_dir=data_dir,
-            env=env,
+            env=env_map,
         )
+    elif notify and overall == "OK":
+        heartbeat_url = env_map.get("OPS_HEARTBEAT_URL", "").strip()
+        if heartbeat_url:
+            try:
+                with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+                    resp = client.get(heartbeat_url)
+                    resp.raise_for_status()
+                dispatched.append("heartbeat")
+            except Exception:
+                # Never crash watchdog on transient heartbeat outage; dead-man receiver will alert if missed
+                pass
 
     report = OpsHealthReport(
         checked_at_utc=datetime.now(timezone.utc).isoformat(),

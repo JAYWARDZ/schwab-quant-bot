@@ -4,7 +4,8 @@ Mission Gate Alignment:
 - Strictly regulated traditional ETFs & single-leg cash-secured options (zero leverage, $0 Schwab ETF
   commissions, 100% cash-backed collateral in SGOV Treasuries).
 - Method #3a (Daily Macro Trend, Long-Only): Weekly inverse-volatility multi-asset trend across
-  equities, bonds, gold, commodities, and USD (`SPY, QQQ, TLT, GLD, DBC, XLE, UUP, EFA, SMH`),
+  equities, bonds, gold, commodities, and USD (`SPY, QQQ, TLT, GLD, PDBC, XLE, UUP, EFA, SMH` —
+  using 1940-Act 1099-DIV `PDBC` instead of Schedule K-1 partnership `DBC`),
   with unallocated capital swept into `SGOV`. Proven +8.76%/yr, 12.9% max DD (10.9% max DD blended
   50/50 with Track A + VIX/VIX3M), positive in both 2008 (+8.2%) and 2022 (+2.9%).
 - Method #4 (1-Leg Cash-Secured ETF Wheel): Single-leg 25-delta OTM put gated by SMA200 + VIX<VIX3M,
@@ -16,10 +17,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
@@ -36,12 +39,14 @@ from schwab_bot.options.xsp_overlay import (
     find_strike_for_put_delta,
 )
 
+_ET_TZ = ZoneInfo("America/New_York")
+
 DEFAULT_MACRO_TREND_UNIVERSE: tuple[str, ...] = (
     "SPY",
     "QQQ",
     "TLT",
     "GLD",
-    "DBC",
+    "PDBC",  # 1940-Act 1099-DIV commodity ETF (replaces Schedule K-1 partnership DBC)
     "XLE",
     "UUP",
     "EFA",
@@ -136,7 +141,7 @@ def load_or_fetch_macro_daily_bars(
         params={"period1": p1, "period2": p2, "interval": "1d"},
         headers={"User-Agent": "Mozilla/5.0"},
         timeout=15.0,
-        follow_redirects=True,
+        follow_redirects=False,
     )
     resp.raise_for_status()
     res = (((resp.json() or {}).get("chart") or {}).get("result") or [{}])[0]
@@ -148,9 +153,10 @@ def load_or_fetch_macro_daily_bars(
         if None in (o, h, l, c, a) or float(c) <= 0.0 or float(a) <= 0.0:
             continue
         fac = float(a) / float(c)
-        d = datetime.fromtimestamp(int(t), tz=timezone.utc).date()
+        d = datetime.fromtimestamp(int(t), tz=timezone.utc).astimezone(_ET_TZ).date()
         rows.append(
             {
+                "date": d,
                 "trade_date": d.isoformat(),
                 "open": float(o) * fac,
                 "high": float(h) * fac,
@@ -161,7 +167,9 @@ def load_or_fetch_macro_daily_bars(
         )
     if rows:
         df = pd.DataFrame(rows).drop_duplicates(subset=["trade_date"], keep="last")
-        df.to_parquet(target_path, index=False)
+        tmp_path = target_path.with_suffix(".parquet.tmp")
+        df.to_parquet(tmp_path, index=False)
+        os.replace(tmp_path, target_path)
     return [
         DailyBar(
             trade_date=date.fromisoformat(x["trade_date"]),

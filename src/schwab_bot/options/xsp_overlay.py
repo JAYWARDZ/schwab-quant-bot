@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
@@ -32,6 +34,7 @@ from schwab_bot.engine.etf_swing import (
 DEFAULT_YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart"
 SCHWAB_OPTION_FEE_PER_LEG_USD = 0.65
 CONTRACT_MULTIPLIER = 100.0
+_ET_TZ = ZoneInfo("America/New_York")
 
 
 def _norm_cdf(x: float) -> float:
@@ -113,7 +116,7 @@ def fetch_or_load_vix_series(
     p1 = int(datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc).timestamp())
     p2 = int(datetime.now(timezone.utc).timestamp())
     try:
-        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
             resp = client.get(
                 f"{DEFAULT_YAHOO_CHART_URL}/{yahoo_symbol}",
                 params={"period1": p1, "period2": p2, "interval": "1d"},
@@ -136,12 +139,14 @@ def fetch_or_load_vix_series(
         c_f = float(raw_c)
         if c_f <= 0.0:
             continue
-        d = datetime.fromtimestamp(int(raw_t), tz=timezone.utc).date()
+        d = datetime.fromtimestamp(int(raw_t), tz=timezone.utc).astimezone(_ET_TZ).date()
         rows.append({"trade_date": d.isoformat(), "close": c_f})
 
     if rows:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(rows).drop_duplicates(subset=["trade_date"], keep="last").to_parquet(cache_path, index=False)
+        tmp_path = cache_path.with_suffix(".parquet.tmp")
+        pd.DataFrame(rows).drop_duplicates(subset=["trade_date"], keep="last").to_parquet(tmp_path, index=False)
+        os.replace(tmp_path, cache_path)
     return {date.fromisoformat(r["trade_date"]): float(r["close"]) for r in rows}
 
 

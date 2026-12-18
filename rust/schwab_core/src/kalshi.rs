@@ -111,6 +111,27 @@ impl KalshiL2Book {
         Ok(())
     }
 
+    /// Strict sequence-contiguous delta application. Returns Err on any sequence gap or
+    /// stale/out-of-order seq (`last_seq > 0 && seq != last_seq + 1`) so WS callers can
+    /// immediately trigger CANCEL_ALL + snapshot resync.
+    pub fn apply_delta_strict(
+        &mut self,
+        side: ContractSide,
+        price_ticks: i64,
+        delta_qty: i64,
+        seq: u64,
+    ) -> Result<(), String> {
+        if self.last_seq > 0 && seq != self.last_seq + 1 {
+            return Err(format!(
+                "kalshi_seq_gap on {}: expected {}, got {}",
+                self.market_ticker,
+                self.last_seq + 1,
+                seq
+            ));
+        }
+        self.apply_delta(side, price_ticks, delta_qty, seq)
+    }
+
     pub fn best_yes_bid(&self) -> Option<(i64, i64)> {
         self.yes_bids.iter().next_back().map(|(&p, &q)| (p, q))
     }
@@ -412,6 +433,106 @@ pub fn scan_exhaustive_bracket_arb(
             max_sets: min_no_qty,
             legs: no_legs,
         });
+    }
+
+    None
+}
+
+/// Scans an exhaustive mutually exclusive bracket group using exact integer parabolic
+/// Kalshi fees (`kalshi_fee_ticks`), preventing underpriced flat-fee buffers from flagging
+/// unprofitable mid-price trades as arbs (1:1 twin of Python `scan_exhaustive_bracket_arb_exact_fees`).
+pub fn scan_exhaustive_bracket_arb_exact_fees(
+    books: &[&KalshiL2Book],
+    eval_sets: i64,
+    rate_bps: i64,
+) -> Option<BracketArbOpportunity> {
+    if books.len() < 2 {
+        return None;
+    }
+    let req_sets = eval_sets.max(1);
+    let eff_rate_bps = rate_bps.max(0);
+
+    // Strategy 1: Buy YES across every bracket (payout = $1.00 per set)
+    let mut sum_yes_asks: i64 = 0;
+    let mut min_yes_qty: i64 = i64::MAX;
+    let mut yes_legs: Vec<(String, ContractSide, i64)> = Vec::with_capacity(books.len());
+    let mut all_yes_valid = true;
+
+    for book in books {
+        if let Some((ask_px, ask_qty)) = book.best_yes_ask() {
+            sum_yes_asks += ask_px;
+            min_yes_qty = min_yes_qty.min(ask_qty);
+            yes_legs.push((book.market_ticker.clone(), ContractSide::Yes, ask_px));
+        } else {
+            all_yes_valid = false;
+            break;
+        }
+    }
+
+    if all_yes_valid && min_yes_qty > 0 {
+        let sets = req_sets.min(min_yes_qty);
+        let total_fee_for_sets: i64 = yes_legs
+            .iter()
+            .map(|(_, _, px)| kalshi_fee_ticks(sets, *px, eff_rate_bps))
+            .sum();
+        let total_cost_for_sets = sets * sum_yes_asks + total_fee_for_sets;
+        let payout_for_sets = sets * DOLLAR_TICKS;
+        if total_cost_for_sets < payout_for_sets {
+            let fee_per_set = (total_fee_for_sets + sets - 1) / sets;
+            let total_cost_per_set = sum_yes_asks + fee_per_set;
+            let edge_per_set = DOLLAR_TICKS - total_cost_per_set;
+            if edge_per_set > 0 {
+                return Some(BracketArbOpportunity {
+                    kind: "BUY_ALL_YES_UNDERROUND",
+                    total_cost_ticks: total_cost_per_set,
+                    edge_ticks_per_set: edge_per_set,
+                    max_sets: min_yes_qty,
+                    legs: yes_legs,
+                });
+            }
+        }
+    }
+
+    // Strategy 2: Buy NO across every bracket (payout = (N - 1) * $1.00 per set)
+    let mut sum_no_asks: i64 = 0;
+    let mut min_no_qty: i64 = i64::MAX;
+    let mut no_legs: Vec<(String, ContractSide, i64)> = Vec::with_capacity(books.len());
+    let mut all_no_valid = true;
+
+    for book in books {
+        if let Some((no_ask_px, no_ask_qty)) = book.best_no_ask() {
+            sum_no_asks += no_ask_px;
+            min_no_qty = min_no_qty.min(no_ask_qty);
+            no_legs.push((book.market_ticker.clone(), ContractSide::No, no_ask_px));
+        } else {
+            all_no_valid = false;
+            break;
+        }
+    }
+
+    if all_no_valid && min_no_qty > 0 {
+        let sets = req_sets.min(min_no_qty);
+        let total_fee_for_sets: i64 = no_legs
+            .iter()
+            .map(|(_, _, px)| kalshi_fee_ticks(sets, *px, eff_rate_bps))
+            .sum();
+        let guaranteed_no_payout = (books.len() as i64 - 1) * DOLLAR_TICKS;
+        let total_cost_for_sets = sets * sum_no_asks + total_fee_for_sets;
+        let payout_for_sets = sets * guaranteed_no_payout;
+        if total_cost_for_sets < payout_for_sets {
+            let fee_per_set = (total_fee_for_sets + sets - 1) / sets;
+            let total_cost_per_set = sum_no_asks + fee_per_set;
+            let edge_per_set = guaranteed_no_payout - total_cost_per_set;
+            if edge_per_set > 0 {
+                return Some(BracketArbOpportunity {
+                    kind: "BUY_ALL_NO_OVERROUND",
+                    total_cost_ticks: total_cost_per_set,
+                    edge_ticks_per_set: edge_per_set,
+                    max_sets: min_no_qty,
+                    legs: no_legs,
+                });
+            }
+        }
     }
 
     None
@@ -881,5 +1002,48 @@ mod tests {
             }
             other => panic!("Expected inventory-flattening YES bid only, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_apply_delta_strict_rejects_seq_gap_and_exact_fee_arb_blocks_false_arbs() {
+        // 1. Strict sequence-gap check: contiguous ok, gap or duplicate rejected without mutating book
+        let mut book = KalshiL2Book::new("KXSPX-SEQ");
+        book.apply_snapshot(&[(4_800, 25)], &[(5_000, 30)], 10);
+        assert!(book.apply_delta_strict(ContractSide::Yes, 4_800, 5, 11).is_ok());
+        assert_eq!(book.best_yes_bid(), Some((4_800, 30)));
+        assert_eq!(book.last_seq, 11);
+
+        // Sequence gap (11 -> 13) MUST return Err and leave book untouched
+        let gap_err = book.apply_delta_strict(ContractSide::Yes, 4_800, -30, 13);
+        assert!(gap_err.is_err());
+        assert_eq!(book.best_yes_bid(), Some((4_800, 30)));
+        assert_eq!(book.last_seq, 11);
+
+        // Duplicate/stale sequence (11 -> 11) MUST also return Err
+        assert!(book.apply_delta_strict(ContractSide::No, 5_000, -10, 11).is_err());
+        assert_eq!(book.best_no_bid(), Some((5_000, 30)));
+
+        // 2. Exact parabolic taker fees reject false 98c underround that 50-tick flat fee accepted
+        let mut b1 = KalshiL2Book::new("KXFED-A");
+        let mut b2 = KalshiL2Book::new("KXFED-B");
+        let mut b3 = KalshiL2Book::new("KXFED-C");
+        // YES asks = 30c + 35c + 33c = 98c (200 ticks gross edge)
+        b1.apply_snapshot(&[(2_800, 20)], &[(7_000, 20)], 1);
+        b2.apply_snapshot(&[(3_300, 20)], &[(6_500, 20)], 1);
+        b3.apply_snapshot(&[(3_100, 20)], &[(6_700, 20)], 1);
+        // Flat 50 ticks/leg (= 150 ticks) falsely sees +50 tick arb:
+        assert!(scan_exhaustive_bracket_arb(&[&b1, &b2, &b3], 50).is_some());
+        // Exact parabolic taker fees (700 bps): 10 sets cost ~4.7c/set in fees -> NO arb!
+        assert!(scan_exhaustive_bracket_arb_exact_fees(&[&b1, &b2, &b3], 10, KALSHI_TAKER_FEE_RATE_BPS).is_none());
+
+        // True deep underround (20c + 40c + 30c = 90c -> 10c gross > ~4.5c taker fees) STILL triggers!
+        b1.apply_snapshot(&[(1_800, 20)], &[(8_000, 20)], 2);
+        b2.apply_snapshot(&[(3_800, 20)], &[(6_000, 15)], 2);
+        b3.apply_snapshot(&[(2_800, 20)], &[(7_000, 25)], 2);
+        let real_arb = scan_exhaustive_bracket_arb_exact_fees(&[&b1, &b2, &b3], 10, KALSHI_TAKER_FEE_RATE_BPS)
+            .expect("expected real arb after exact taker fees");
+        assert_eq!(real_arb.kind, "BUY_ALL_YES_UNDERROUND");
+        assert_eq!(real_arb.max_sets, 15);
+        assert!(real_arb.edge_ticks_per_set > 0 && real_arb.edge_ticks_per_set < 1_000);
     }
 }

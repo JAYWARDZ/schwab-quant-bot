@@ -165,22 +165,22 @@ def test_ledger_persistence_price_improvement_submin_slots_and_reconciliation(tm
     alloc_low = ledger.compute_slot_allocation(date(2026, 11, 10), limit_price=5.00, config=cfg)
     assert alloc_low.active_slots == 0 and alloc_low.slot_budget == 0.0 and alloc_low.shares == 0
 
-    # Sell with commission settles T+1
+    # Sell with commission settles T+1 (skipping Nov 11 Veterans Day Fedwire bank holiday -> Nov 12)
     settle_dt = ledger.on_sell_fill("s1", gross_proceeds=310.0, commission=6.95, trade_date=date(2026, 11, 10))
-    assert settle_dt == date(2026, 11, 11)
+    assert settle_dt == date(2026, 11, 12)
 
     # Reopen persisted SQLite DB (initial_settled_cash arg must not overwrite existing DB state)
     reopened = SettledCashLedger(db_path, initial_settled_cash=9999.0)
     assert reopened.available_settled_cash(date(2026, 11, 10)) == pytest.approx(163.05)
-    settled_amt = reopened.settle_due(date(2026, 11, 11))
+    settled_amt = reopened.settle_due(date(2026, 11, 12))
     assert settled_amt == pytest.approx(303.05)
-    assert reopened.available_settled_cash(date(2026, 11, 11)) == pytest.approx(466.10)
+    assert reopened.available_settled_cash(date(2026, 11, 12)) == pytest.approx(466.10)
 
     # Reconcile against broker settled cash while holding an open buy reservation
-    reopened.reserve_buy("b2", notional=200.0, commission=0.0, as_of=date(2026, 11, 11))
-    drift = reopened.reconcile_broker_settled_cash(broker_settled_cash=470.00, as_of=date(2026, 11, 11))
+    reopened.reserve_buy("b2", notional=200.0, commission=0.0, as_of=date(2026, 11, 12))
+    drift = reopened.reconcile_broker_settled_cash(broker_settled_cash=470.00, as_of=date(2026, 11, 12))
     assert drift == pytest.approx(3.90)
-    assert reopened.available_settled_cash(date(2026, 11, 11)) == pytest.approx(270.00)
+    assert reopened.available_settled_cash(date(2026, 11, 12)) == pytest.approx(270.00)
 
 
 def test_cost_gate_rejects_non_finite_quote_and_target_inputs():

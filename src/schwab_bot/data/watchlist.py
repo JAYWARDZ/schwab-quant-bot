@@ -33,6 +33,56 @@ _TAPE_TO_VENUE = {
     3: "NASDAQ",
 }
 
+_EXCHANGE_TO_VENUE: dict[str, str] = {
+    "XNAS": "NASDAQ",
+    "XNYS": "NYSE",
+    "ARCX": "ARCA",
+    "XASE": "AMEX",
+    "BATS": "BATS",
+    "BZX": "BATS",
+    "IEXG": "IEX",
+    "MEMX": "MEMX",
+    "EDGX": "EDGX",
+    "EDGA": "EDGA",
+    "NASDAQ": "NASDAQ",
+    "NYSE": "NYSE",
+    "ARCA": "ARCA",
+    "AMEX": "AMEX",
+    "IEX": "IEX",
+    "TXSE": "TXSE",
+}
+
+# 5-letter Nasdaq/OTC fifth-letter suffixes for foreign ordinaries ($50 Schwab fee),
+# OTC ADRs, bankruptcies, warrants, rights, and units.
+RESTRICTED_5CHAR_SUFFIXES: frozenset[str] = frozenset({"F", "Y", "Q", "W", "R", "U"})
+_RESTRICTED_SYMBOL_DELIMITERS: frozenset[str] = frozenset({".", "-", "+", "/"})
+
+
+def is_restricted_symbol(symbol: str) -> bool:
+    """Return True if symbol contains non-alpha warrant/unit delimiters (., -, +, /) or 5-letter F/Y/Q/W/R/U suffix."""
+    clean = (symbol or "").strip().upper()
+    if not clean:
+        return True
+    if any(ch in _RESTRICTED_SYMBOL_DELIMITERS for ch in clean):
+        return True
+    return len(clean) == 5 and clean.isalpha() and clean[-1] in RESTRICTED_5CHAR_SUFFIXES
+
+
+def _resolve_grouped_daily_venue(agg: object) -> str:
+    """Resolve venue strictly from verified exchange/tape metadata; never fabricate NASDAQ."""
+    if getattr(agg, "otc", False):
+        return "OTC"
+    for attr in ("primary_exchange", "exchange", "venue"):
+        raw_ex = getattr(agg, attr, None)
+        if raw_ex:
+            mapped = _EXCHANGE_TO_VENUE.get(str(raw_ex).strip().upper())
+            if mapped:
+                return mapped
+    tape = getattr(agg, "tape", None)
+    if tape in _TAPE_TO_VENUE:
+        return _TAPE_TO_VENUE[tape]
+    return "UNKNOWN"
+
 
 class ScannerCandidate(BaseModel):
     """Normalized candidate emitted by the daily pre-market/intraday scanner."""
@@ -307,7 +357,7 @@ def _fetch_polygon_grouped_daily(client: RESTClient) -> list[dict]:
     results: list[dict] = []
     for agg in latest_rows:
         symbol = str(getattr(agg, "ticker", "") or "").strip().upper()
-        if not symbol or not symbol.isalpha() or len(symbol) > 5:
+        if not symbol or not symbol.isalpha() or len(symbol) > 5 or is_restricted_symbol(symbol):
             continue
         if getattr(agg, "otc", False):
             continue
@@ -336,7 +386,7 @@ def _fetch_polygon_grouped_daily(client: RESTClient) -> list[dict]:
         results.append(
             {
                 "symbol": symbol,
-                "venue": "NASDAQ",
+                "venue": _resolve_grouped_daily_venue(agg),
                 "price": price,
                 "volume": volume,
                 "prev_volume": int(prev_vol) if has_prev_day else None,
@@ -434,7 +484,7 @@ class DailyScanner:
         candidates: list[ScannerCandidate] = []
         for item in raw_items:
             symbol = str(item.get("symbol") or "").strip().upper()
-            if not symbol:
+            if not symbol or is_restricted_symbol(symbol):
                 continue
             price = float(item.get("price") or 0.0)
             if price <= 0.0 or price >= self.config.max_price:

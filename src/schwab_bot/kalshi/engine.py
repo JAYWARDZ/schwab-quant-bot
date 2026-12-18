@@ -84,6 +84,25 @@ class KalshiL2Book:
             book[int(price_ticks)] = next_qty
         self.last_seq = int(seq)
 
+    def apply_delta_strict(
+        self,
+        side: ContractSide,
+        price_ticks: int,
+        delta_qty: int,
+        seq: int,
+    ) -> None:
+        """Apply delta only if sequence is strictly contiguous (`seq == last_seq + 1` when `last_seq > 0`).
+
+        Raises ValueError on any sequence gap or stale/duplicate sequence so WS callers
+        can immediately trigger CANCEL_ALL and request a fresh L2 snapshot.
+        """
+        seq_int = int(seq)
+        if self.last_seq > 0 and seq_int != self.last_seq + 1:
+            raise ValueError(
+                f"kalshi_seq_gap on {self.market_ticker}: expected {self.last_seq + 1}, got {seq_int}"
+            )
+        self.apply_delta(side, price_ticks, delta_qty, seq_int)
+
     def best_yes_bid(self) -> tuple[int, int] | None:
         if not self.yes_bids:
             return None
@@ -350,6 +369,93 @@ def scan_exhaustive_bracket_arb(
     return None
 
 
+def scan_exhaustive_bracket_arb_exact_fees(
+    books: list[KalshiL2Book],
+    *,
+    eval_sets: int = 1,
+    rate_bps: int = KALSHI_TAKER_FEE_RATE_BPS,
+) -> BracketArbOpportunity | None:
+    """Scan an exhaustive Kalshi bracket group using exact parabolic `kalshi_fee_ticks()` fees.
+
+    1:1 Python twin of Rust `scan_exhaustive_bracket_arb_exact_fees`: prevents flat 50-tick
+    fee estimates from falsely flagging money-losing mid-price cross-bracket trades as arbs.
+    """
+    if len(books) < 2:
+        return None
+    req_sets = max(1, int(eval_sets))
+    eff_rate_bps = max(0, int(rate_bps))
+
+    # 1. Underround: buy YES across all N brackets (payout = $1.00/set)
+    yes_legs: list[tuple[str, ContractSide, int]] = []
+    sum_yes_asks = 0
+    min_yes_qty = 10**12
+    all_yes = True
+    for book in books:
+        ask = book.best_yes_ask()
+        if ask is None:
+            all_yes = False
+            break
+        sum_yes_asks += ask[0]
+        min_yes_qty = min(min_yes_qty, ask[1])
+        yes_legs.append((book.market_ticker, ContractSide.YES, ask[0]))
+
+    if all_yes and min_yes_qty > 0:
+        sets = min(req_sets, min_yes_qty)
+        total_fee_for_sets = sum(
+            kalshi_fee_ticks(sets, px, eff_rate_bps) for _, _, px in yes_legs
+        )
+        total_cost_for_sets = sets * sum_yes_asks + total_fee_for_sets
+        payout_for_sets = sets * DOLLAR_TICKS
+        if total_cost_for_sets < payout_for_sets:
+            fee_per_set = (total_fee_for_sets + sets - 1) // sets
+            total_cost_per_set = sum_yes_asks + fee_per_set
+            edge_per_set = DOLLAR_TICKS - total_cost_per_set
+            if edge_per_set > 0:
+                return BracketArbOpportunity(
+                    kind="BUY_ALL_YES_UNDERROUND",
+                    total_cost_ticks=total_cost_per_set,
+                    edge_ticks_per_set=edge_per_set,
+                    max_sets=min_yes_qty,
+                    legs=tuple(yes_legs),
+                )
+
+    # 2. Overround: buy NO across all N brackets (payout = (N - 1) * $1.00/set)
+    no_legs: list[tuple[str, ContractSide, int]] = []
+    sum_no_asks = 0
+    min_no_qty = 10**12
+    all_no = True
+    for book in books:
+        no_ask = book.best_no_ask()
+        if no_ask is None:
+            all_no = False
+            break
+        sum_no_asks += no_ask[0]
+        min_no_qty = min(min_no_qty, no_ask[1])
+        no_legs.append((book.market_ticker, ContractSide.NO, no_ask[0]))
+
+    if all_no and min_no_qty > 0:
+        sets = min(req_sets, min_no_qty)
+        total_fee_for_sets = sum(
+            kalshi_fee_ticks(sets, px, eff_rate_bps) for _, _, px in no_legs
+        )
+        guaranteed_no_payout = (len(books) - 1) * DOLLAR_TICKS
+        total_cost_for_sets = sets * sum_no_asks + total_fee_for_sets
+        payout_for_sets = sets * guaranteed_no_payout
+        if total_cost_for_sets < payout_for_sets:
+            fee_per_set = (total_fee_for_sets + sets - 1) // sets
+            total_cost_per_set = sum_no_asks + fee_per_set
+            edge_per_set = guaranteed_no_payout - total_cost_per_set
+            if edge_per_set > 0:
+                return BracketArbOpportunity(
+                    kind="BUY_ALL_NO_OVERROUND",
+                    total_cost_ticks=total_cost_per_set,
+                    edge_ticks_per_set=edge_per_set,
+                    max_sets=min_no_qty,
+                    legs=tuple(no_legs),
+                )
+    return None
+
+
 @dataclass(frozen=True)
 class KalshiPaperSimSummary:
     """Summary metrics from an offline Kalshi L2 passive MM + cross-bracket arb simulation."""
@@ -370,6 +476,7 @@ def run_kalshi_paper_sim(
     *,
     mm_config: PassiveMmConfig | None = None,
     arb_fee_ticks_per_leg: int = 50,
+    use_exact_taker_fees: bool = True,
 ) -> KalshiPaperSimSummary:
     """Deterministic offline L2 benchmark for passive MM + cancel-on-news + 3-bracket arb."""
     cfg = mm_config or PassiveMmConfig()
@@ -425,18 +532,26 @@ def run_kalshi_paper_sim(
                 cash_ticks += fill_qty * yes_sell_px
                 mm_fills += 1
 
-        # Every 25 ticks, inject a transient 3-bracket underround ($0.96 sum of YES asks)
+        # Every 25 ticks, inject a transient 3-bracket underround ($0.92 sum of YES asks)
+        # that genuinely clears Kalshi's exact parabolic 7% taker fee schedule (~4.6c/set).
         if i > 0 and i % 25 == 0:
-            b1.apply_snapshot([(1_800, 20)], [(8_000, 10)], seq=i)  # ask 20c
-            b2.apply_snapshot([(4_400, 20)], [(5_400, 12)], seq=i)  # ask 46c
-            b3.apply_snapshot([(2_800, 20)], [(7_000, 15)], seq=i)  # ask 30c -> sum 96c
+            b1.apply_snapshot([(1_600, 20)], [(8_200, 10)], seq=i)  # ask 18c
+            b2.apply_snapshot([(4_200, 20)], [(5_600, 12)], seq=i)  # ask 44c
+            b3.apply_snapshot([(2_800, 20)], [(7_000, 15)], seq=i)  # ask 30c -> sum 92c
         else:
             b1.apply_snapshot([(1_900, 20)], [(7_900, 10)], seq=i)  # ask 21c
             b2.apply_snapshot([(4_700, 20)], [(5_100, 12)], seq=i)  # ask 49c
             b3.apply_snapshot([(2_900, 20)], [(6_900, 15)], seq=i)  # ask 31c -> sum 101c
 
         t1 = time.perf_counter_ns()
-        opp = scan_exhaustive_bracket_arb([b1, b2, b3], fee_buffer_ticks_per_leg=arb_fee_ticks_per_leg)
+        if use_exact_taker_fees:
+            opp = scan_exhaustive_bracket_arb_exact_fees(
+                [b1, b2, b3],
+                eval_sets=5,
+                rate_bps=KALSHI_TAKER_FEE_RATE_BPS,
+            )
+        else:
+            opp = scan_exhaustive_bracket_arb([b1, b2, b3], fee_buffer_ticks_per_leg=arb_fee_ticks_per_leg)
         total_ns += time.perf_counter_ns() - t1
         if opp is not None:
             arb_hits += 1

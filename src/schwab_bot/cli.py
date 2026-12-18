@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -126,27 +127,91 @@ def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    serialized = json.dumps(payload, indent=2, default=str)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _build_explanation_store(data_dir: Path) -> ExplanationStore:
     return ExplanationStore(data_dir / "explanations.db", data_dir / "explanations.jsonl")
 
 
+def _inspect_kill_switch_file(
+    kill_path: Path,
+) -> tuple[bool, bool, dict[str, Any] | None, str | None]:
+    """Inspect kill_switch.json fail-closed.
+
+    Returns ``(exists, is_halted, payload, corrupt_error)``.
+    Treats unreadable/corrupt JSON, non-dict JSON, ``active=True``, ``tripped=True``,
+    or ambiguous/missing boolean flags as halted (fail-closed).
+    """
+    if not kill_path.exists():
+        return False, False, None, None
+    try:
+        raw = json.loads(kill_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return True, True, None, f"{type(exc).__name__}: {exc}"
+    if not isinstance(raw, dict):
+        return True, True, None, f"expected JSON object, got {type(raw).__name__}"
+    if raw.get("active") is True or raw.get("tripped") is True:
+        return True, True, raw, None
+    if (
+        ("active" in raw or "tripped" in raw)
+        and raw.get("active", False) is False
+        and raw.get("tripped", False) is False
+    ):
+        return True, False, raw, None
+    return True, True, raw, "ambiguous or missing active/tripped flags in kill_switch.json"
+
+
 def _active_halt_reason(data_dir: Path, include_paper_state: bool = False) -> str | None:
-    kill_payload = _read_json_if_exists(data_dir / "kill_switch.json")
-    if kill_payload and kill_payload.get("active") is True:
+    ks_exists, ks_halted, _ks_payload, ks_err = _inspect_kill_switch_file(
+        data_dir / "kill_switch.json"
+    )
+    if ks_exists and ks_halted:
+        if ks_err is not None:
+            return (
+                f"Corrupt or unreadable kill_switch.json (fail-closed halt: {ks_err}; "
+                "inspect state and run 'bot kill --reset' to resume)"
+            )
         return (
             "Emergency kill switch is active in kill_switch.json "
             "(run 'bot kill --reset' or pass '--reset-kill-switch' to resume)"
         )
     if include_paper_state:
-        paper_state = _read_json_if_exists(data_dir / "paper_state.json")
-        if paper_state and paper_state.get("halted") is True:
-            return (
-                "Paper session is halted in paper_state.json "
-                "(run 'bot kill --reset' or pass '--reset-kill-switch' to resume)"
-            )
+        paper_path = data_dir / "paper_state.json"
+        if paper_path.exists():
+            paper_state = _read_json_if_exists(paper_path)
+            if paper_state is None:
+                return (
+                    "Corrupt or unreadable paper_state.json (fail-closed halt; "
+                    "inspect state or reset paper state before resuming)"
+                )
+            if paper_state.get("halted") is True:
+                return (
+                    "Paper session is halted in paper_state.json "
+                    "(run 'bot kill --reset' or pass '--reset-kill-switch' to resume)"
+                )
     return None
 
 
@@ -154,11 +219,23 @@ def clear_kill_switch(data_dir: Path) -> None:
     """Acknowledge and clear active emergency kill-switch / paper halt state."""
     now_iso = datetime.now(timezone.utc).isoformat()
     kill_path = data_dir / "kill_switch.json"
-    kill_payload = _read_json_if_exists(kill_path)
-    if kill_payload is not None and kill_payload.get("active") is True:
-        kill_payload["active"] = False
-        kill_payload["cleared_at"] = now_iso
-        _write_json(kill_path, kill_payload)
+    ks_exists, ks_halted, kill_payload, ks_err = _inspect_kill_switch_file(kill_path)
+    if ks_exists and (ks_halted or ks_err is not None):
+        if kill_payload is None:
+            _write_json(
+                kill_path,
+                {
+                    "active": False,
+                    "tripped": False,
+                    "cleared_at": now_iso,
+                    "cleared_corrupt_file": True,
+                },
+            )
+        else:
+            kill_payload["active"] = False
+            kill_payload["tripped"] = False
+            kill_payload["cleared_at"] = now_iso
+            _write_json(kill_path, kill_payload)
 
     state_path = data_dir / "paper_state.json"
     paper_state = _read_json_if_exists(state_path)
@@ -189,14 +266,18 @@ def _marketable_buy_limit(ask: float) -> float:
 
 
 def _kill_switch_triggered_since(data_dir: Path, since_utc: datetime) -> bool:
-    payload = _read_json_if_exists(data_dir / "kill_switch.json")
-    if not payload or not payload.get("active"):
+    ks_exists, ks_halted, payload, ks_err = _inspect_kill_switch_file(
+        data_dir / "kill_switch.json"
+    )
+    if not ks_exists or not ks_halted:
         return False
-    raw_ts = payload.get("triggered_at")
+    if ks_err is not None or payload is None:
+        return True
+    raw_ts = payload.get("triggered_at") or payload.get("ts_utc")
     if not raw_ts:
         return True
     try:
-        triggered = datetime.fromisoformat(str(raw_ts))
+        triggered = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
     except ValueError:
         return True
     if triggered.tzinfo is None:
@@ -575,7 +656,12 @@ def _run_paper(args: argparse.Namespace) -> int:
         trading_days_completed=days_completed,
         violation_count=adapter.violation_count,
     )
-    _write_json(data_dir / "paper_graduation.json", report.model_dump(mode="json"))
+    grad_payload = report.model_dump(mode="json")
+    grad_payload["source"] = str(args.source)
+    grad_payload["execution_mode"] = "offline_batch_replay"
+    # Offline batch replays (synthetic/auto/paper_sim/historical) can never unlock Stage 3 live
+    grad_payload["live_eligible"] = False
+    _write_json(data_dir / "paper_graduation.json", grad_payload)
     _write_json(
         data_dir / "paper_state.json",
         _serialize_paper_state(
@@ -606,6 +692,19 @@ def _run_live(args: argparse.Namespace) -> int:
 
     data_dir = Path(args.data_dir)
     if getattr(args, "reset_kill_switch", False):
+        ks_exists, ks_halted, ks_payload, ks_err = _inspect_kill_switch_file(
+            data_dir / "kill_switch.json"
+        )
+        if ks_exists and ks_halted and (
+            ks_err is not None or (ks_payload or {}).get("target") != "paper"
+        ):
+            print(
+                "Live trading blocked: cannot combine '--reset-kill-switch' with an active "
+                "live, global, or corrupt kill switch. Inspect broker positions and run "
+                "'bot kill --reset' in a separate command first.",
+                file=sys.stderr,
+            )
+            return 1
         clear_kill_switch(data_dir)
     halt_reason = _active_halt_reason(data_dir, include_paper_state=False)
     if halt_reason is not None:
@@ -620,7 +719,15 @@ def _run_live(args: argparse.Namespace) -> int:
     guard = RiskGuard(cfg, ledger, start_of_day_equity=float(args.equity))
 
     grad_data = _read_json_if_exists(data_dir / "paper_graduation.json")
-    paper_graduated = bool(grad_data and grad_data.get("passed") is True)
+    grad_source = str((grad_data or {}).get("source", "")).strip().lower()
+    grad_mode = str((grad_data or {}).get("execution_mode", "")).strip().lower()
+    paper_graduated = bool(
+        grad_data
+        and grad_data.get("passed") is True
+        and grad_data.get("live_eligible", True) is True
+        and grad_source not in {"synthetic", "paper_sim", "auto"}
+        and grad_mode != "offline_batch_replay"
+    )
 
     try:
         guard.assert_live_stage_allowed(os.environ, paper_graduated=paper_graduated)
@@ -788,7 +895,9 @@ def execute_kill_switch(
             data_dir / "kill_switch.json",
             {
                 "triggered_at": now_utc.isoformat(),
+                "ts_utc": now_utc.isoformat(),
                 "active": True,
+                "tripped": True,
                 "target": "live",
                 "result": res,
             },
@@ -837,7 +946,9 @@ def execute_kill_switch(
         data_dir / "kill_switch.json",
         {
             "triggered_at": now_utc.isoformat(),
+            "ts_utc": now_utc.isoformat(),
             "active": True,
+            "tripped": True,
             "target": "paper",
             "result": res,
         },
