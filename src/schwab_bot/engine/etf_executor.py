@@ -37,6 +37,7 @@ from schwab_bot.engine.etf_swing import (
     EtfSwingSnapshot,
     RebalanceOrder,
 )
+from schwab_bot.engine.etf_tiers import execution_twin_symbols_for
 from schwab_bot.engine.ledger import SettledCashLedger, UsMarketCalendar
 from schwab_bot.engine.risk_guard import LiveStageLockedError
 
@@ -83,6 +84,7 @@ class EtfOrderExecution(BaseModel):
         "SKIPPED",
         "SKIPPED_OPEN_ORDER",
         "REJECTED_QUOTE_GUARD",
+        "REJECTED_UNMANAGED_SYMBOL",
         "REJECTED",
     ]
     order_id: str | None = None
@@ -778,6 +780,7 @@ class EtfSchwabLiveExecutor:
         self.bot_config = bot_config or BotConfig()
         self.slippage_bps = float(slippage_bps)
         self.token_path = token_path or (self.data_dir / "schwab_token.json")
+        self.live_state_path = self.data_dir / "etf_live_state.json"
         self.log_path = self.data_dir / "etf_rebalance_log.jsonl"
         self.limiter = TokenBucketLimiter(max_per_minute=self.bot_config.schwab_max_req_per_min)
         self.risk_reducing_exit_max_spread_pct = max(0.0, float(risk_reducing_exit_max_spread_pct))
@@ -849,6 +852,7 @@ class EtfSchwabLiveExecutor:
         cash_etf_price: float = 100.0,
         execution_prices: Mapping[str, float] | None = None,
         dry_run: bool = True,
+        force: bool = False,
         env: Mapping[str, str] | None = None,
     ) -> tuple[EtfSwingSnapshot, EtfRebalanceReport]:
         """Reconcile broker balances/positions and preview or submit Schwab LIMIT rebalance orders."""
@@ -857,15 +861,59 @@ class EtfSchwabLiveExecutor:
         token_warning = self._check_token_warning()
         now_utc = datetime.now(timezone.utc)
 
+        # 0. Strict same-day live idempotency guard (prevents double-submit on repeated cron triggers)
+        if not dry_run and not force:
+            prior_live = _read_json(self.live_state_path)
+            if prior_live and prior_live.get("last_trade_date") == trade_date.isoformat():
+                snap_dup = engine.step(
+                    trade_date,
+                    dict(bars_by_symbol),
+                    equity=float(prior_live.get("equity_after", 0.0) or 1.0),
+                    current_shares={},
+                    cash_etf_price=cash_etf_price,
+                    execution_prices=dict(execution_prices) if execution_prices else None,
+                )
+                return snap_dup, EtfRebalanceReport(
+                    trade_date=trade_date.isoformat(),
+                    executed_at_utc=now_utc.isoformat(),
+                    stage="live",
+                    dry_run=False,
+                    skipped_duplicate=True,
+                    account_mode=self.bot_config.mode.value,
+                    regime=snap_dup.regime_decision.regime.value,
+                    control_mode=snap_dup.regime_decision.control_mode.value,
+                    equity_before=float(prior_live.get("equity_after", 0.0) or 0.0),
+                    equity_after=float(prior_live.get("equity_after", 0.0) or 0.0),
+                    settled_cash_after=float(prior_live.get("settled_cash_after", 0.0) or 0.0),
+                    unsettled_cash_after=0.0,
+                    positions_after={
+                        str(k): int(v) for k, v in (prior_live.get("positions_after") or {}).items()
+                    },
+                    orders=[],
+                    token_warning=token_warning,
+                    notes=[f"Skipped duplicate live rebalance for {trade_date.isoformat()} (idempotent guard)."],
+                )
+
+        # Managed ETF universe isolation: NEVER read or liquidate unrelated holdings in a shared account
+        managed_universe: set[str] = (
+            {str(s).strip().upper() for s in engine.config.universe}
+            | {str(s).strip().upper() for s in execution_twin_symbols_for(engine.config.universe)}
+            | {str(engine.config.cash_park_symbol).strip().upper()}
+        )
+
         # 1. Sync live broker positions & balances before computing deltas
         self._acquire_rate_slot()
         raw_positions = self.client.get_positions() or []
         broker_positions: dict[str, int] = {}
+        ignored_external_positions: dict[str, int] = {}
         for item in raw_positions:
             sym = str(item.get("symbol", "")).strip().upper()
             qty = int(float(item.get("qty", item.get("quantity", 0)) or 0))
             if sym and qty > 0:
-                broker_positions[sym] = qty
+                if sym in managed_universe:
+                    broker_positions[sym] = qty
+                else:
+                    ignored_external_positions[sym] = qty
 
         self._acquire_rate_slot()
         balances = self.client.get_account_balances() or {}
@@ -873,6 +921,18 @@ class EtfSchwabLiveExecutor:
         broker_settled_cash = float(balances.get("settled_cash", 0.0) or 0.0)
         if broker_equity <= 0.0:
             raise RuntimeError(f"Broker reported non-positive equity: {broker_equity}")
+
+        if not dry_run and self.bot_config.mode == AccountMode.OPTION_B_HIGH_TURNOVER_1X:
+            if broker_equity < self.bot_config.pdt_unlock_floor:
+                raise LiveStageLockedError(
+                    f"Option B live rebalance blocked: equity ${broker_equity:,.2f} < "
+                    f"PDT unlock floor ${self.bot_config.pdt_unlock_floor:,.2f}."
+                )
+            margin_check = getattr(self.client, "is_margin_approved", None)
+            if callable(margin_check) and not bool(margin_check()):
+                raise LiveStageLockedError(
+                    "Option B live rebalance blocked: Schwab account is not margin-approved."
+                )
 
         # 1b. Check working open orders at broker to prevent duplicate rebalance submissions
         open_order_symbols: set[str] = set()
@@ -883,7 +943,7 @@ class EtfSchwabLiveExecutor:
                 if o_sym:
                     open_order_symbols.add(o_sym)
 
-        # 2. Compute exact whole-share target deltas from live broker equity & holdings
+        # 2. Compute exact whole-share target deltas from live broker equity & managed holdings only
         snapshot = engine.step(
             trade_date,
             dict(bars_by_symbol),
@@ -897,9 +957,28 @@ class EtfSchwabLiveExecutor:
         remaining_settled = broker_settled_cash
         executions: list[EtfOrderExecution] = []
         notes = list(snapshot.notes)
+        if ignored_external_positions:
+            notes.append(
+                f"Isolated shared account: ignored {len(ignored_external_positions)} unmanaged broker position(s) "
+                f"outside Track A universe ({', '.join(sorted(ignored_external_positions))})."
+            )
         has_get_order = callable(getattr(self.client, "get_order", None))
 
         for order in snapshot.orders:
+            if order.symbol.strip().upper() not in managed_universe:
+                executions.append(
+                    EtfOrderExecution(
+                        symbol=order.symbol,
+                        side=order.side,
+                        requested_shares=order.shares,
+                        executed_shares=0,
+                        limit_price=order.reference_price,
+                        status="REJECTED_UNMANAGED_SYMBOL",
+                        sleeve=order.sleeve,
+                        reason=f"Blocked {order.side} {order.symbol}: symbol outside managed ETF universe.",
+                    )
+                )
+                continue
             if order.symbol in open_order_symbols:
                 executions.append(
                     EtfOrderExecution(
@@ -1120,5 +1199,17 @@ class EtfSchwabLiveExecutor:
             token_warning=token_warning,
             notes=notes,
         )
+        if not dry_run:
+            _write_json(
+                self.live_state_path,
+                {
+                    "last_trade_date": trade_date.isoformat(),
+                    "executed_at_utc": now_utc.isoformat(),
+                    "equity_after": round(broker_equity, 2),
+                    "settled_cash_after": round(remaining_settled, 2),
+                    "positions_after": broker_positions,
+                    "orders_count": len(executions),
+                },
+            )
         _append_jsonl(self.log_path, report.model_dump())
         return snapshot, report

@@ -28,7 +28,7 @@ from schwab_bot.engine.etf_tiers import (
     map_target_weights_to_execution_tier,
     resolve_tier_with_hysteresis,
 )
-from schwab_bot.engine.ledger import UsMarketCalendar
+from schwab_bot.engine.ledger import SettledCashLedger, UsMarketCalendar
 from schwab_bot.options.macro_wheel import (
     DEFAULT_MACRO_TREND_UNIVERSE,
     DailyMacroTrendConfig,
@@ -115,6 +115,8 @@ class CoreBlendPaperResult:
     target_weights: dict[str, float]
     positions_after: dict[str, int]
     execution_tier: str = ""
+    settled_cash_after_usd: float = 0.0
+    unsettled_cash_after_usd: float = 0.0
     orders: list[dict[str, Any]] = field(default_factory=list)
     shield_reasons: list[str] = field(default_factory=list)
     top_headlines: list[dict[str, Any]] = field(default_factory=list)
@@ -245,9 +247,46 @@ def run_core_blend_paper_step(
     assert last_snap is not None
     track_a_weights = dict(last_snap.target_weights)
 
-    # 2. Method #3a Macro Trend weights on latest date
-    hist_closes = {s: [by_sym_date[s][d].close for d in common_dates] for s in DEFAULT_MACRO_TREND_UNIVERSE if s in by_sym_date}
-    macro_weights = compute_macro_trend_weights(hist_closes, DailyMacroTrendConfig())
+    # 2. Load / initialize isolated Core Blend paper state + SQLite T+1 SettledCashLedger
+    state_path = data_dir / "core_blend_paper_state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    else:
+        state = {
+            "starting_equity_usd": float(starting_equity_usd),
+            "cash_usd": float(starting_equity_usd),
+            "settled_cash_usd": float(starting_equity_usd),
+            "unsettled_cash_usd": 0.0,
+            "positions": {},
+            "last_trade_date": None,
+            "trading_days_completed": 0,
+            "equity_curve": [],
+        }
+
+    ledger_path = data_dir / "core_blend_ledger.db"
+    seed_cash = float(state.get("settled_cash_usd", state.get("cash_usd", starting_equity_usd)))
+    ledger = SettledCashLedger(ledger_path, initial_settled_cash=seed_cash)
+    # Settle any T+1 proceeds maturing on or before latest_date before evaluating buying power
+    ledger.settle_due(latest_date)
+
+    # 2b. Method #3a Macro Trend weights — ISO-calendar weekly rebalance matching 19-year backtest
+    iso_yr, iso_wk, _ = latest_date.isocalendar()
+    current_iso_week = f"{iso_yr}-W{iso_wk:02d}"
+    prior_macro_weights = state.get("last_macro_weights")
+    if (
+        isinstance(prior_macro_weights, dict)
+        and prior_macro_weights
+        and state.get("last_macro_rebalance_week") == current_iso_week
+        and not force
+    ):
+        macro_weights = {str(k): float(v) for k, v in prior_macro_weights.items()}
+    else:
+        hist_closes = {
+            s: [by_sym_date[s][d].close for d in common_dates]
+            for s in DEFAULT_MACRO_TREND_UNIVERSE
+            if s in by_sym_date
+        }
+        macro_weights = compute_macro_trend_weights(hist_closes, DailyMacroTrendConfig())
 
     # 3. Live VIX/VIX3M + Defensive News Shield (date-sorted lookup with staleness guard)
     vix_val = _resolve_latest_series_value(vix_map, latest_date)
@@ -267,23 +306,11 @@ def run_core_blend_paper_step(
         risk_scale_factor=shield.risk_scale_factor,
     )
 
-    # 4. Load / update isolated Core Blend paper portfolio state
-    state_path = data_dir / "core_blend_paper_state.json"
-    if state_path.exists():
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    else:
-        state = {
-            "starting_equity_usd": float(starting_equity_usd),
-            "cash_usd": float(starting_equity_usd),
-            "positions": {},
-            "last_trade_date": None,
-            "trading_days_completed": 0,
-            "equity_curve": [],
-        }
-
     positions: dict[str, int] = {k: int(v) for k, v in (state.get("positions") or {}).items() if int(v) > 0}
-    cash = float(state.get("cash_usd", starting_equity_usd))
-    eq_before = cash + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
+    settled_before = ledger.available_settled_cash(latest_date)
+    unsettled_before = ledger.unsettled_cash(latest_date)
+    cash_before = settled_before + unsettled_before
+    eq_before = cash_before + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
 
     # Route execution through <$15k institutional twins with hysteresis band to prevent boundary churn
     raw_prev_tier = state.get("tier_is_small")
@@ -310,13 +337,16 @@ def run_core_blend_paper_step(
 
     now_iso = datetime.now(timezone.utc).isoformat()
     if state.get("last_trade_date") == latest_date.isoformat() and not force:
+        ledger.close()
         return CoreBlendPaperResult(
             trade_date=latest_date.isoformat(),
             executed_at_utc=now_iso,
             skipped_duplicate=True,
             equity_before_usd=round(eq_before, 2),
             equity_after_usd=round(eq_before, 2),
-            cash_after_usd=round(cash, 2),
+            cash_after_usd=round(cash_before, 2),
+            settled_cash_after_usd=round(settled_before, 2),
+            unsettled_cash_after_usd=round(unsettled_before, 2),
             trading_days_completed=int(state.get("trading_days_completed", 0)),
             track_a_regime=last_snap.regime_decision.regime.value,
             news_shield_status=shield.status,
@@ -331,7 +361,7 @@ def run_core_blend_paper_step(
             top_headlines=list(shield.top_headlines[:5]),
         )
 
-    # Compute whole-share targets & execute paper LIMIT rebalances (SELLs first, $0 commission, conservative slippage)
+    # Compute whole-share targets & execute paper LIMIT rebalances under strict T+1 settlement (zero GFV)
     target_shares: dict[str, int] = {}
     for sym, w in target_weights.items():
         px = latest_prices.get(sym, 0.0)
@@ -341,6 +371,7 @@ def run_core_blend_paper_step(
     slip = max(0.0, float(slippage_bps)) / 10_000.0
     orders: list[dict[str, Any]] = []
     all_trade_syms = sorted(set(positions) | set(target_shares))
+    order_seq = 0
     for side_pass in ("SELL", "BUY"):
         for sym in all_trade_syms:
             cur_q = positions.get(sym, 0)
@@ -350,30 +381,80 @@ def run_core_blend_paper_step(
             if px <= 0.0:
                 continue
             if side_pass == "SELL" and delta < 0:
+                order_seq += 1
                 sh = abs(delta)
                 fill_px = round(px * (1.0 - slip), 4)
-                cash += sh * fill_px
+                gross = sh * fill_px
+                oid = f"cb-paper-{latest_date.isoformat()}-{order_seq}-sell-{sym}"
+                settles_on = ledger.on_sell_fill(oid, gross, 0.0, latest_date)
                 new_q = cur_q - sh
                 if new_q > 0:
                     positions[sym] = new_q
                 else:
                     positions.pop(sym, None)
-                orders.append({"symbol": sym, "side": "SELL", "shares": sh, "fill_price": fill_px, "commission": 0.0})
+                orders.append(
+                    {
+                        "symbol": sym,
+                        "side": "SELL",
+                        "shares": sh,
+                        "requested_shares": sh,
+                        "fill_price": fill_px,
+                        "commission": 0.0,
+                        "status": "FILLED",
+                        "settles_on": settles_on.isoformat(),
+                    }
+                )
             elif side_pass == "BUY" and delta > 0:
+                order_seq += 1
                 fill_px = round(px * (1.0 + slip), 4)
-                max_aff = int(cash // fill_px) if fill_px > 0 else 0
+                avail_settled = ledger.available_settled_cash(latest_date)
+                max_aff = int(max(0.0, avail_settled) // fill_px) if fill_px > 0 else 0
                 sh = min(delta, max_aff)
                 if sh > 0:
-                    cash -= sh * fill_px
+                    cost = sh * fill_px
+                    oid = f"cb-paper-{latest_date.isoformat()}-{order_seq}-buy-{sym}"
+                    ledger.reserve_buy(oid, cost, 0.0, latest_date)
+                    ledger.on_buy_fill(oid, cost, 0.0, True)
                     positions[sym] = cur_q + sh
-                    orders.append({"symbol": sym, "side": "BUY", "shares": sh, "fill_price": fill_px, "commission": 0.0})
+                    orders.append(
+                        {
+                            "symbol": sym,
+                            "side": "BUY",
+                            "shares": sh,
+                            "requested_shares": delta,
+                            "fill_price": fill_px,
+                            "commission": 0.0,
+                            "status": "FILLED" if sh == delta else "PARTIAL_T1_CAPPED",
+                        }
+                    )
+                else:
+                    orders.append(
+                        {
+                            "symbol": sym,
+                            "side": "BUY",
+                            "shares": 0,
+                            "requested_shares": delta,
+                            "fill_price": None,
+                            "commission": 0.0,
+                            "status": "DEFERRED_T1",
+                        }
+                    )
 
-    eq_after = cash + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
+    settled_after = ledger.available_settled_cash(latest_date)
+    unsettled_after = ledger.unsettled_cash(latest_date)
+    ledger.close()
+    cash_after = settled_after + unsettled_after
+    eq_after = cash_after + sum(qty * latest_prices.get(sym, 0.0) for sym, qty in positions.items())
     days_done = int(state.get("trading_days_completed", 0)) + (0 if state.get("last_trade_date") == latest_date.isoformat() else 1)
 
-    state["cash_usd"] = round(cash, 2)
+    state["cash_usd"] = round(cash_after, 2)
+    state["settled_cash_usd"] = round(settled_after, 2)
+    state["unsettled_cash_usd"] = round(unsettled_after, 2)
+    state["t1_ledger_active"] = True
     state["positions"] = dict(sorted(positions.items()))
     state["last_trade_date"] = latest_date.isoformat()
+    state["last_macro_rebalance_week"] = current_iso_week
+    state["last_macro_weights"] = macro_weights
     state["trading_days_completed"] = days_done
     state["current_equity_usd"] = round(eq_after, 2)
     state["last_regime"] = last_snap.regime_decision.regime.value
@@ -393,7 +474,9 @@ def run_core_blend_paper_step(
         {
             "date": latest_date.isoformat(),
             "equity_usd": round(eq_after, 2),
-            "cash_usd": round(cash, 2),
+            "cash_usd": round(cash_after, 2),
+            "settled_cash_usd": round(settled_after, 2),
+            "unsettled_cash_usd": round(unsettled_after, 2),
             "regime": last_snap.regime_decision.regime.value,
             "shield": shield.status,
         }
@@ -407,7 +490,9 @@ def run_core_blend_paper_step(
         skipped_duplicate=False,
         equity_before_usd=round(eq_before, 2),
         equity_after_usd=round(eq_after, 2),
-        cash_after_usd=round(cash, 2),
+        cash_after_usd=round(cash_after, 2),
+        settled_cash_after_usd=round(settled_after, 2),
+        unsettled_cash_after_usd=round(unsettled_after, 2),
         trading_days_completed=days_done,
         track_a_regime=last_snap.regime_decision.regime.value,
         news_shield_status=shield.status,

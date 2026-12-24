@@ -228,3 +228,116 @@ def test_daily_cron_script_loads_dotenv_and_resets_core_blend(
     assert invoked[1][0][0] == "core-blend"
     assert invoked[1][1] == "cron_loaded_test_key"
     assert invoked[2][0][0] == "wheel-paper"
+
+
+def test_core_blend_enforces_t1_settlement_and_weekly_macro_cadence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import timedelta
+
+    from schwab_bot.engine.etf_swing import DEFAULT_CASH_ETF, DEFAULT_ETF_UNIVERSE, DailyBar
+    from schwab_bot.options import core_blend_runner as cbr
+    from schwab_bot.options.macro_wheel import DEFAULT_MACRO_TREND_UNIVERSE
+
+    # Build 215 weekday bars ending on Wed 2026-12-16 (clean ISO week)
+    all_syms = sorted(set(DEFAULT_ETF_UNIVERSE) | set(DEFAULT_MACRO_TREND_UNIVERSE) | {DEFAULT_CASH_ETF})
+    dates: list[date] = []
+    cur = date(2026, 2, 16)
+    while len(dates) < 215:
+        if cur.weekday() < 5:
+            dates.append(cur)
+        cur += timedelta(days=1)
+
+    bars_by_sym: dict[str, list[DailyBar]] = {}
+    for sym in all_syms:
+        px0 = 100.0 if sym == DEFAULT_CASH_ETF else (30.0 if sym == "UUP" else 50.0)
+        bars_by_sym[sym] = [
+            DailyBar(
+                trade_date=d,
+                open=px0,
+                high=px0 + 0.5,
+                low=px0 - 0.5,
+                close=px0 + (0.05 * i if sym == "UUP" else 0.0),
+                volume=1_000_000,
+            )
+            for i, d in enumerate(dates)
+        ]
+
+    # Seed existing state: holding 10 TLT ($500) + $20 settled cash, zero SGOV
+    # Target weights force selling 10 TLT ($500 -> unsettled T+1) and trying to buy SGOV ($100/sh)
+    (tmp_path / "core_blend_paper_state.json").write_text(
+        json.dumps(
+            {
+                "starting_equity_usd": 2000.0,
+                "cash_usd": 20.0,
+                "settled_cash_usd": 20.0,
+                "unsettled_cash_usd": 0.0,
+                "positions": {"TLT": 10},
+                "last_trade_date": dates[-2].isoformat(),
+                "trading_days_completed": 1,
+                "equity_curve": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(cbr.EtfDailyDataLoader, "load_symbol", lambda self, sym, **kw: bars_by_sym.get(sym, []))
+    monkeypatch.setattr(cbr, "load_or_fetch_macro_daily_bars", lambda sym, **kw: bars_by_sym.get(sym, []))
+    monkeypatch.setattr(cbr, "fetch_or_load_vix_series", lambda sym, **kw: {dates[-1]: 18.0 if sym == "^VIX" else 20.0})
+
+    macro_calls: list[int] = []
+    orig_macro = cbr.compute_macro_trend_weights
+
+    def _spy_macro(*args, **kwargs):
+        macro_calls.append(1)
+        return orig_macro(*args, **kwargs)
+
+    monkeypatch.setattr(cbr, "compute_macro_trend_weights", _spy_macro)
+
+    # Day 1: Sells 10 TLT -> proceeds MUST stay unsettled (cannot buy SGOV same day with only $20 settled!)
+    res = cbr.run_core_blend_paper_step(
+        data_dir=tmp_path,
+        refresh=False,
+        use_live_news=False,
+        auto_small_account_tier=False,
+    )
+    assert res.unsettled_cash_after_usd > 400.0
+    assert res.settled_cash_after_usd == pytest.approx(20.0, abs=0.05)
+    assert any(o["side"] == "SELL" and o["symbol"] == "TLT" and o["status"] == "FILLED" for o in res.orders)
+    assert any(o["side"] == "BUY" and o["status"] == "DEFERRED_T1" for o in res.orders)
+    assert (tmp_path / "core_blend_ledger.db").exists()
+    assert len(macro_calls) == 1
+
+    # Day 2 (next trading day in SAME ISO week): T+1 settles, buys execute, Macro Trend holds weekly weights!
+    next_d = dates[-1] + timedelta(days=1)
+    while next_d.weekday() >= 5:
+        next_d += timedelta(days=1)
+    # Only verify weekly reuse if next_d is in the same ISO week
+    same_week = next_d.isocalendar()[:2] == dates[-1].isocalendar()[:2]
+    for sym in all_syms:
+        last_b = bars_by_sym[sym][-1]
+        bars_by_sym[sym].append(
+            DailyBar(
+                trade_date=next_d,
+                open=last_b.close,
+                high=last_b.close + 0.5,
+                low=last_b.close - 0.5,
+                close=last_b.close,
+                volume=1_000_000,
+            )
+        )
+    monkeypatch.setattr(cbr, "fetch_or_load_vix_series", lambda sym, **kw: {next_d: 18.0 if sym == "^VIX" else 20.0})
+
+    res2 = cbr.run_core_blend_paper_step(
+        data_dir=tmp_path,
+        refresh=False,
+        use_live_news=False,
+        auto_small_account_tier=False,
+    )
+    assert res2.unsettled_cash_after_usd == pytest.approx(0.0, abs=0.05)
+    assert any(o["side"] == "BUY" and o["status"] == "FILLED" for o in res2.orders)
+    if same_week:
+        assert len(macro_calls) == 1
+

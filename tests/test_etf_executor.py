@@ -528,3 +528,100 @@ def test_oms_hardening_open_orders_quote_guard_expired_token_and_partial_bar_cac
     filled_or_partial = [o for o in rep.orders if o.status == "PARTIALLY_FILLED"]
     assert len(filled_or_partial) >= 1 and filled_or_partial[0].executed_shares == 1
 
+
+def test_live_etf_executor_isolates_unmanaged_positions_idempotency_and_option_b_gate(tmp_path: Path):
+    import time as py_time
+
+    cfg = EtfSwingConfig(
+        universe=("SPY", "QQQ", "TLT", "GLD"),
+        sma_days=20,
+        trend_lookback_days=10,
+        trend_top_n=2,
+        rebalance_every_days=5,
+        ibs_max_slots=2,
+    )
+    frames = _make_etf_frames(days=35)
+    dates = [b.trade_date for b in frames["SPY"]]
+    by_sym_date = {s: {b.trade_date: b for b in bars} for s, bars in frames.items()}
+    last_d = dates[-1]
+    last_bars = {s: by_sym_date[s][last_d] for s in frames}
+
+    def _warm() -> EtfSwingPortfolioEngine:
+        eng = EtfSwingPortfolioEngine(cfg)
+        for d in dates[:-1]:
+            eng.step(d, {s: by_sym_date[s][d] for s in frames}, equity=2_000.0, cash_etf_price=100.0)
+        return eng
+
+    class _SharedAccountMockClient(_MockSchwabClient):
+        def __init__(self, equity: float = 2_000.0, settled_cash: float = 1_500.0) -> None:
+            super().__init__(
+                positions=[
+                    {"symbol": "SGOV", "qty": 5},
+                    {"symbol": "NVDA", "qty": 50},
+                    {"symbol": "UUP", "qty": 20},
+                ],
+                equity=equity,
+                settled_cash=settled_cash,
+                quotes={"TLT": (98.0, 98.05), "SPY": (108.0, 108.05), "QQQ": (111.5, 111.55), "GLD": (105.0, 105.05), "SGOV": (100.0, 100.02)},
+            )
+
+        def is_margin_approved(self) -> bool:
+            return False
+
+    live_dir = tmp_path / "shared_acct"
+    live_dir.mkdir()
+    tok_path = live_dir / "schwab_token.json"
+    now_ep = py_time.time()
+    tok_path.write_text(
+        json.dumps({"creation_timestamp": now_ep - 600.0, "token": {"expires_at": now_ep + 1000}}),
+        encoding="utf-8",
+    )
+    grad = evaluate_etf_paper_graduation(
+        starting_equity=2000.0, current_equity=2050.0, trading_days_completed=5, violation_count=0
+    ).model_dump()
+    grad["source"] = "paper"
+    grad["live_eligible"] = True
+    (live_dir / "etf_paper_graduation.json").write_text(json.dumps(grad), encoding="utf-8")
+
+    client = _SharedAccountMockClient(equity=2_000.0, settled_cash=1_500.0)
+    live_exec = EtfSchwabLiveExecutor(
+        client=client,
+        data_dir=live_dir,
+        bot_config=BotConfig(stage=TradingStage.LIVE),
+        token_path=tok_path,
+    )
+
+    # 1. Unmanaged holdings (NVDA, UUP) MUST NEVER be sold or included in broker_positions
+    _, rep = live_exec.execute_rebalance(
+        last_d, last_bars, engine=_warm(), dry_run=False, env={"LIVE_TRADING_CONFIRMED": "true"}
+    )
+    ordered_syms = {o.symbol for o in rep.orders}
+    assert "NVDA" not in ordered_syms
+    assert "UUP" not in ordered_syms
+    assert "NVDA" not in rep.positions_after
+    assert "UUP" not in rep.positions_after
+    assert any("unmanaged broker position" in n for n in rep.notes)
+    orders_first_run = len(client.placed_orders)
+    assert orders_first_run >= 1
+
+    # 2. Same-day repeat call is idempotent (0 duplicate orders placed)
+    _, rep_dup = live_exec.execute_rebalance(
+        last_d, last_bars, engine=_warm(), dry_run=False, env={"LIVE_TRADING_CONFIRMED": "true"}
+    )
+    assert rep_dup.skipped_duplicate is True
+    assert rep_dup.orders == []
+    assert len(client.placed_orders) == orders_first_run
+
+    # 3. Option B live execution blocked when equity < PDT unlock floor ($25,000)
+    opt_b_exec = EtfSchwabLiveExecutor(
+        client=_SharedAccountMockClient(equity=10_000.0, settled_cash=5_000.0),
+        data_dir=live_dir,
+        bot_config=BotConfig(stage=TradingStage.LIVE, mode=AccountMode.OPTION_B_HIGH_TURNOVER_1X),
+        token_path=tok_path,
+    )
+    with pytest.raises(LiveStageLockedError, match="PDT unlock floor"):
+        opt_b_exec.execute_rebalance(
+            last_d, last_bars, engine=_warm(), dry_run=False, force=True, env={"LIVE_TRADING_CONFIRMED": "true"}
+        )
+
+
