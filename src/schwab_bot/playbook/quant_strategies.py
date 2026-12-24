@@ -1055,7 +1055,7 @@ def run_dispersion_proxy_backtest(
         capital_tier="$110k",
         min_equity_usd=110000.0,
         requires_margin=True,
-        tax_regime="SEC1256_60_40",
+        tax_regime="STCG_32",
         dates=[d.isoformat() for d in common_dates],
         equities=[float(x) for x in equities],
         daily_returns=[float(x) for x in daily_returns],
@@ -1232,22 +1232,25 @@ def run_merger_arb_backtest(
         total_costs_mc += equities_mc[:, t - 1] * total_cost_drag
         total_turnover_mc += turnover
 
-    # Rank 25 Monte Carlo paths by CAGR and select exact median path (index 12)
+    # Return strictly causal deterministic path 0 (preserves realistic single-portfolio deal-break
+    # volatility without terminal-CAGR hindsight ranking or artificial cross-path smoothing),
+    # while recording the full 25-path Monte Carlo P5/median/P95 envelope in metadata.
     years = max(1, n - 1) / TRADING_DAYS_PER_YEAR
     cagrs = (equities_mc[:, -1] / cfg.starting_equity_usd) ** (1.0 / years) - 1.0
     order = np.argsort(cagrs)
     med_idx = int(order[n_paths // 2])
+    rep_idx = 0
 
     p5_cagr_pct = float(np.percentile(cagrs, 5) * 100.0)
     median_cagr_pct = float(np.percentile(cagrs, 50) * 100.0)
     p95_cagr_pct = float(np.percentile(cagrs, 95) * 100.0)
 
-    med_trades = int(trades_mc[med_idx])
-    med_wins = int(min(wins_mc[med_idx], med_trades))
+    rep_trades = int(trades_mc[rep_idx])
+    rep_wins = int(min(wins_mc[rep_idx], rep_trades))
     annual_turnover_x = float(
-        (0.5 * total_turnover_mc[med_idx]) * (TRADING_DAYS_PER_YEAR / max(1, n - 1))
+        (0.5 * float(total_turnover_mc[rep_idx])) * (TRADING_DAYS_PER_YEAR / max(1, n - 1))
     )
-    avg_holding_days = float(hold_sum_mc[med_idx] / max(1, med_trades))
+    avg_holding_days = float(float(hold_sum_mc[rep_idx]) / max(1, rep_trades))
 
     return StrategyCurveResult(
         strategy_id="QUANT_MERGER_ARB",
@@ -1259,17 +1262,18 @@ def run_merger_arb_backtest(
         requires_margin=True,
         tax_regime="STCG_32",
         dates=[d.isoformat() for d in dates],
-        equities=[float(x) for x in equities_mc[med_idx]],
-        daily_returns=[float(x) for x in daily_rets_mc[med_idx]],
-        trades=med_trades,
-        wins=med_wins,
-        total_costs_usd=float(total_costs_mc[med_idx]),
+        equities=[float(x) for x in equities_mc[rep_idx]],
+        daily_returns=[float(x) for x in daily_rets_mc[rep_idx]],
+        trades=rep_trades,
+        wins=rep_wins,
+        total_costs_usd=float(total_costs_mc[rep_idx]),
         annual_turnover_x=annual_turnover_x,
         avg_holding_days=avg_holding_days,
         notes=(
             "SYNTHETIC DEAL-BOOK CALIBRATION on real historical SPY/VIX/^IRX dates "
-            "(25 seeded Monte Carlo paths, median-CAGR path returned): 20 concurrent deals "
-            "(60% cash / 40% stock-for-stock with short borrow drag), life U[60,120]d, "
+            "(25 seeded Monte Carlo paths; strictly causal single path #0 returned to preserve "
+            "realistic deal-break tail risk, with P5/median/P95 envelope in metadata): "
+            "20 concurrent deals (60% cash / 40% stock-for-stock with short borrow drag), life U[60,120]d, "
             "spread min(4.5%+0.15%*(VIX-15)+, 12%), VIX>25 beta leakage, 7%/yr break hazard "
             "(15%/yr in stress VIX>30 or SPY 20d DD<-10%) with -30% deal loss."
         ),
