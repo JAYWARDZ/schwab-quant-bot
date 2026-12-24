@@ -23,6 +23,7 @@ __all__ = [
     "MissionVerdict",
     "OptionsPlaybookConfig",
     "PlaybookStrategyMetrics",
+    "PreDmaPlaybookConfig",
     "QuantPlaybookConfig",
     "StrategyCurveResult",
     "TaxRegime",
@@ -31,6 +32,7 @@ __all__ = [
     "load_cached_daily_bars",
     "load_cached_scalar_series",
     "run_all_options_playbooks",
+    "run_all_predma_playbooks",
     "run_all_quant_playbooks",
     "run_playbook_arena",
     "simulate_concurrent_tier_portfolios",
@@ -46,4 +48,8 @@ def __getattr__(name: str) -> Any:
         from schwab_bot.playbook import quant_strategies
 
         return getattr(quant_strategies, name)
+    if name in {"PreDmaPlaybookConfig", "run_all_predma_playbooks"}:
+        from schwab_bot.playbook import predma_strategies
+
+        return getattr(predma_strategies, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

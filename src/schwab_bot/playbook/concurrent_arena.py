@@ -834,7 +834,7 @@ def simulate_concurrent_tier_portfolios(
     for spec in tier_specs:
         eligible: list[StrategyCurveResult] = []
         for c in curves:
-            if c.category not in {"options", "quant"}:
+            if c.category not in {"options", "quant", "predma"}:
                 continue
             if c.strategy_id not in metrics_by_id:
                 continue
@@ -1150,6 +1150,10 @@ def run_playbook_arena(
         OptionsPlaybookConfig,
         run_all_options_playbooks,
     )
+    from schwab_bot.playbook.predma_strategies import (
+        PreDmaPlaybookConfig,
+        run_all_predma_playbooks,
+    )
     from schwab_bot.playbook.quant_strategies import (
         QuantPlaybookConfig,
         run_all_quant_playbooks,
@@ -1208,14 +1212,21 @@ def run_playbook_arena(
         starting_equity_usd=starting_equity_usd,
         commission_per_leg_usd=commission_per_leg_usd,
     )
+    predma_curves = _invoke_playbook_runner(
+        run_all_predma_playbooks,
+        PreDmaPlaybookConfig,
+        cache_dir=cache_dir,
+        starting_equity_usd=starting_equity_usd,
+        commission_per_leg_usd=commission_per_leg_usd,
+    )
 
-    all_curves = [spy_curve, core_curve, *options_curves, *quant_curves]
+    all_curves = [spy_curve, core_curve, *options_curves, *quant_curves, *predma_curves]
     metrics_by_id: dict[str, PlaybookStrategyMetrics] = {
         "SPY_BH": spy_metrics,
         "CORE_BLEND": core_metrics,
     }
     strategy_metrics: list[PlaybookStrategyMetrics] = []
-    for c in [*options_curves, *quant_curves]:
+    for c in [*options_curves, *quant_curves, *predma_curves]:
         m = evaluate_strategy_curve(
             c,
             irx_map=irx_map,

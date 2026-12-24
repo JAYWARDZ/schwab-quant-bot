@@ -24,7 +24,7 @@ class StrategyCurveResult:
 
     strategy_id: str
     name: str
-    category: Literal["benchmark", "options", "quant", "concurrent_portfolio"]
+    category: Literal["benchmark", "options", "quant", "predma", "concurrent_portfolio"]
     asset_class: str  # "ETF" | "EQUITY" | "XSP_OPTIONS" | "OPTIONS" | "FUTURES" | "MULTI"
     capital_tier: str  # "$2k" | "$15k" | "$25k" | "$110k"
     min_equity_usd: float
