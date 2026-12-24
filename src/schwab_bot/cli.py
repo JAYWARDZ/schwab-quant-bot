@@ -1702,6 +1702,31 @@ def _run_news_shield(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_taa_paper(args: argparse.Namespace) -> int:
+    from schwab_bot.playbook.taa_paper_runner import run_taa_crisis_paper_step
+
+    try:
+        res = run_taa_crisis_paper_step(
+            data_dir=Path(args.data_dir),
+            starting_equity_usd=float(args.equity),
+            refresh=bool(args.refresh),
+            slippage_bps=float(args.slippage_bps),
+            force=bool(args.force),
+        )
+    except Exception as exc:
+        print(f"TAA Crisis Alpha paper runner failed: {exc}", file=sys.stderr)
+        return 1
+
+    status_tag = "SKIPPED-DUP" if res.skipped_duplicate else ("MONTH-REBAL" if res.rebalanced_month else "MTM-HOLD")
+    print(
+        f"TAA Crisis Alpha [{status_tag}] ({res.trade_date}, Day {res.trading_days_completed}, {res.rebalance_month_key}): "
+        f"equity=${res.equity_before_usd:,.2f}->${res.equity_after_usd:,.2f} | "
+        f"cash=${res.cash_after_usd:,.2f} (settled=${res.settled_cash_after_usd:,.2f})"
+    )
+    print(f"  Target Weights: {res.target_weights} | Positions: {res.positions_after} | Orders: {len(res.orders)}")
+    return 0
+
+
 def _run_core_blend(args: argparse.Namespace) -> int:
     from schwab_bot.options import run_core_blend_paper_step
 
@@ -2243,6 +2268,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("--no-news", action="store_true", help="Use VIX/VIX3M only without querying Polygon news")
     p_cb.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_taa = sub.add_parser("taa-paper", help="Run parallel daily Stage 2 paper step for Monthly Multi-Asset TAA / Crisis Alpha ($2k Cash T+1)")
+    p_taa.add_argument("--equity", type=float, default=2000.0)
+    p_taa.add_argument("--refresh", action="store_true")
+    p_taa.add_argument("--slippage-bps", type=float, default=5.0)
+    p_taa.add_argument("--force", action="store_true")
+    p_taa.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_fp = sub.add_parser("futures-paper", help="Run Stage 2 daily RTH paper step for Track C CME Micro Futures (MES/MNQ)")
     p_fp.add_argument("--symbols", default="MES,MNQ")
     p_fp.add_argument("--strategies", default="orb,vwap_pullback,vwap_reversion")
@@ -2323,6 +2355,7 @@ def main(argv: list[str] | None = None) -> int:
         "dma-plan": _run_dma_plan,
         "news-shield": _run_news_shield,
         "core-blend": _run_core_blend,
+        "taa-paper": _run_taa_paper,
         "futures-paper": _run_futures_paper,
         "wheel-paper": _run_wheel_paper,
         "kalshi-paper-sync": _run_kalshi_paper_sync,

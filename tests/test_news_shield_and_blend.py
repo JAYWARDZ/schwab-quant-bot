@@ -203,7 +203,13 @@ def test_daily_cron_script_loads_dotenv_and_resets_core_blend(
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    for fname in ("etf_paper_state.json", "core_blend_paper_state.json", "core_blend_rebalance_log.jsonl"):
+    for fname in (
+        "etf_paper_state.json",
+        "core_blend_paper_state.json",
+        "core_blend_rebalance_log.jsonl",
+        "taa_crisis_paper_state.json",
+        "taa_crisis_rebalance_log.jsonl",
+    ):
         (data_dir / fname).write_text("{}", encoding="utf-8")
 
     invoked: list[tuple[list[str], str]] = []
@@ -223,11 +229,14 @@ def test_daily_cron_script_loads_dotenv_and_resets_core_blend(
     assert not (data_dir / "etf_paper_state.json").exists()
     assert not (data_dir / "core_blend_paper_state.json").exists()
     assert not (data_dir / "core_blend_rebalance_log.jsonl").exists()
-    assert len(invoked) == 3
+    assert not (data_dir / "taa_crisis_paper_state.json").exists()
+    assert not (data_dir / "taa_crisis_rebalance_log.jsonl").exists()
+    assert len(invoked) == 4
     assert invoked[0][0][0] == "etf-swing"
     assert invoked[1][0][0] == "core-blend"
     assert invoked[1][1] == "cron_loaded_test_key"
-    assert invoked[2][0][0] == "wheel-paper"
+    assert invoked[2][0][0] == "taa-paper"
+    assert invoked[3][0][0] == "wheel-paper"
 
 
 def test_core_blend_enforces_t1_settlement_and_weekly_macro_cadence(

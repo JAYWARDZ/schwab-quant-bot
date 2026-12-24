@@ -142,6 +142,11 @@ def main(argv: list[str] | None = None) -> int:
                     "core_blend_ledger.db",
                     "core_blend_ledger.db-wal",
                     "core_blend_ledger.db-shm",
+                    "taa_crisis_paper_state.json",
+                    "taa_crisis_rebalance_log.jsonl",
+                    "taa_crisis_ledger.db",
+                    "taa_crisis_ledger.db-wal",
+                    "taa_crisis_ledger.db-shm",
                     "news_shield_latest.json",
                     "wheel_paper_state.json",
                     "wheel_paper_log.jsonl",
@@ -184,6 +189,19 @@ def main(argv: list[str] | None = None) -> int:
                     blend_args.append("--force")
                 rc_blend = bot_main(blend_args)
 
+                # Also advance parallel Monthly Multi-Asset TAA / Crisis Alpha ($2k Cash T+1)
+                taa_args = [
+                    "taa-paper",
+                    "--equity",
+                    str(args.equity),
+                    "--data-dir",
+                    str(data_dir),
+                    "--refresh",
+                ]
+                if args.force:
+                    taa_args.append("--force")
+                rc_taa = bot_main(taa_args)
+
                 # Also advance Method #4 Cash-Secured ETF Wheel paper lab (XLF, $5,500 cash-secured 1-ct budget)
                 wheel_args = [
                     "wheel-paper",
@@ -198,13 +216,13 @@ def main(argv: list[str] | None = None) -> int:
                 if args.force:
                     wheel_args.append("--force")
                 rc_wheel = bot_main(wheel_args)
-            final_rc = rc if rc != 0 else (rc_blend if rc_blend != 0 else rc_wheel)
+            final_rc = next((code for code in (rc, rc_blend, rc_taa, rc_wheel) if code != 0), 0)
             if final_rc != 0:
                 from schwab_bot.ops import dispatch_ops_alert
 
                 dispatch_ops_alert(
-                    "Daily ETF / Core Blend / Wheel Cron Failed",
-                    f"run_etf_paper_daily exited non-zero: etf={rc}, core_blend={rc_blend}, wheel={rc_wheel} ({ts_str})",
+                    "Daily ETF / Core Blend / TAA / Wheel Cron Failed",
+                    f"run_etf_paper_daily exited non-zero: etf={rc}, core_blend={rc_blend}, taa={rc_taa}, wheel={rc_wheel} ({ts_str})",
                     severity="CRITICAL",
                     data_dir=data_dir,
                 )
