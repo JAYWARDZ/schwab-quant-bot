@@ -632,6 +632,109 @@ pub fn evaluate_option_quote(
     no_trade("insufficient_edge_after_fees")
 }
 
+/// Single leg specification for multi-leg European options structures
+/// (verticals, iron condors, jade lizards, calendars, and diagonals/PMCC).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OptionLegSpec {
+    pub option_type: OptionType,
+    pub strike: f64,
+    pub t_years: f64,
+    pub sigma: f64,
+    /// Signed contract count (`+N` long, `-N` short).
+    pub quantity: i64,
+}
+
+/// Aggregated Black-Scholes-Merton valuation & portfolio Greeks across a multi-leg structure.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MultiLegValuation {
+    /// Net mark-to-market price per share (`> 0` net debit/asset, `< 0` net credit/liability).
+    pub net_price_per_share: f64,
+    /// Net mark-to-market value in USD (`net_price_per_share * CONTRACT_MULTIPLIER`).
+    pub net_value_usd: f64,
+    /// Net delta in underlying share equivalents.
+    pub delta_shares: f64,
+    /// Net gamma in share equivalents per $1 spot move.
+    pub gamma_shares: f64,
+    /// Net daily theta decay in USD/day.
+    pub theta_usd_per_day: f64,
+    /// Net vega in USD per +1 vol point.
+    pub vega_usd_per_1pct: f64,
+    /// Net rho in USD per +1% interest rate move.
+    pub rho_usd_per_1pct: f64,
+    /// Net vanna in share equivalents per +1.0 vol.
+    pub vanna_shares: f64,
+    /// Net daily charm in share equivalents per day.
+    pub charm_shares_per_day: f64,
+    /// Net vomma in USD.
+    pub vomma_usd: f64,
+    /// Signed net intrinsic value per share.
+    pub net_intrinsic_per_share: f64,
+    /// Signed net extrinsic value per share.
+    pub net_extrinsic_per_share: f64,
+    /// Sum of `|leg.quantity|` across all legs.
+    pub total_contracts: i64,
+}
+
+/// Pure-std Black-Scholes-Merton multi-leg valuation and Greek aggregation.
+///
+/// Sign convention:
+/// - `leg.quantity > 0`: long leg (`+price`, `+gamma`, `+vega`, typically `-theta`).
+/// - `leg.quantity < 0`: short leg (`-price`, `-gamma`, `-vega`, typically `+theta`).
+/// - Returns zeroed `MultiLegValuation` when `spot <= 0.0` or inputs are non-finite.
+pub fn price_multi_leg_bsm(
+    spot: f64,
+    rate: f64,
+    dividend_yield: f64,
+    legs: &[OptionLegSpec],
+) -> MultiLegValuation {
+    if !spot.is_finite()
+        || !rate.is_finite()
+        || !dividend_yield.is_finite()
+        || spot <= 0.0
+        || legs.is_empty()
+    {
+        return MultiLegValuation::default();
+    }
+
+    let mut out = MultiLegValuation::default();
+    for leg in legs {
+        if leg.quantity == 0
+            || !leg.strike.is_finite()
+            || !leg.t_years.is_finite()
+            || !leg.sigma.is_finite()
+            || leg.strike <= 0.0
+        {
+            continue;
+        }
+        let val = bsm_price_and_greeks(
+            leg.option_type,
+            spot,
+            leg.strike,
+            leg.t_years,
+            rate,
+            dividend_yield,
+            leg.sigma,
+        );
+        let qf = leg.quantity as f64;
+        let qm = qf * CONTRACT_MULTIPLIER;
+
+        out.net_price_per_share += qf * val.price;
+        out.net_value_usd += qm * val.price;
+        out.delta_shares += qm * val.delta;
+        out.gamma_shares += qm * val.gamma;
+        out.theta_usd_per_day += qm * val.theta_per_day;
+        out.vega_usd_per_1pct += qm * val.vega_per_1pct;
+        out.rho_usd_per_1pct += qm * val.rho_per_1pct;
+        out.vanna_shares += qm * val.vanna;
+        out.charm_shares_per_day += qm * val.charm_per_day;
+        out.vomma_usd += qm * val.vomma;
+        out.net_intrinsic_per_share += qf * val.intrinsic;
+        out.net_extrinsic_per_share += qf * val.extrinsic;
+        out.total_contracts = out.total_contracts.saturating_add(leg.quantity.abs());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,5 +930,131 @@ mod tests {
         let nan_dte = evaluate_option_quote(val, k_put, f64::NAN, val.price + 0.08, val.price + 0.14, cfg);
         assert_eq!(nan_dte.action, "NO_TRADE");
         assert_eq!(nan_dte.reason, "non_finite_input");
+    }
+
+    #[test]
+    fn test_multi_leg_bsm_condor_and_jade_lizard() {
+        let r = 0.045;
+        let q = 0.013;
+        let t = 28.0 / 252.0;
+
+        // 1. Short 16-delta Iron Condor on SPY ($5 wings)
+        let s_ic = 500.0;
+        let iv_atm = 0.20;
+        let k_sp = find_strike_for_delta(OptionType::Put, s_ic, 0.16, t, r, q, iv_atm, 1.0);
+        let k_lp = k_sp - 5.0;
+        let k_sc = find_strike_for_delta(OptionType::Call, s_ic, 0.16, t, r, q, iv_atm, 1.0);
+        let k_lc = k_sc + 5.0;
+
+        let condor_legs = [
+            OptionLegSpec {
+                option_type: OptionType::Put,
+                strike: k_sp,
+                t_years: t,
+                sigma: iv_atm + 0.50 * ((s_ic - k_sp) / s_ic).max(0.0),
+                quantity: -1,
+            },
+            OptionLegSpec {
+                option_type: OptionType::Put,
+                strike: k_lp,
+                t_years: t,
+                sigma: iv_atm + 0.50 * ((s_ic - k_lp) / s_ic).max(0.0),
+                quantity: 1,
+            },
+            OptionLegSpec {
+                option_type: OptionType::Call,
+                strike: k_sc,
+                t_years: t,
+                sigma: (iv_atm - 0.15 * ((k_sc - s_ic) / s_ic).max(0.0)).max(0.10),
+                quantity: -1,
+            },
+            OptionLegSpec {
+                option_type: OptionType::Call,
+                strike: k_lc,
+                t_years: t,
+                sigma: (iv_atm - 0.15 * ((k_lc - s_ic) / s_ic).max(0.0)).max(0.10),
+                quantity: 1,
+            },
+        ];
+
+        let ic = price_multi_leg_bsm(s_ic, r, q, &condor_legs);
+        let ic_credit = -ic.net_price_per_share;
+        assert!(ic_credit > 0.50 && ic_credit < 5.0, "unexpected IC credit: {ic_credit}");
+        assert!((ic.net_value_usd - ic.net_price_per_share * CONTRACT_MULTIPLIER).abs() < 1e-9);
+        assert!(ic.theta_usd_per_day > 0.0, "short IC must earn positive theta");
+        assert!(ic.gamma_shares < 0.0, "short IC must be negative gamma");
+        assert!(ic.vega_usd_per_1pct < 0.0, "short IC must be negative vega");
+        assert!(ic.delta_shares.abs() < 15.0, "balanced 16d IC must be near delta-neutral: {}", ic.delta_shares);
+        assert_eq!(ic.total_contracts, 4);
+
+        // Finite-difference delta verification across all 4 legs simultaneously
+        let ds = 1e-2;
+        let ic_up = price_multi_leg_bsm(s_ic + ds, r, q, &condor_legs);
+        let ic_dn = price_multi_leg_bsm(s_ic - ds, r, q, &condor_legs);
+        let fd_delta_shares = (ic_up.net_value_usd - ic_dn.net_value_usd) / (2.0 * ds);
+        assert!(
+            (ic.delta_shares - fd_delta_shares).abs() < 1e-2,
+            "IC multi-leg delta mismatch: {} vs {fd_delta_shares}",
+            ic.delta_shares
+        );
+
+        // 2. Jade Lizard: short 22-delta put + short 20-delta call / long K_sc+$2 call
+        let s_jl = 200.0;
+        let iv_jl = 0.24;
+        let w_c = 2.0;
+        let jl_ksp = find_strike_for_delta(OptionType::Put, s_jl, 0.22, t, r, q, iv_jl, 1.0);
+        let jl_ksc = find_strike_for_delta(OptionType::Call, s_jl, 0.20, t, r, q, iv_jl, 1.0);
+        let jl_klc = jl_ksc + w_c;
+
+        let jl_legs = [
+            OptionLegSpec {
+                option_type: OptionType::Put,
+                strike: jl_ksp,
+                t_years: t,
+                sigma: iv_jl + 0.50 * ((s_jl - jl_ksp) / s_jl).max(0.0),
+                quantity: -1,
+            },
+            OptionLegSpec {
+                option_type: OptionType::Call,
+                strike: jl_ksc,
+                t_years: t,
+                sigma: (iv_jl - 0.15 * ((jl_ksc - s_jl) / s_jl).max(0.0)).max(0.10),
+                quantity: -1,
+            },
+            OptionLegSpec {
+                option_type: OptionType::Call,
+                strike: jl_klc,
+                t_years: t,
+                sigma: (iv_jl - 0.15 * ((jl_klc - s_jl) / s_jl).max(0.0)).max(0.10),
+                quantity: 1,
+            },
+        ];
+
+        let jl = price_multi_leg_bsm(s_jl, r, q, &jl_legs);
+        let jl_credit = -jl.net_price_per_share;
+        assert!(
+            jl_credit > w_c,
+            "Jade Lizard invariant violated: credit {jl_credit} must exceed call width {w_c}"
+        );
+        assert!(jl.theta_usd_per_day > 0.0);
+        assert!(jl.vega_usd_per_1pct < 0.0);
+        assert_eq!(jl.total_contracts, 3);
+
+        // Verify zero upside risk at expiry under extreme +50% rally
+        let jl_exp_legs = jl_legs.map(|mut l| {
+            l.t_years = 0.0;
+            l
+        });
+        let jl_rally = price_multi_leg_bsm(s_jl * 1.50, r, q, &jl_exp_legs);
+        let net_upside_pnl_per_share = jl_credit + jl_rally.net_price_per_share;
+        assert!(
+            net_upside_pnl_per_share > 0.0,
+            "Jade Lizard must have strictly positive PnL on extreme upside: {net_upside_pnl_per_share}"
+        );
+
+        // Non-finite spot returns safe zeroed valuation
+        let invalid = price_multi_leg_bsm(f64::NAN, r, q, &jl_legs);
+        assert_eq!(invalid.total_contracts, 0);
+        assert_eq!(invalid.net_value_usd, 0.0);
     }
 }

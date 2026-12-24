@@ -1886,6 +1886,83 @@ def _run_schwab_auth(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_playbook_arena(args: argparse.Namespace) -> int:
+    from schwab_bot.playbook.concurrent_arena import run_playbook_arena
+
+    data_dir = Path(args.data_dir)
+    try:
+        res = run_playbook_arena(
+            data_dir=data_dir,
+            starting_equity_usd=float(args.equity),
+            commission_per_leg_usd=float(args.option_fee),
+        )
+    except Exception as exc:
+        print(f"Playbook arena failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"10-Strategy Playbook & Concurrent Arena (as_of={res.get('as_of', '')}, "
+        f"equity=${float(res.get('starting_equity_usd', args.equity)):,.0f}, "
+        f"option_fee=${float(res.get('commission_per_leg_usd', args.option_fee)):.2f}/leg, "
+        f"warmup={int(res.get('warmup_days', 200))}d, real ^IRX):"
+    )
+    header = (
+        f"  {'ID':<22s} {'Cat':<9s} {'Tier':>6s} {'CAGR%':>7s} {'ExShp':>6s} "
+        f"{'Calm':>5s} {'MaxDD%':>7s} {'Tax%':>7s} {'rCore':>6s} "
+        f"{'dSPY%':>7s} {'dShpC':>6s} {'Grd':>3s} {'Verdict':<14s}"
+    )
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    rows = [*(res.get("benchmarks") or []), *(res.get("strategies") or [])]
+    for m in rows:
+        tier_val = int(m.get("min_capital_tier_usd", 0))
+        tier_lbl = f"${tier_val // 1000}k" if tier_val >= 1000 else f"${tier_val}"
+        print(
+            f"  {str(m.get('strategy_id', '')):<22s} {str(m.get('category', ''))[:9]:<9s} "
+            f"{tier_lbl:>6s} {float(m.get('cagr_pct', 0.0)):>+6.2f}% "
+            f"{float(m.get('excess_sharpe', 0.0)):>6.2f} {float(m.get('calmar_ratio', 0.0)):>5.2f} "
+            f"{float(m.get('max_drawdown_pct', 0.0)):>6.2f}% {float(m.get('after_tax_cagr_pct', 0.0)):>+6.2f}% "
+            f"{float(m.get('corr_core_blend', 0.0)):>6.2f} "
+            f"{float(m.get('delta_cagr_vs_spy_pct', 0.0)):>+6.2f}% "
+            f"{float(m.get('delta_sharpe_vs_core', 0.0)):>+6.2f} "
+            f"{str(m.get('grade', '')):>3s} {str(m.get('mission_verdict', '')):<14s}"
+        )
+
+    tiers = res.get("concurrent_tiers") or []
+    if tiers:
+        print("\nConcurrent Capital-Tier Portfolios (Monthly Rebalanced, 10 bps RT Slippage):")
+        for t in tiers:
+            tm = t.get("metrics") or {}
+            vs_spy = t.get("vs_spy") or {}
+            vs_core = t.get("vs_core_blend") or {}
+            wt_str = ", ".join(
+                f"{sid}:{w * 100:.0f}%"
+                for sid, w in (t.get("target_weights") or {}).items()
+            )
+            print(
+                f"  {str(t.get('tier_id', '')):<22s} (${float(t.get('starting_equity_usd', 0.0)):>7,.0f}, "
+                f"{t.get('account_type', '')}) | "
+                f"CAGR={float(tm.get('cagr_pct', 0.0)):+.2f}% | "
+                f"ExShp={float(tm.get('excess_sharpe', 0.0)):.2f} | "
+                f"MaxDD={float(tm.get('max_drawdown_pct', 0.0)):.2f}% | "
+                f"Tax={float(tm.get('after_tax_cagr_pct', 0.0)):+.2f}% | "
+                f"vsSPY={float(vs_spy.get('delta_cagr_pct', 0.0)):+.2f}%/{float(vs_spy.get('delta_sharpe', 0.0)):+.2f}s | "
+                f"vsCore={float(vs_core.get('delta_cagr_pct', 0.0)):+.2f}%/{float(vs_core.get('delta_sharpe', 0.0)):+.2f}s | "
+                f"[{tm.get('grade', '')}/{tm.get('mission_verdict', '')}]"
+            )
+            print(f"    Sleeves: {wt_str}")
+
+    summary = res.get("summary") or {}
+    print(
+        f"\nVerdicts: DEPLOY_NOW={summary.get('deploy_now_ids', [])} | "
+        f"POST_DMA_HOLD={summary.get('post_dma_hold_ids', [])} | "
+        f"PAPER_LAB={summary.get('paper_lab_ids', [])} | "
+        f"KILL={len(summary.get('kill_ids', []))}"
+    )
+    print(f"Saved: {data_dir / 'playbook_arena_latest.json'}")
+    return 0
+
+
 def _run_ui(args: argparse.Namespace) -> int:
     app_path = Path(__file__).resolve().parent / "ui" / "app.py"
     env = dict(os.environ)
@@ -2204,6 +2281,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("--account-number", default=None)
     p_auth.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
 
+    p_arena = sub.add_parser(
+        "playbook-arena",
+        help="Run 10-Strategy Playbook & Concurrent Multi-Tier Arena vs SPY Buy-and-Hold & Core Blend",
+    )
+    p_arena.add_argument("--equity", type=float, default=25000.0)
+    p_arena.add_argument("--option-fee", type=float, default=0.65)
+    p_arena.add_argument("--data-dir", default=str(_DEFAULT_DATA_DIR))
+
     p_ui = sub.add_parser("ui", help="Launch 5-view local Streamlit explainer dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8501)
@@ -2243,6 +2328,7 @@ def main(argv: list[str] | None = None) -> int:
         "kalshi-paper-sync": _run_kalshi_paper_sync,
         "ops-health": _run_ops_health,
         "schwab-auth": _run_schwab_auth,
+        "playbook-arena": _run_playbook_arena,
         "ui": _run_ui,
     }
     return dispatch[args.command](args)

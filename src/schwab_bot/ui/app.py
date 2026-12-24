@@ -688,6 +688,103 @@ def _render_ops_tab(data_dir: Path, config: BotConfig, starting_equity: float = 
             f"Last FV vs Mid (c): {k_fv.get('last_fv_vs_mid_cents', {})}"
         )
 
+    st.divider()
+    with st.expander("10-Strategy Playbook & Concurrent Arena (Mission Gate Scorecard)", expanded=False):
+        arena = _read_json(data_dir / "playbook_arena_latest.json")
+        if arena:
+            summary = arena.get("summary") or {}
+            spy_s = summary.get("spy_bh") or {}
+            core_s = summary.get("core_blend") or {}
+            a1, a2, a3, a4 = st.columns(4)
+            a1.metric(
+                "SPY Buy-and-Hold",
+                f"{float(spy_s.get('cagr_pct', 0.0)):+.2f}%",
+                f"ExShp {float(spy_s.get('excess_sharpe', 0.0)):.2f}",
+            )
+            a2.metric(
+                "Core Blend (Real ^IRX)",
+                f"{float(core_s.get('cagr_pct', 0.0)):+.2f}%",
+                f"ExShp {float(core_s.get('excess_sharpe', 0.0)):.2f}",
+            )
+            n_pass = len(summary.get("deploy_now_ids") or []) + len(summary.get("post_dma_hold_ids") or [])
+            a3.metric(
+                "Passing Strategies (A/B)",
+                f"{n_pass} / {int(summary.get('total_strategies', len(arena.get('strategies') or [])))}",
+                f"Lab: {len(summary.get('paper_lab_ids') or [])}",
+            )
+            best_tid = summary.get("best_tier_id") or "n/a"
+            best_tshp = summary.get("best_tier_excess_sharpe")
+            a4.metric(
+                "Best Concurrent Tier",
+                str(best_tid),
+                f"ExShp {float(best_tshp):.2f}" if best_tshp is not None else "n/a",
+            )
+            st.caption(
+                f"As of: {arena.get('as_of', '')} | Warmup: {int(arena.get('warmup_days', 200))}d | "
+                f"Option Fee: ${float(arena.get('commission_per_leg_usd', 0.65)):.2f}/leg | "
+                f"DEPLOY_NOW: {', '.join(summary.get('deploy_now_ids') or []) or 'none'}"
+            )
+
+            scorecard_items = [*(arena.get("benchmarks") or []), *(arena.get("strategies") or [])]
+            if scorecard_items:
+                st.caption("Mission Gate Ranked Scorecard (vs SPY Buy-and-Hold & Core Blend)")
+                st.dataframe(
+                    [
+                        {
+                            "ID": m.get("strategy_id"),
+                            "Strategy": m.get("name"),
+                            "Category": m.get("category"),
+                            "Min Tier ($)": int(m.get("min_capital_tier_usd", 0)),
+                            "CAGR (%)": float(m.get("cagr_pct", 0.0)),
+                            "Ex Sharpe": float(m.get("excess_sharpe", 0.0)),
+                            "Calmar": float(m.get("calmar_ratio", 0.0)),
+                            "Max DD (%)": float(m.get("max_drawdown_pct", 0.0)),
+                            "After-Tax (%)": float(m.get("after_tax_cagr_pct", 0.0)),
+                            "Corr(Core)": float(m.get("corr_core_blend", 0.0)),
+                            "ΔCAGR vs SPY": float(m.get("delta_cagr_vs_spy_pct", 0.0)),
+                            "ΔShp vs Core": float(m.get("delta_sharpe_vs_core", 0.0)),
+                            "Grade": m.get("grade"),
+                            "Verdict": m.get("mission_verdict"),
+                        }
+                        for m in scorecard_items
+                    ],
+                    width="stretch",
+                )
+
+            tiers = arena.get("concurrent_tiers") or []
+            if tiers:
+                st.caption("Concurrent Multi-Strategy Capital-Tier Portfolios (Monthly Rebalanced, 10 bps RT)")
+                st.dataframe(
+                    [
+                        {
+                            "Tier": t.get("tier_id"),
+                            "Capital ($)": float(t.get("starting_equity_usd", 0.0)),
+                            "Account": t.get("account_type"),
+                            "Sleeves": ", ".join(
+                                f"{sid}:{w * 100:.0f}%"
+                                for sid, w in (t.get("target_weights") or {}).items()
+                            ),
+                            "CAGR (%)": float((t.get("metrics") or {}).get("cagr_pct", 0.0)),
+                            "Ex Sharpe": float((t.get("metrics") or {}).get("excess_sharpe", 0.0)),
+                            "Max DD (%)": float((t.get("metrics") or {}).get("max_drawdown_pct", 0.0)),
+                            "After-Tax (%)": float((t.get("metrics") or {}).get("after_tax_cagr_pct", 0.0)),
+                            "ΔCAGR vs SPY": float((t.get("vs_spy") or {}).get("delta_cagr_pct", 0.0)),
+                            "ΔShp vs Core": float((t.get("vs_core_blend") or {}).get("delta_sharpe", 0.0)),
+                            "Grade": (t.get("metrics") or {}).get("grade"),
+                            "Verdict": (t.get("metrics") or {}).get("mission_verdict"),
+                        }
+                        for t in tiers
+                    ],
+                    width="stretch",
+                )
+
+            corr_mat = arena.get("correlation_matrix") or {}
+            if corr_mat:
+                st.caption("Pairwise Post-Warmup Daily Return Correlation Matrix")
+                st.dataframe(corr_mat, width="stretch")
+        else:
+            st.info("No Playbook Arena report yet. Run `bot playbook-arena` to generate `data/playbook_arena_latest.json`.")
+
 
 def _render_graduation_tab(data_dir: Path, config: BotConfig, starting_equity: float = 2000.0) -> None:
     st.subheader("Graduation Gate & Emergency Kill Switch")
